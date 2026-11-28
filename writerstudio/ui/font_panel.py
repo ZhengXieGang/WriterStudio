@@ -512,9 +512,10 @@ class FontPanel(QDockWidget):
             self._load_timer.start()
 
     def _rescan(self) -> None:
-        """真正重扫磁盘：内置/用户/外部目录重新登记（此前只会重建列表，
-        新拷入/删除的字体文件不会反映出来）。"""
+        """真正重扫磁盘：内置/用户/外部目录重新登记并清空旧内存缓存。"""
         self._stop_worker()
+        self._thumbs.clear()
+        self._counts.clear()
         self.manager.refresh()
         self.refresh()
 

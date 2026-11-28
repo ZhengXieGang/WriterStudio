@@ -467,6 +467,106 @@ class AiTools:
             out["hint"] = "结果已过滤；去掉 filter/kind 可看全部字体"
         return out
 
+    def tool_rescan_fonts(self, args: dict) -> dict:
+        """热重载字库：重新扫描内置/用户/外部字体目录，清掉旧缓存并同步界面。
+
+        适合外部脚本向用户字库目录新写入或覆盖字体文件（如 ``STRK-*.json``）
+        后的自动化工作流，无需人工点击「重新扫描」或重启软件。
+
+        可选参数：
+        * ``filter`` / ``kind``：按名称子串或类型过滤返回的 ``fonts`` 列表；
+        * ``regenerate``：为 True 时用最新字库重排当前文档中可重生成的对象
+          （写入撤销栈，并刷新画布）。
+        """
+        fm = self.win.font_manager
+        before = len(fm.entries())
+        before_visible = {e.name for e in fm.visible_entries()}
+
+        # 经由字体面板同一条路径重扫：停后台扫描线程 → 清旧缩略图/字数缓存
+        # → FontManager.refresh()（version 自增令渲染缓存失效）→ 刷新面板列表
+        panel = getattr(self.win, "font_panel", None)
+        if panel is not None and hasattr(panel, "_rescan"):
+            panel._rescan()
+        else:
+            fm.refresh()
+
+        sync_props = getattr(self.win, "_sync_text_props", None)
+        if callable(sync_props):
+            sync_props()
+
+        entries = fm.visible_entries()
+        after_visible = {e.name for e in entries}
+        added = sorted(after_visible - before_visible)
+        removed = sorted(before_visible - after_visible)
+
+        needle = args.get("filter")
+        needle = str(needle).strip().lower() if needle else ""
+        kind = args.get("kind")
+        kind = str(kind) if kind else ""
+        fonts = []
+        for e in entries:
+            if kind and e.kind != kind:
+                continue
+            if needle and needle not in e.name.lower() \
+                    and needle not in (e.display_name or "").lower():
+                continue
+            fonts.append({"name": e.name, "kind": e.kind,
+                          "display_name": e.display_name})
+
+        out: dict[str, Any] = {
+            "ok": True,
+            "before": before,
+            "total": len(entries),
+            "matched": len(fonts),
+            "version": fm.version,
+            "added": added,
+            "removed": removed,
+            "user_font_dir": str(fm.user_dir),
+            "fonts": fonts,
+        }
+
+        if bool(args.get("regenerate")):
+            regenerated = self._regenerate_document_objects()
+            out["regenerated"] = regenerated
+
+        sb = getattr(self.win, "statusBar", None)
+        if callable(sb):
+            sb().showMessage(
+                f"AI：字库已重载（共 {len(entries)} 款，版本 {fm.version}）",
+                4000,
+            )
+        return out
+
+    def _regenerate_document_objects(self) -> int:
+        """按当前字库重排文档中全部可重生成对象，可撤销。"""
+        from ..content.builder import regenerate_content_object
+        from ..fonts.builder import regenerate_text_object
+        from ..ui.controller import restore_object, snapshot_object
+
+        pairs = []
+        for obj in self._doc.objects:
+            kind = obj.source.kind
+            if kind not in ("text", "markdown", "equation", "latex", "svg", "tikz"):
+                continue
+            old_snap = snapshot_object(obj)
+            try:
+                if kind == "text":
+                    ok = regenerate_text_object(obj, self.win.font_manager)
+                else:
+                    ok = regenerate_content_object(obj, self.win.font_manager)
+            except Exception:
+                restore_object(obj, old_snap)
+                continue
+            if not ok or not obj.local_strokes:
+                restore_object(obj, old_snap)
+                continue
+            new_snap = snapshot_object(obj)
+            pairs.append((obj, old_snap, new_snap))
+        if pairs:
+            self.win.controller.replace_objects(pairs, "AI：热重载字库并重排")
+            self.win.canvas.sync_scene()
+        return len(pairs)
+
     def tool_measure_text(self, args: dict) -> dict:
         """干跑测量：只算文字排版的尺寸，**不往文档里加东西**。
 

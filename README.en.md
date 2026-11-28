@@ -69,11 +69,11 @@ Windows example (the port is shown in AI Layout → AI Service Settings…, defa
 }
 ```
 
-For the Linux AppImage, `args` is `["--mcp", "--port", "8765"]`. Once configured, agents have 24 tools:
+For the Linux AppImage, `args` is `["--mcp", "--port", "8765"]`. Once configured, agents have 27 tools:
 
-* **Query**: page/fonts (filter by name or type)/objects/reference layers;
+* **Query & font hot-reload**: page/fonts (`list_fonts` filters by name or type; `rescan_fonts` hot-reloads font directories after external scripts add or overwrite font files, with optional `regenerate=true` to reflow existing objects)/objects/reference layers;
 * **Content**: text, Markdown (tables/multiple paragraphs), TikZ graphics, math formulas — all support `anchor` (`top-left`/`center`/`bottom-left`/`baseline-left` etc.) to place directly on ruled lines; `measure_text` measures without modifying the document;
-* **Underlay alignment**: four tools manage reference layers (not part of output); `render_preview(include_references=true)` draws underlays with transparency into the preview to check form alignment;
+* **Underlay alignment & calibration**: four tools manage reference layers (not part of output); `render_preview(include_references=true)` draws underlays with transparency into the preview to check form alignment; `pen_test` and `set_start_origin` assist pen-depth testing and start-point calibration over serial;
 * **Checks and output**: `check_layout` (out of page/margins/overlap, with intersecting rectangles), `check_tex` (TeX/TikZ environment check), `render_preview`, `export_gcode`, open/save project.
 
 **If it cannot connect**: the bridge diagnoses and reports readable errors — "nothing is listening" (app closed or service disabled), "port used by another program" (connects but does not answer, reported within 3 s), and automatically tries the port from the app settings when the configured one fails. AI Layout → AI Service Settings… shows service status and the actual port.

@@ -102,7 +102,18 @@ def test_bridge_end_to_end(qapp, server, win, tmp_path):
                 names = {t.name for t in tools.tools}
                 assert {"add_text", "add_tikz", "render_preview",
                         "check_layout", "save_project",
-                        "pen_test", "set_start_origin"} <= names
+                        "pen_test", "set_start_origin",
+                        "rescan_fonts"} <= names
+                # 桥注册的工具清单应与 AiTools 服务端保持完全一致
+                assert names == set(AiTools(win).names())
+
+                # 0) 热重载字库经真 stdio MCP 桥可正常往返
+                r_rf = await session.call_tool("rescan_fonts", {})
+                assert not r_rf.isError
+                rf_data = json.loads(r_rf.content[0].text)
+                assert rf_data["ok"] is True
+                assert rf_data["total"] >= 1
+                assert rf_data["version"] >= 1
 
                 # 1) 查询页面的返回是合法 JSON 文本
                 r = await session.call_tool("get_page_info", {})

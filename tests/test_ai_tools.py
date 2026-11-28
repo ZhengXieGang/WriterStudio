@@ -649,3 +649,107 @@ def test_ai_pen_test_and_set_start_origin(tools, win, qapp):
         assert mp.start_point.pen_marker is None
     finally:
         mp.link.disconnect()
+
+
+# --------------------------------------------------- Issue #5 字库热重载工具
+def test_rescan_fonts_hot_reload_and_regenerate(tools, win, tmp_path):
+    """rescan_fonts：感知新增/覆盖/删除字库，清空旧缓存，同步面板并支持可撤销重排。"""
+    import json
+
+    fm = win.font_manager
+    orig_user_dir = fm.user_dir
+    stroke_dir = tmp_path / "stroke-json"
+    stroke_dir.mkdir(parents=True)
+    font_file = stroke_dir / "STRK-DynamicTest.json"
+
+    try:
+        fm.user_dir = tmp_path
+        # 初始重扫：尚无自定义字体
+        r0 = tools.call("rescan_fonts", {})
+        assert r0["ok"] is True
+        assert r0["user_font_dir"] == str(tmp_path)
+        assert not any(f["name"] == "STRK-DynamicTest" for f in r0["fonts"])
+        v0 = r0["version"]
+
+        # 1) 外部脚本写入新单线字库（仅含「一」1 条笔画）
+        font_file.write_text(json.dumps({
+            "U+4E00": [[[0.1, 0.5], [0.9, 0.5]]],
+        }), encoding="utf-8")
+
+        # 模拟面板里存在过期内存缓存，确认重扫会清空
+        win.font_panel._counts["STRK-DynamicTest"] = 999
+
+        r1 = tools.call("rescan_fonts", {})
+        assert r1["ok"] is True
+        assert r1["version"] == v0 + 1
+        assert r1["before"] == r0["total"] or r1["before"] >= 0
+        assert r1["total"] == r0["total"] + 1
+        assert "STRK-DynamicTest" in r1["added"]
+        assert r1["removed"] == []
+        assert any(
+            f["name"] == "STRK-DynamicTest" and f["kind"] == "stroke-json"
+            for f in r1["fonts"]
+        )
+        assert "STRK-DynamicTest" not in win.font_panel._counts
+        # 左侧字体面板同步刷新
+        panel_names = [
+            win.font_panel.list.item(i).data(0x0100)
+            for i in range(win.font_panel.list.count())
+        ]
+        assert "STRK-DynamicTest" in panel_names
+
+        # 支持 filter / kind 过滤返回清单
+        rf = tools.call("rescan_fonts", {
+            "filter": "DynamicTest", "kind": "stroke-json",
+        })
+        assert rf["matched"] == 1
+        assert [f["name"] for f in rf["fonts"]] == ["STRK-DynamicTest"]
+
+        # 用新字库写「一」（1 条笔画）
+        added = tools.call("add_text", {
+            "text": "一", "font_names": ["STRK-DynamicTest"],
+            "x": 20, "y": 20, "size": 10,
+        })
+        obj = win.controller.doc.find(added["id"])
+        assert obj is not None and len(obj.local_strokes) == 1
+
+        # 2) 磁盘原地覆盖同名字体：「一」改为 2 条笔画，并新增「二」
+        font_file.write_text(json.dumps({
+            "U+4E00": [
+                [[0.1, 0.4], [0.9, 0.4]],
+                [[0.1, 0.6], [0.9, 0.6]],
+            ],
+            "U+4E8C": [
+                [[0.2, 0.3], [0.8, 0.3]],
+                [[0.1, 0.7], [0.9, 0.7]],
+            ],
+        }), encoding="utf-8")
+
+        # 热重载 + regenerate=True：同步更新画布上已有对象且可撤销
+        r2 = tools.call("rescan_fonts", {"regenerate": True})
+        assert r2["ok"] is True
+        assert r2["version"] > r1["version"]
+        assert r2["regenerated"] == 1
+        assert len(obj.local_strokes) == 2
+
+        # 撤销重排应还原为旧笔画，重做再回到新笔画
+        win.controller.undo()
+        assert len(obj.local_strokes) == 1
+        win.controller.redo()
+        assert len(obj.local_strokes) == 2
+
+        # 新增字「二」可直接使用且无缺字
+        added2 = tools.call("add_text", {
+            "text": "二", "font_names": ["STRK-DynamicTest"],
+            "x": 40, "y": 20, "size": 10,
+        })
+        assert not added2.get("missing")
+
+        # 3) 删除该字体文件后再次重扫，removed 正确报告
+        font_file.unlink()
+        r3 = tools.call("rescan_fonts", {})
+        assert "STRK-DynamicTest" in r3["removed"]
+        assert not any(f["name"] == "STRK-DynamicTest" for f in r3["fonts"])
+    finally:
+        fm.user_dir = orig_user_dir
+        win.font_panel._rescan()

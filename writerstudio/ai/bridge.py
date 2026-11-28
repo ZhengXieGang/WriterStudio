@@ -92,6 +92,7 @@ WriterStudio 写字机排版服务：通过工具直接在用户打开的 Writer
   往表格格子里写字用 bottom-left 或 baseline-left 直接贴线，不必 add 后再
   move。move_object 同样支持 anchor。
 * 排版前可用 measure_text 干跑量尺寸（不加内容、不脏历史）。
+* 外部脚本新增或覆盖字体文件（如 STRK-*.json）后，调用 rescan_fonts 热重载字库（免手动重扫或重启）。
 * 套打/对齐扫描件：add_reference_image 加底图（不参与输出），再用
   render_preview(include_references=true) 目视核对；参考图管理见
   list_references / update_reference / remove_reference。
@@ -277,6 +278,21 @@ def _build_server(port: int):
         """
         return json.dumps(rpc("list_fonts", {"filter": filter, "kind": kind}),
                           ensure_ascii=False)
+
+    @mcp.tool()
+    def rescan_fonts(filter: Optional[str] = None,
+                     kind: Optional[str] = None,
+                     regenerate: bool = False) -> str:
+        """热重载字库：重新扫描内置/用户/外部字体目录，清掉旧缓存并同步界面。
+
+        外部脚本向用户字库目录新增或覆盖字体文件（如 STRK-*.json）后调用，
+        无需手动点「重新扫描」或重启软件。
+        filter/kind: 可选过滤返回的字体清单（同 list_fonts）；
+        regenerate: 为 true 时同步用最新字库重排当前页上已有对象（可撤销）。
+        """
+        return json.dumps(rpc("rescan_fonts", {
+            "filter": filter, "kind": kind, "regenerate": regenerate,
+        }), ensure_ascii=False)
 
     @mcp.tool()
     def list_objects() -> str:

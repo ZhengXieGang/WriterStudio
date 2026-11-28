@@ -80,15 +80,16 @@ AI 服务设置…」对话框显示为准，默认 8765）：
 ```
 
 Linux AppImage 的 `args` 则是 `["--mcp", "--port", "8765"]`。配置好后
-Agent 可用 24 个工具：
+Agent 可用 27 个工具：
 
-* **查询**：页面/字体（可按名称或类型过滤）/对象/参考图层；
+* **查询与字库热重载**：页面/字体（`list_fonts` 可按名称或类型过滤，`rescan_fonts`
+  支持外部脚本写入/覆盖字库后热重载并可选重排已有对象）/对象/参考图层；
 * **内容**：文本、Markdown（表格/多段落）、TikZ 图形、数学公式——
   都支持 `anchor`（`top-left`/`center`/`bottom-left`/`baseline-left` 等）
   直接贴到行格线上，`measure_text` 可在不动文档的情况下先量尺寸；
-* **底图对齐**：`add_reference_image` 等四个工具管理参考图层（不参与
+* **底图对齐与真机标定**：`add_reference_image` 等四个工具管理参考图层（不参与
   输出），`render_preview(include_references=true)` 把底图按透明度画进
-  预览图，套打表单时用来核对是否对齐；
+  预览图，套打表单时用来核对是否对齐；`pen_test` / `set_start_origin` 支持串口连接后落笔深度测试与笔位起点校准；
 * **检查与产出**：`check_layout`（越界/越边距/重叠，附相交矩形）、
   `check_tex`（TeX/TikZ 环境自检）、`render_preview`、`export_gcode`、
   打开/保存项目。
