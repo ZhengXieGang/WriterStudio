@@ -166,3 +166,45 @@ def test_nested_panel_keeps_its_spec(qapp):
     unify_inputs(outer)
     got = {w.height() for w in _inputs(inner)}
     assert got == {FIELD_HEIGHT}, f"内层面板被外层改写: {got}"
+
+
+def test_spinbox_has_left_text_padding(qapp):
+    """QSpinBox / QDoubleSpinBox 内部文字左侧必须保留安全距离，不紧贴左边框。"""
+    from PySide6.QtWidgets import QFormLayout, QSpinBox
+    from writerstudio.ui import theme
+
+    w = QWidget()
+    dsp = QDoubleSpinBox()
+    dsp.setValue(0.0)
+    dsp.setSuffix(" mm")
+    isp = QSpinBox()
+    isp.setValue(10)
+    f = QFormLayout(w)
+    f.addRow("浮点", dsp)
+    f.addRow("整数", isp)
+    unify_inputs(w)
+    w.resize(280, 120)
+    w.show()
+
+    def _first_text_x(ctrl: QWidget) -> int:
+        img = ctrl.grab().toImage()
+        bg_r = img.pixelColor(ctrl.width() // 2, 2).red()
+        for x in range(2, ctrl.width() - 20):
+            for y in range(4, ctrl.height() - 4):
+                c = img.pixelColor(x, y)
+                if (abs(c.red() - bg_r) > 25 or abs(c.green() - bg_r) > 25
+                        or abs(c.blue() - bg_r) > 25):
+                    return x
+        return -1
+
+    try:
+        for mode in (theme.THEME_DARK, theme.THEME_LIGHT):
+            theme.apply_theme(qapp, mode)
+            qapp.processEvents()
+            assert dsp.height() == FIELD_HEIGHT
+            assert isp.height() == FIELD_HEIGHT
+            assert _first_text_x(dsp) >= 6
+            assert _first_text_x(isp) >= 6
+    finally:
+        theme.apply_theme(qapp, theme.DEFAULT_THEME)
+        w.close()

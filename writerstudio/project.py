@@ -107,7 +107,7 @@ def stroke_to_data(s: Stroke) -> dict:
 
 def stroke_from_data(d: dict) -> Stroke:
     pts = [(float(p[0]), float(p[1])) for p in d.get("pts", [])]
-    return Stroke(pts, bool(d.get("closed", False)))
+    return Stroke.from_fast(pts, bool(d.get("closed", False)))
 
 
 def object_to_data(obj: DocumentObject) -> dict:
@@ -219,8 +219,13 @@ class SnapshotPool:
 
     def __init__(self, items: Optional[Sequence[str]] = None) -> None:
         self._items: list[Optional[str]] = list(items or ())
-        self._index: dict[str, int] = {t: i for i, t in enumerate(self._items)
-                                       if t is not None}
+        self._index: Optional[dict[str, int]] = None
+
+    def _ensure_index(self) -> dict[str, int]:
+        if self._index is None:
+            self._index = {t: i for i, t in enumerate(self._items)
+                           if t is not None}
+        return self._index
 
     def __len__(self) -> int:
         return len(self._items)
@@ -232,10 +237,11 @@ class SnapshotPool:
     def ref(self, data: dict[str, Any]) -> int:
         """把一个对象/参考图数据登记进池（内容相同只存一份），返回池下标。"""
         text = compact_dumps(data)
-        i = self._index.get(text)
+        index = self._ensure_index()
+        i = index.get(text)
         if i is None:
             i = len(self._items)
-            self._index[text] = i
+            index[text] = i
             self._items.append(text)
         return i
 
@@ -251,10 +257,12 @@ class SnapshotPool:
                 for i in (e.get("objects") or []) + (e.get("references") or [])
                 if isinstance(i, int)}
         freed = 0
+        index = self._index
         for i, text in enumerate(self._items):
             if text is not None and i not in keep:
                 self._items[i] = None
-                self._index.pop(text, None)
+                if index is not None:
+                    index.pop(text, None)
                 freed += 1
         return freed
 
@@ -407,7 +415,8 @@ def apply_document_data(doc: Document, data: dict) -> None:
     doc.metadata = dict(data.get("metadata", {}))
 
 
-def project_from_data(data: dict) -> ProjectData:
+def project_from_data(data: dict, *,
+                      prebuilt_pool: Optional[list[str]] = None) -> ProjectData:
     if data.get("format") != FORMAT_ID:
         raise ValueError(tr("不是 WriterStudio 项目文件"))
     ver = int(data.get("version", 0))
@@ -434,16 +443,21 @@ def project_from_data(data: dict) -> ProjectData:
     # 比没有历史危险得多；文档本体不受影响。
     history_pool: list[str] = []
     if isinstance(data.get("history_refs"), list):
-        pool = data.get("history_pool")
-        if isinstance(pool, list):
-            try:
-                history_pool = history_pool_from_data(pool)
-                history = [dict(e) for e in data["history_refs"]
-                           if isinstance(e, dict)]
-            except Exception:
-                history, history_pool = [], []
+        if prebuilt_pool is not None:
+            history_pool = list(prebuilt_pool)
+            history = [dict(e) for e in data["history_refs"]
+                       if isinstance(e, dict)]
         else:
-            history = []
+            pool = data.get("history_pool")
+            if isinstance(pool, list):
+                try:
+                    history_pool = history_pool_from_data(pool)
+                    history = [dict(e) for e in data["history_refs"]
+                               if isinstance(e, dict)]
+                except Exception:
+                    history, history_pool = [], []
+            else:
+                history = []
     else:
         history = [e for e in data.get("history", [])
                    if isinstance(e, dict) and e.get("doc")]
@@ -555,7 +569,20 @@ def save_project(path: str | Path, project: ProjectData,
 
 def load_project(path: str | Path) -> ProjectData:
     path = Path(path)
-    raw = json.loads(path.read_text(encoding="utf-8"))
+    raw_bytes = path.read_bytes()
+    try:
+        from . import _native
+        split_res = _native.split_project_json(raw_bytes)
+    except Exception:
+        split_res = None
+    if split_res is not None:
+        trimmed_bytes, pool_strs = split_res
+        try:
+            raw = json.loads(trimmed_bytes)
+            return project_from_data(raw, prebuilt_pool=pool_strs)
+        except Exception:
+            pass
+    raw = json.loads(raw_bytes)
     return project_from_data(raw)
 
 
@@ -577,12 +604,16 @@ def _restore_render_state(obj, meta: dict, boxes: dict) -> None:
             obj.source.data[key] = value
 
 
-def regenerate_all(project: ProjectData, font_manager) -> int:
+def regenerate_all(project: ProjectData, font_manager,
+                   *, only_missing: bool = False) -> int:
     """对可再生成的对象按源重渲染；返回成功重新生成的数量。
 
     失败（缺字体/工具链等）时**保留已存储的笔画**，不破坏内容。
     注意：某些重生成会「成功但产出空笔画」（例如字体链完全无法解析），
     此时也必须保留原笔画，否则会静默清空内容。
+
+    ``only_missing=True`` 时跳过已带有非空笔画与完整框几何的对象，避免打开
+    大型项目时对已持久化结果重复解析字体与排版。
     """
     from .content.builder import regenerate_content_object
     from .fonts.builder import regenerate_text_object
@@ -590,6 +621,17 @@ def regenerate_all(project: ProjectData, font_manager) -> int:
     count = 0
     for obj in project.document.objects:
         kind = obj.source.kind
+        if only_missing and obj.local_strokes:
+            if kind == "text" and "layout_box" in obj.source.data:
+                continue
+            if kind == "markdown":
+                if "table_box" in obj.source.data:
+                    continue
+                md_text = str(obj.source.data.get("text", ""))
+                if "|" not in md_text or "---" not in md_text:
+                    continue
+            elif kind in ("equation", "latex", "svg", "tikz"):
+                continue
         before = obj.local_strokes
         before_meta = dict(obj.meta)
         before_boxes = {k: obj.source.data.get(k)

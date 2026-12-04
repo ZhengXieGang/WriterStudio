@@ -290,12 +290,13 @@ class RestoreSnapshotCommand(_DocCommand):
     """
 
     def __init__(self, controller: "DocumentController",
-                 before: dict, after: dict, pool: SnapshotPool,
-                 text: str) -> None:
+                 before: dict, after: Optional[dict], pool: SnapshotPool,
+                 text: str, *, skip_first_redo: bool = False) -> None:
         super().__init__(controller, tr(text))
         self.before = before
         self.after = after
         self._pool = pool
+        self._skip_first_redo = skip_first_redo
 
     def _apply(self, entry: dict) -> None:
         apply_document_data(self._ctrl.doc,
@@ -303,9 +304,15 @@ class RestoreSnapshotCommand(_DocCommand):
         self._notify()
 
     def redo(self) -> None:
-        self._apply(self.after)
+        if self._skip_first_redo:
+            self._skip_first_redo = False
+            return
+        if self.after is not None:
+            self._apply(self.after)
 
     def undo(self) -> None:
+        if self.after is None:
+            self.after = snapshot_entry(self._ctrl.doc, self._pool)
         self._apply(self.before)
 
 
@@ -392,7 +399,8 @@ class JournalingUndoStack(QUndoStack):
             cmd = self.command(i)
             if isinstance(cmd, RestoreSnapshotCommand):
                 out.append(cmd.before)
-                out.append(cmd.after)
+                if cmd.after is not None:
+                    out.append(cmd.after)
         return out
 
     def release_unused(self) -> int:
@@ -455,16 +463,13 @@ class DocumentController(QObject):
         return list(self.undo_stack.pool.items)
 
     def rebuild_history(self, entries: list[dict],
-                        pool: Optional[list[str]] = None) -> None:
+                        pool: Optional[list[str]] = None,
+                        *, emit_replaced: bool = True) -> None:
         """按保存的快照日志重建撤销历史（当前文档内容 = 最终状态）。
 
-        日志第 k 项是第 k 条命令执行**前**的文档快照：把文档先回到日志[0]，
-        再逐条 push 快照替换命令推进到当前状态——push 的重放过程即恢复历史，
-        完成后与保存时的文档一致、撤销链可用。期间屏蔽信号（界面只重建一次）。
-
-        ``entries``/``pool`` 保持池化形态直接用（不再展开成逐条全量快照），
-        重放命令执行时才展开那一步——打开复杂项目的内存因此只与「改动过的
-        对象版本数」有关，而不是「步数 × 文档大小」。
+        日志第 k 项是第 k 条命令执行**前**的文档快照：直接推入带
+        ``skip_first_redo=True`` 的快照恢复命令即可接入撤销栈，无需在打开时
+        把整份文档重放数十遍；末条命令的 ``after`` 在首次撤销时按需惰性捕获。
         """
         entries = [e for e in (entries or [])
                    if isinstance(e, dict) and ("doc" in e or "objects" in e)]
@@ -473,32 +478,34 @@ class DocumentController(QObject):
         stack.set_pool(SnapshotPool(pool or ()))
         if not entries:
             return
-        final = snapshot_entry(self._doc, stack.pool)
         stack._suspended = True
         self.blockSignals(True)
+        stack.blockSignals(True)
         ok = True
         try:
-            apply_document_data(
-                self._doc, history_entry_doc(entries[0], stack.pool.items))
             for i, e in enumerate(entries):
-                after = entries[i + 1] if i + 1 < len(entries) else final
+                after = entries[i + 1] if i + 1 < len(entries) else None
                 stack.push(RestoreSnapshotCommand(
                     self, e, after, stack.pool,
-                    str(e.get("text") or trf('步骤 {v0}', v0=i + 1))))
+                    str(e.get("text") or trf('步骤 {v0}', v0=i + 1)),
+                    skip_first_redo=True))
         except Exception:
             ok = False
         finally:
+            stack.blockSignals(False)
             self.blockSignals(False)
             stack._suspended = False
         if not ok:
             stack.clear()
         else:
-            # 重放出来的这些命令与日志一一对应（日志[k] = 第 k 条命令之前的
+            # 重建出来的这些命令与日志一一对应（日志[k] = 第 k 条命令之前的
             # 状态），把日志接上去，之后保存项目时历史原样写回，不会丢。
             stack._journal = list(entries)
             stack._dropped = 0
-        self.documentReplaced.emit()
+        if emit_replaced:
+            self.documentReplaced.emit()
         stack.setClean()
+        stack.indexChanged.emit(stack.index())
 
     def notify(self) -> None:
         self.documentChanged.emit()

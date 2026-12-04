@@ -170,16 +170,36 @@ def parse_stroke_json(path: str | Path, name: str | None = None) -> FontFamily:
 
     加载即把坐标压成紧凑数组（字形本体仍是首次使用才转换），度量按
     Y 范围扫描现算——大字库（2 万字形 / 57 万点）常驻内存从 117 MB
-    降到 ~5 MB。
+    降到 ~5 MB。优先走 Rust 原生单遍解析器，缺失时退回纯 Python 路径。
     """
     path = Path(path)
-    text = path.read_text(encoding="utf-8")
+    raw_bytes = path.read_bytes()
+    try:
+        from .. import _native
+        native_res = _native.parse_stroke_json_native(raw_bytes)
+    except Exception:
+        native_res = None
+
+    if native_res is not None:
+        chars, glyph_start, stroke_start, pts, ascent, descent = native_res
+        return FontFamily(
+            name=name or path.stem,
+            kind=KIND_STROKE_JSON,
+            units_per_em=1.0,
+            glyphs=_PackedStrokeGlyphs(chars, glyph_start, stroke_start, pts),
+            source=str(path),
+            ascent=ascent,
+            descent=descent,
+            default_advance=1.0,
+        )
+
+    text = raw_bytes.decode("utf-8")
     try:
         packed = _pack_glyphs(_iter_top_level(text))
     except Exception:
         # 顶层结构不是预期的「对象套数组」（手改过的字库等）：退回整份解析
         packed = _pack_glyphs(iter(json.loads(text).items()))
-    del text
+    del text, raw_bytes
     chars, glyph_start, stroke_start, pts = packed
     if not chars:
         raise ValueError(f"未能从 {path} 解析出任何字形")

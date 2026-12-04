@@ -405,6 +405,7 @@ def unify_inputs(root: QWidget, height: int = FIELD_HEIGHT,
       保留其板块规格——否则外层对话框会把内层大按钮面板压成普通高度；
     * ``button_height`` > 0 时按钮最小高度同步，行内混排不参差。
     """
+    pad = max(6, height // 5)
     for cls in (QAbstractSpinBox, QComboBox, QLineEdit):
         for w in root.findChildren(cls):
             if not _is_input(w) or _has_unified_owner(w):
@@ -417,8 +418,14 @@ def unify_inputs(root: QWidget, height: int = FIELD_HEIGHT,
             w.setSizePolicy(QSizePolicy.Policy.Expanding,
                             QSizePolicy.Policy.Fixed)
             w.setProperty("wsField", True)
+            # QStyleSheetStyle 下外层 SpinBox 的 padding 不作用于内部
+            # qt_spinbox_lineedit，直接用文本左边距保留左侧安全距离
+            if isinstance(w, QAbstractSpinBox):
+                le = w.lineEdit()
+                if le is not None:
+                    m = le.textMargins()
+                    le.setTextMargins(pad, m.top(), m.right(), m.bottom())
 
-    pad = max(6, height // 5)
     _apply_field_qss(root, height, pad)
     _UNIFIED_ROOTS[root] = (height, pad)
     if button_height:
