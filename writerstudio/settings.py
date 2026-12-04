@@ -33,6 +33,9 @@ K_DTR = "machine/dtr"                # 连接后 DTR 电平
 K_RTS = "machine/rts"                # 连接后 RTS 电平
 K_MACHINE_CONFIG = "machine/config_json"
 K_MACHINE_PROFILE = "machine/profile_json"
+K_PARAM_LOAD_MODE = "machine/param_load_mode"
+PARAM_MODE_LAST = "last_used"
+PARAM_MODE_FILE = "from_file"
 K_PEN_DEFAULTS_V2 = "machine/pen_defaults_v3"   # 抬落笔默认一次性迁移标记
 K_PEN_DEFAULTS_V4 = "machine/pen_defaults_v4"   # P40 书写参数一次性迁移标记
 K_PEN_MODE = "machine/pen_mode"
@@ -301,6 +304,18 @@ class Settings:
             self.set(K_MACHINE_PROFILE, json.dumps(data))
         except Exception:
             pass
+
+    def param_load_mode(self) -> str:
+        """打开项目时的参数读取模式（默认 ``last_used`` 使用上次使用的参数）。"""
+        val = str(self.get(K_PARAM_LOAD_MODE, "") or "").strip()
+        if val == PARAM_MODE_FILE:
+            return PARAM_MODE_FILE
+        return PARAM_MODE_LAST
+
+    def set_param_load_mode(self, mode: str) -> None:
+        """持久化参数读取模式（仅接受 ``last_used`` / ``from_file``）。"""
+        val = PARAM_MODE_FILE if mode == PARAM_MODE_FILE else PARAM_MODE_LAST
+        self.set(K_PARAM_LOAD_MODE, val)
 
     def baud(self, default: int = 115200) -> int:
         return self.get_int(K_BAUD, default)

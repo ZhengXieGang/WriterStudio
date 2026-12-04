@@ -94,7 +94,7 @@ from ..project import (
     regenerate_all,
     save_project,
 )
-from ..settings import Settings
+from ..settings import PARAM_MODE_FILE, Settings, _MemoryBackend
 from .canvas import CanvasView
 from .style import (
     ask_save_discard_cancel,
@@ -115,8 +115,13 @@ from .content_dialog import (
 from .controller import DocumentController, snapshot_object
 from . import filedialog
 from .font_panel import FontPanel
-from .gcode_preview import GCodePreviewDialog
+from .gcode_preview import GCodeEditorDialog, GCodePreviewDialog
 from .machine_panel import MachinePanel
+from ..machine.gcode_parser import (
+    is_gcode_path,
+    load_gcode_file,
+    parse_gcode,
+)
 from ..machine.serial_link import State as LinkState
 from .page_dialog import PageSetupDialog
 from .perturb_panel import PerturbPanel
@@ -153,6 +158,8 @@ class MainWindow(QMainWindow):
         self._dirty = False
         self._loaded_ready = False   # 初始化完成前不标记脏
         self.confirm_on_close = True  # 关闭前是否询问未保存修改（测试/自动化可关）
+        self._loaded_file_machine_params = None
+        self._gcode_editors: list[GCodeEditorDialog] = []
         self._pen_read_pending = False   # 「读取当前笔位」等待状态回报
         self._pen_register_pending = False   # 「以当前笔位校准标记」等待状态回报
         self._origin_job_pending = False  # 「以机械原点为起点」等待状态回报后再现场生成作业
@@ -282,6 +289,10 @@ class MainWindow(QMainWindow):
         self.act_open = QAction(tr("打开…"), self)
         self.act_open.setShortcut(QKeySequence.Open)
         self.act_open.triggered.connect(self._open_project)
+
+        self.act_open_gcode = QAction(tr("打开 / 编辑 G-code…"), self)
+        self.act_open_gcode.setToolTip(tr("打开外部 .gcode / .nc 文件，可视化预览、编辑并发送到机器"))
+        self.act_open_gcode.triggered.connect(self._open_gcode_dialog)
 
         self.act_save = QAction(tr("保存"), self)
         self.act_save.setShortcut(QKeySequence.Save)
@@ -586,6 +597,7 @@ class MainWindow(QMainWindow):
         m_file = mb.addMenu(tr("文件(&F)"))
         m_file.addAction(self.act_new)
         m_file.addAction(self.act_open)
+        m_file.addAction(self.act_open_gcode)
         m_file.addAction(self.act_save)
         m_file.addAction(self.act_save_as)
         self.recent_menu = QMenu(tr("最近打开"), self)
@@ -668,6 +680,7 @@ class MainWindow(QMainWindow):
 
         m_machine = mb.addMenu(tr("机器(&M)"))
         m_machine.addAction(self.act_gen_gcode)
+        m_machine.addAction(self.act_open_gcode)
         m_machine.addAction(self.act_export_gcode)
         m_machine.addSeparator()
         m_machine.addAction(self.act_send_job)
@@ -914,10 +927,15 @@ class MainWindow(QMainWindow):
         self.machine_dock = QDockWidget(tr("机器控制"), self)
         self.machine_dock.setObjectName("dock_machine")
         self.machine_dock.setAllowedAreas(Qt.LeftDockWidgetArea | Qt.RightDockWidgetArea)
-        self.machine_panel = MachinePanel(parent=self)
+        persist_cp = not isinstance(getattr(self.settings, "_b", None), _MemoryBackend)
+        self.machine_panel = MachinePanel(parent=self, persist_checkpoint=persist_cp)
         self.machine_panel.generateRequested.connect(self._generate_preview)
+        self.machine_panel.openGcodeRequested.connect(self._open_gcode_dialog)
         self.machine_panel.exportRequested.connect(self._export_gcode)
         self.machine_panel.sendRequested.connect(self._send_job)
+        self.machine_panel.paramLoadModeChanged.connect(self._on_param_load_mode_changed)
+        self.machine_panel.loadFileParamsRequested.connect(
+            self._apply_loaded_file_machine_params)
         self.machine_panel.readPenAsStartRequested.connect(self._on_read_pen_as_start)
         self.machine_panel.registerPenRequested.connect(self._on_register_pen)
         self.machine_panel.markStartPickRequested.connect(self._on_mark_start_toggled)
@@ -2092,7 +2110,7 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, tr("恢复失败"), str(exc))
             recovery.clear()
             return False
-        self._apply_project(project)
+        self._apply_project(project, force_load_params=True)
         self._set_current_path(None)      # 恢复到未命名文档，另存为准
         self._mark_dirty()                # 仍是未保存状态
         self.statusBar().showMessage(tr("已恢复上次未保存的内容，请另存为项目文件"),
@@ -2113,34 +2131,67 @@ class MainWindow(QMainWindow):
             history_pool=self.controller.saved_history_pool(),
         )
 
-    def _apply_project(self, project: ProjectData) -> None:
-        # 先恢复外部字体目录，再做重生成（缺字体时可回退到已存笔画）
+    def _apply_project(
+        self,
+        project: ProjectData,
+        *,
+        force_load_params: bool = False,
+    ) -> int:
+        # 先恢复外部字体目录，再做按需重生成（缺笔画/旧版缺框几何时重渲染）
         self._loaded_ready = False
+        added_fonts = 0
         for d in project.search_dirs:
             try:
-                self.font_manager.add_search_dir(d)
+                added_fonts += self.font_manager.add_search_dir(d)
             except Exception:
                 pass
-        self.font_panel.refresh()
-        n = regenerate_all(project, self.font_manager)
+        if added_fonts > 0:
+            self.font_panel.refresh()
+        n = regenerate_all(project, self.font_manager, only_missing=True)
         self.controller.set_document(project.document)
-        # 撤销历史日志重建（当前文档 = 最终状态，重放到此即可回撤）
-        self.controller.rebuild_history(project.history, project.history_pool)
-        # 机器配置与起点（含笔位标记）
-        self.machine_panel.config = project.machine_config.clone()
-        self.machine_panel.start_point = project.start_point.clone()
-        self.machine_panel._apply_config_to_ui()
+        # 撤销历史日志重建（当前文档 = 最终状态，跳过首次重放与重复场景信号）
+        self.controller.rebuild_history(
+            project.history, project.history_pool, emit_replaced=False)
+        # 始终保留文件内参数供用户在「参数」页按需手动载入
+        self._loaded_file_machine_params = (
+            project.machine_config.clone(),
+            project.start_point.clone(),
+        )
+        self.machine_panel.set_has_file_params(True)
+        # 按参数读取策略决定是否覆盖当前机器参数与写字起点（崩溃恢复强制载入快照内参数）
+        if force_load_params or self.machine_panel.param_load_mode() == PARAM_MODE_FILE:
+            self.machine_panel.config = project.machine_config.clone()
+            self.machine_panel.start_point = project.start_point.clone()
+            self.machine_panel._apply_config_to_ui()
+        else:
+            # 保留当前面板上的参数与起点：同步控件当前值并仅重画画布坐标标记
+            self.machine_panel.config = self.machine_panel.current_config()
         # 轴基线对齐到刚加载的描述：项目里的起点数据按项目自己的轴描述
         # 存的，下面的 _on_machine_config_changed 只刷新显示，不得把已加载
         # 的数据当作「旧描述」再做一次换算
         self._axis_state = self._axis_opts()
         self._on_machine_config_changed()
-        # 参考层
-        self.reference_panel.refresh()
         self.canvas.fit_page()
-        self._refresh_object_panel()
         self._loaded_ready = True
         return n
+
+    def _on_param_load_mode_changed(self, mode: str) -> None:
+        """参数读取策略变更时立即落盘，确保下次打开项目生效。"""
+        self.settings.set_param_load_mode(mode)
+        self.settings.sync()
+
+    def _apply_loaded_file_machine_params(self) -> None:
+        """用户主动点击「从当前文件载入参数」时应用当前打开项目里保存的参数。"""
+        pair = getattr(self, "_loaded_file_machine_params", None)
+        if not pair:
+            return
+        cfg, sp = pair
+        self.machine_panel.config = cfg.clone()
+        self.machine_panel.start_point = sp.clone()
+        self.machine_panel._apply_config_to_ui()
+        self._axis_state = self._axis_opts()
+        self._on_machine_config_changed()
+        self.statusBar().showMessage(tr("已从当前项目文件载入机器参数"), 4000)
 
     def _confirm_discard(self) -> bool:
         """有未保存修改时询问；返回 True 表示可以继续。
@@ -2166,21 +2217,74 @@ class MainWindow(QMainWindow):
                                      margin=self.settings.page_margin(10.0),
                                      preset_name=self.settings.page_preset_name("")))
         self.controller.set_document(doc)
+        self._loaded_file_machine_params = None
+        self.machine_panel.set_has_file_params(False)
         self._set_current_path(None)
         self._mark_clean()
         self.canvas.fit_page()
         self.statusBar().showMessage(tr("已新建项目"), 3000)
 
     def _open_project(self) -> None:
-        if not self._confirm_discard():
-            return
         start_dir = filedialog.start_dir()
         path, _ = QFileDialog.getOpenFileName(
-            self, tr("打开项目"), start_dir,
-            trf('WriterStudio 项目 (*{v0});;所有文件 (*)', v0=FILE_SUFFIX))
+            self, tr("打开文件"), start_dir,
+            trf('项目与 G-code (*{v0} *.gcode *.nc *.ngc);;WriterStudio 项目 (*{v0});;G-code 文件 (*.gcode *.nc *.ngc);;所有文件 (*)', v0=FILE_SUFFIX))
         if not path:
             return
+        if is_gcode_path(path):
+            self._open_gcode_path(path)
+            return
+        if not self._confirm_discard():
+            return
         self._load_project_path(path)
+
+    def _open_gcode_dialog(self) -> None:
+        """打开外部 G-code 文件并在独立编辑器窗口中预览/编辑/发送。"""
+        start_dir = filedialog.start_dir()
+        path, _ = QFileDialog.getOpenFileName(
+            self, tr("打开 G-code 文件"), start_dir,
+            tr("G-code 文件 (*.gcode *.nc *.ngc);;所有文件 (*)"))
+        if not path:
+            return
+        self._open_gcode_path(path)
+
+    def _open_gcode_path(self, path: str, *, show_dialog: bool = True) -> bool:
+        """加载指定的 `.gcode` / `.nc` / `.ngc` 文件并打开预览编辑器窗口。"""
+        try:
+            text = load_gcode_file(path)
+        except Exception as exc:
+            QMessageBox.critical(self, tr("打开失败"), f"{path}\n\n{exc}")
+            return False
+        prof = getattr(self.machine_panel.link, "profile", None)
+        accel_xy = float(getattr(prof, "accel_xy", 0.0) or 0.0) if prof else 0.0
+        parsed = parse_gcode(text, accel_xy=accel_xy)
+        dlg = GCodeEditorDialog(
+            text=text,
+            file_path=path,
+            parsed=parsed,
+            send_callback=self._send_raw_gcode,
+            machine_panel=self.machine_panel,
+            parent=self,
+        )
+        dlg.setAttribute(Qt.WA_DeleteOnClose, True)
+        self._gcode_editors.append(dlg)
+        dlg.finished.connect(
+            lambda _res, d=dlg: self._gcode_editors.remove(d)
+            if d in self._gcode_editors else None
+        )
+        self.settings.add_recent_file(path)
+        filedialog.remember(path)
+        self._rebuild_recent_menu()
+        self.statusBar().showMessage(
+            trf('已打开 G-code：{v0}（{v1} 条指令，绘制 {v2:.1f} mm）',
+                v0=Path(path).name, v1=parsed.command_count, v2=parsed.draw_length),
+            5000,
+        )
+        if show_dialog:
+            dlg.show()
+            dlg.raise_()
+            dlg.activateWindow()
+        return True
 
     def _load_project_path(self, path: str) -> bool:
         try:
@@ -2197,6 +2301,10 @@ class MainWindow(QMainWindow):
         msg = trf('已打开 {v0}', v0=Path(path).name)
         if n:
             msg += trf('（重新生成 {v0} 个对象）', v0=n)
+        if self.machine_panel.param_load_mode() == PARAM_MODE_FILE:
+            msg += tr("（已读取文件参数）")
+        else:
+            msg += tr("（保留上次参数）")
         self.statusBar().showMessage(msg, 4000)
         self._warn_if_shared(path)
         return True
@@ -2771,6 +2879,9 @@ class MainWindow(QMainWindow):
             self.settings.set("files/recent", recents)
             self._rebuild_recent_menu()
             return
+        if is_gcode_path(path):
+            self._open_gcode_path(path)
+            return
         if not self._confirm_discard():
             return
         self._load_project_path(path)
@@ -2817,10 +2928,11 @@ class MainWindow(QMainWindow):
                                            self.machine_panel.current_start_point())
         except Exception:
             logging.getLogger(__name__).exception("恢复机器配置失败，使用默认值")
-        # 面板散项（点动步长/速度、连接选项、单步/休眠、波特率）
+        # 面板散项（点动步长/速度、连接选项、单步/休眠、波特率、参数读取模式）
         try:
             self.machine_panel.apply_panel_state(self.settings.panel_state())
             self.machine_panel.set_baud(self.settings.baud())
+            self.machine_panel.set_param_load_mode(self.settings.param_load_mode())
         except Exception:
             logging.getLogger(__name__).exception("恢复面板参数失败，使用默认值")
         # 轴基线对齐到刚恢复的描述（理由同 _apply_project：存档里的起点
@@ -2858,6 +2970,7 @@ class MainWindow(QMainWindow):
         try:
             self.settings.set_panel_state(**self.machine_panel.panel_state())
             self.settings.set_baud(self.machine_panel.baud())
+            self.settings.set_param_load_mode(self.machine_panel.param_load_mode())
         except Exception:
             pass
         try:
@@ -2892,6 +3005,11 @@ class MainWindow(QMainWindow):
                          [300, 300, 300], Qt.Horizontal)
 
     def closeEvent(self, event) -> None:
+        # 先关闭未关闭的 G-code 编辑窗口（若用户取消则阻止主窗口关闭）
+        for ed in list(getattr(self, "_gcode_editors", [])):
+            if not ed.close():
+                event.ignore()
+                return
         # 先结束笔画编辑（丢弃未松手的预览），再判断是否未保存
         if hasattr(self, "stroke_editor") and self.stroke_editor.active:
             self._exit_stroke_edit()
@@ -3028,7 +3146,14 @@ class MainWindow(QMainWindow):
             if s.points[0] != cur:
                 travels.append((cur, s.points[0]))
             cur = s.points[-1]
-        dlg = GCodePreviewDialog(result, ordered, travels, self)
+        dlg = GCodePreviewDialog(
+            result,
+            ordered,
+            travels,
+            self,
+            send_callback=self._send_raw_gcode,
+            machine_panel=self.machine_panel,
+        )
         dlg.exec()
 
     def _export_gcode(self) -> None:
@@ -3164,9 +3289,56 @@ class MainWindow(QMainWindow):
         result = self._build_gcode(optimize=True)
         self._dispatch_job(result)
 
-    def _dispatch_job(self, result) -> None:
+    def _send_raw_gcode(
+        self,
+        lines: list[str],
+        draw_length: float = 0.0,
+        source_name: str = "",
+        pen_hint: dict | None = None,
+    ) -> bool:
+        """直接将给定的 G-code 行序列发送到当前已连接机器（供 G-code 编辑器/预览窗口调用）。"""
+        link = self.machine_panel.link
+        if not link.connected:
+            QMessageBox.warning(self, tr("未连接"), tr("请先在机器面板连接串口。"))
+            return False
+        if link.state is LinkState.ALARM:
+            QMessageBox.warning(
+                self, tr("机器报警"),
+                tr("控制器处于 ALARM 状态，作业不会被执行。\n"
+                "请先回零（$H）或解锁（$X）再发送。"))
+            return False
+        if link.state.value in ("running", "paused"):
+            QMessageBox.information(self, tr("正在发送"), tr("已有作业在发送中。"))
+            return False
+        self.machine_panel.cancel_pen_test()
         try:
-            self.machine_panel.link.load_job(result.lines)
+            link.load_job(
+                lines,
+                source_name=source_name,
+                draw_length=draw_length,
+                pen_hint=pen_hint,
+            )
+        except Exception as exc:
+            self.statusBar().showMessage(trf('发送失败：{v0}', v0=exc), 6000)
+            return False
+        self.machine_panel.add_draw_length(draw_length)
+        self.machine_panel.set_progress(
+            trf('发送中：0%（0/{v0} 行）', v0=len(lines)))
+        if source_name:
+            self.statusBar().showMessage(
+                trf('已发送 {v0}（{v1} 行）', v0=source_name, v1=len(lines)),
+                4000,
+            )
+        return True
+
+    def _dispatch_job(self, result, source_name: str = "") -> None:
+        name = source_name or (Path(self.project_path).name if self.project_path else "")
+        try:
+            self.machine_panel.link.load_job(
+                result.lines,
+                source_name=name,
+                draw_length=result.draw_length,
+            )
         except Exception as exc:
             self.statusBar().showMessage(trf('发送失败：{v0}', v0=exc), 6000)
             return

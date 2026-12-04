@@ -1,37 +1,61 @@
-"""G-code 预览对话框：路径可视化 + 文本 + 统计。"""
+"""G-code 预览与编辑器对话框：交互式路径可视化 + 行号代码编辑 + 直接发送。"""
 
 from __future__ import annotations
 
-from typing import Optional
+from pathlib import Path
+from typing import Callable, Optional
 
-from PySide6.QtCore import QPointF, Qt
-from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen
+from PySide6.QtCore import QPointF, QRect, QSize, Qt, QTimer
+from PySide6.QtGui import (
+    QColor,
+    QFont,
+    QKeySequence,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QShortcut,
+    QTextFormat,
+    QTransform,
+)
 from PySide6.QtWidgets import (
+    QCheckBox,
     QDialog,
-    QDialogButtonBox,
+    QFileDialog,
     QHBoxLayout,
     QLabel,
+    QMessageBox,
     QPlainTextEdit,
+    QPushButton,
     QSplitter,
+    QTextEdit,
     QVBoxLayout,
     QWidget,
 )
 
-
-from ..i18n import tr, trf
+from .. import _native as native_mod
 from ..core.strokes import Stroke
+from ..i18n import tr, trf
+from ..machine.config import PEN_LASER, PEN_M3M5, PEN_M7M9, PEN_SERVO_ANGLE, PEN_Z
 from ..machine.gcode_gen import GCodeResult, format_duration
-from .style import fit_dialog_to_screen, localize_dialog_buttons, set_role
+from ..machine.gcode_parser import (
+    ParsedGCode,
+    load_gcode_file,
+    parse_gcode,
+    save_gcode_file,
+)
+from ..machine.serial_link import State
+from . import filedialog
+from .style import (
+    ask_save_discard_cancel,
+    fit_dialog_to_screen,
+    localize_dialog_buttons,
+    set_role,
+)
 from .theme import semantic_color
 
 
 class GCodePreview(QWidget):
-    """把 G-code 的绘制路径画出来（含空程虚线与起终点）。
-
-    路径在 :meth:`set_paths` 里一次性构建成 :class:`QPainterPath`（mm 坐标），
-    绘制时经画笔变换映射到像素——整页手写（数万段）重绘从逐段 ``drawLine``
-    变成一次 ``drawPath``，拖动分隔条/缩放窗口不再发卡。
-    """
+    """把 G-code 的绘制路径画出来（含空程虚线、起点与滚轮缩放/拖拽平移）。"""
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -39,8 +63,27 @@ class GCodePreview(QWidget):
         self.travels: list[tuple[tuple[float, float], tuple[float, float]]] = []
         self._ink_path: Optional[QPainterPath] = None
         self._travel_path: Optional[QPainterPath] = None
+        self._native_mesh: Optional[native_mod.NativeStrokeMesh] = None
         self._rect_cache = None
+        self._invert_y_display: bool = False
+        self._user_zoom: float = 1.0
+        self._user_pan: QPointF = QPointF(0.0, 0.0)
+        self._dragging: bool = False
+        self._drag_last = QPointF()
         self.setMinimumSize(360, 280)
+
+    def set_invert_y_display(self, on: bool) -> None:
+        """切换预览是否翻转 Y 轴（适配不同坐标原点方向的机器导出文件）。"""
+        flag = bool(on)
+        if self._invert_y_display != flag:
+            self._invert_y_display = flag
+            self.update()
+
+    def reset_view(self) -> None:
+        """恢复自适应居中视图。"""
+        self._user_zoom = 1.0
+        self._user_pan = QPointF(0.0, 0.0)
+        self.update()
 
     def set_paths(self, strokes: list[Stroke],
                   travels: Optional[list[tuple]] = None) -> None:
@@ -48,6 +91,11 @@ class GCodePreview(QWidget):
         self.travels = travels or []
         self._ink_path = None
         self._travel_path = None
+        self._native_mesh = (
+            native_mod.NativeStrokeMesh.from_strokes(strokes)
+            if native_mod.is_available()
+            else None
+        )
         self._rect_cache = None
         self.update()
 
@@ -56,9 +104,14 @@ class GCodePreview(QWidget):
             return self._rect_cache
         from ..core.geometry import BBox
         box = BBox()
-        for s in self.strokes:
-            for p in s.points:
-                box.expand(p)
+        if self._native_mesh is not None and not self._native_mesh.is_empty:
+            r = self._native_mesh.bbox()
+            box.expand((r.left(), r.top()))
+            box.expand((r.right(), r.bottom()))
+        else:
+            for s in self.strokes:
+                for p in s.points:
+                    box.expand(p)
         for a, b in self.travels:
             box.expand(a)
             box.expand(b)
@@ -67,19 +120,98 @@ class GCodePreview(QWidget):
 
     def _build_paths(self) -> None:
         """mm 坐标的绘制路径与空程路径（各构建一次，重绘复用）。"""
-        ink = QPainterPath()
-        for s in self.strokes:
-            if len(s.points) < 2:
-                continue
-            ink.moveTo(*s.points[0])
-            for p in s.points[1:]:
-                ink.lineTo(*p)
+        if self._native_mesh is None:
+            ink = QPainterPath()
+            for s in self.strokes:
+                if len(s.points) < 2:
+                    continue
+                ink.moveTo(*s.points[0])
+                for p in s.points[1:]:
+                    ink.lineTo(*p)
+            self._ink_path = ink
         travel = QPainterPath()
         for a, b in self.travels:
             travel.moveTo(*a)
             travel.lineTo(*b)
-        self._ink_path = ink
         self._travel_path = travel
+
+    def _compute_transform(self, box) -> tuple[float, float, float, float]:
+        """计算 `(scale_x, scale_y, tx, ty)`，保证原生渲染、回退路径与起点标记完全同源。
+
+        映射方程：``px = scale_x * x + tx``，``py = scale_y * y + ty``。
+        """
+        w = max(1e-6, box.width)
+        h = max(1e-6, box.height)
+        margin = 12.0
+        sx_base = (self.width() - 2 * margin) / w
+        sy_base = (self.height() - 2 * margin) / h
+        s = min(sx_base, sy_base) * self._user_zoom
+        cx = (box.x0 + box.x1) * 0.5
+        cy = (box.y0 + box.y1) * 0.5
+        view_cx = self.width() * 0.5 + self._user_pan.x()
+        view_cy = self.height() * 0.5 + self._user_pan.y()
+        # 默认 mm（Y 向上）→ 像素（Y 向下）即 scale_y = -s；翻转预览则 scale_y = +s
+        scale_x = s
+        scale_y = s if self._invert_y_display else -s
+        tx = view_cx - scale_x * cx
+        ty = view_cy - scale_y * cy
+        return scale_x, scale_y, tx, ty
+
+    def wheelEvent(self, event) -> None:
+        delta = event.angleDelta().y()
+        if delta == 0:
+            return
+        factor = 1.15 if delta > 0 else (1.0 / 1.15)
+        new_zoom = max(0.2, min(50.0, self._user_zoom * factor))
+        ratio = new_zoom / self._user_zoom
+        if abs(ratio - 1.0) > 1e-6:
+            pos = event.position()
+            vcx = self.width() * 0.5
+            vcy = self.height() * 0.5
+            # 围绕鼠标所在位置缩放
+            dx = pos.x() - (vcx + self._user_pan.x())
+            dy = pos.y() - (vcy + self._user_pan.y())
+            self._user_pan = QPointF(
+                pos.x() - vcx - dx * ratio,
+                pos.y() - vcy - dy * ratio,
+            )
+            self._user_zoom = new_zoom
+            self.update()
+        event.accept()
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() in (Qt.LeftButton, Qt.MiddleButton):
+            self._dragging = True
+            self._drag_last = event.position()
+            self.setCursor(Qt.ClosedHandCursor)
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:
+        if self._dragging:
+            cur = event.position()
+            self._user_pan += cur - self._drag_last
+            self._drag_last = cur
+            self.update()
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:
+        if self._dragging:
+            self._dragging = False
+            self.unsetCursor()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def mouseDoubleClickEvent(self, event) -> None:
+        if event.button() == Qt.LeftButton:
+            self.reset_view()
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
 
     def paintEvent(self, event) -> None:
         p = QPainter(self)
@@ -89,39 +221,67 @@ class GCodePreview(QWidget):
         if box.is_empty:
             p.setPen(QColor(120, 120, 120))
             p.drawText(self.rect(), Qt.AlignCenter, tr("无路径"))
+            p.setBrush(Qt.NoBrush)
+            p.setPen(QPen(QColor(semantic_color("preview_border")), 1))
+            p.drawRect(0, 0, self.width() - 1, self.height() - 1)
             return
 
-        w = max(1e-6, box.width)
-        h = max(1e-6, box.height)
-        margin = 12.0
-        sx = (self.width() - 2 * margin) / w
-        sy = (self.height() - 2 * margin) / h
-        s = min(sx, sy)
-
-        if self._ink_path is None or self._travel_path is None:
+        if self._travel_path is None or (self._native_mesh is None and self._ink_path is None):
             self._build_paths()
 
-        # mm（Y 向上）→ 像素（Y 向下）的画笔变换；线宽用 cosmetic 保持像素宽
+        scale_x, scale_y, tx, ty = self._compute_transform(box)
+
         p.save()
-        p.translate(margin - box.x0 * s, self.height() - margin - box.y0 * s)
-        p.scale(s, -s)
-        tp = QPen(QColor(200, 120, 120))
-        tp.setCosmetic(True)
-        tp.setStyle(Qt.DashLine)
-        p.setPen(tp)
-        p.drawPath(self._travel_path)
-        pen = QPen(QColor(30, 60, 160))
-        pen.setCosmetic(True)
-        pen.setWidthF(1.3)
-        p.setPen(pen)
-        p.drawPath(self._ink_path)
+        p.translate(tx, ty)
+        p.scale(scale_x, scale_y)
+        if self.travels:
+            tp = QPen(QColor(200, 120, 120))
+            tp.setCosmetic(True)
+            tp.setStyle(Qt.DashLine)
+            p.setPen(tp)
+            p.drawPath(self._travel_path)
+        if self._native_mesh is None or not native_mod.is_available():
+            pen = QPen(QColor(30, 60, 160))
+            pen.setCosmetic(True)
+            pen.setWidthF(1.3)
+            p.setPen(pen)
+            p.drawPath(self._ink_path)
         p.restore()
 
+        if self._native_mesh is not None and native_mod.is_available() and not self._native_mesh.is_empty:
+            dpr = max(1.0, float(self.devicePixelRatioF() or 1.0))
+            pw = max(1, int(round(self.width() * dpr)))
+            ph = max(1, int(round(self.height() * dpr)))
+            transform6 = (
+                scale_x * dpr,
+                0.0,
+                0.0,
+                scale_y * dpr,
+                tx * dpr,
+                ty * dpr,
+            )
+            img = native_mod.get_gui_renderer().render_to_image(
+                self._native_mesh,
+                transform6,
+                pw,
+                ph,
+                1.3,
+                (30, 60, 160, 255),
+                draw_single_points=False,
+            )
+            if img is not None:
+                img.setDevicePixelRatio(dpr)
+                p.save()
+                p.setWorldTransform(QTransform())
+                p.setRenderHint(QPainter.SmoothPixmapTransform, False)
+                p.drawImage(QPointF(0.0, 0.0), img)
+                p.restore()
+
         # 起点标记
-        if self.strokes:
+        if self.strokes and self.strokes[0].points:
             first = self.strokes[0].points[0]
-            fx = margin - box.x0 * s + first[0] * s
-            fy = self.height() - margin - box.y0 * s - first[1] * s
+            fx = scale_x * first[0] + tx
+            fy = scale_y * first[1] + ty
             p.setBrush(QColor(0, 160, 0))
             p.setPen(Qt.NoPen)
             p.drawEllipse(QPointF(fx, fy), 4, 4)
@@ -132,47 +292,208 @@ class GCodePreview(QWidget):
         p.drawRect(0, 0, self.width() - 1, self.height() - 1)
 
 
-class GCodePreviewDialog(QDialog):
-    def __init__(self, result: GCodeResult, strokes: list[Stroke],
-                 travels: Optional[list[tuple]] = None,
-                 parent=None) -> None:
-        super().__init__(parent)
-        self.setWindowTitle(tr("G-code 预览"))
-        self.resize(900, 620)
+class _LineNumberArea(QWidget):
+    """代码编辑器左侧行号区。"""
 
+    def __init__(self, editor: "_GCodeCodeEdit") -> None:
+        super().__init__(editor)
+        self._editor = editor
+
+    def sizeHint(self) -> QSize:
+        return QSize(self._editor.line_number_area_width(), 0)
+
+    def paintEvent(self, event) -> None:
+        self._editor.paint_line_numbers(event)
+
+
+class _GCodeCodeEdit(QPlainTextEdit):
+    """带左侧行号与当前行高亮的等宽 G-code 文本编辑器。"""
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        f = QFont("monospace")
+        f.setStyleHint(QFont.Monospace)
+        self.setFont(f)
+        self.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        self._line_area = _LineNumberArea(self)
+        self.blockCountChanged.connect(self._update_line_number_width)
+        self.updateRequest.connect(self._update_line_number_area)
+        self.cursorPositionChanged.connect(self._highlight_current_line)
+        self._update_line_number_width(0)
+        self._highlight_current_line()
+
+    def line_number_area_width(self) -> int:
+        digits = len(str(max(1, self.blockCount())))
+        return 10 + self.fontMetrics().horizontalAdvance("9") * digits
+
+    def _update_line_number_width(self, _count: int) -> None:
+        self.setViewportMargins(self.line_number_area_width(), 0, 0, 0)
+
+    def _update_line_number_area(self, rect: QRect, dy: int) -> None:
+        if dy:
+            self._line_area.scroll(0, dy)
+        else:
+            self._line_area.update(0, rect.y(), self._line_area.width(), rect.height())
+        if rect.contains(self.viewport().rect()):
+            self._update_line_number_width(0)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        cr = self.contentsRect()
+        self._line_area.setGeometry(
+            QRect(cr.left(), cr.top(), self.line_number_area_width(), cr.height())
+        )
+
+    def _highlight_current_line(self) -> None:
+        sels = []
+        if not self.isReadOnly():
+            sel = QTextEdit.ExtraSelection()
+            base = self.palette().base().color()
+            hl = (
+                QColor(255, 255, 255, 18)
+                if base.lightness() < 128
+                else QColor(0, 0, 0, 14)
+            )
+            sel.format.setBackground(hl)
+            sel.format.setProperty(QTextFormat.FullWidthSelection, True)
+            sel.cursor = self.textCursor()
+            sel.cursor.clearSelection()
+            sels.append(sel)
+        self.setExtraSelections(sels)
+
+    def paint_line_numbers(self, event) -> None:
+        painter = QPainter(self._line_area)
+        base = self.palette().base().color()
+        is_dark = base.lightness() < 128
+        bg = QColor(36, 39, 46) if is_dark else QColor(242, 244, 247)
+        fg = QColor(135, 142, 155) if is_dark else QColor(120, 128, 140)
+        painter.fillRect(event.rect(), bg)
+
+        block = self.firstVisibleBlock()
+        block_num = block.blockNumber()
+        top = round(
+            self.blockBoundingGeometry(block).translated(self.contentOffset()).top()
+        )
+        bottom = top + round(self.blockBoundingRect(block).height())
+        lh = self.fontMetrics().height()
+
+        while block.isValid() and top <= event.rect().bottom():
+            if block.isVisible() and bottom >= event.rect().top():
+                painter.setPen(fg)
+                painter.drawText(
+                    0,
+                    top,
+                    self._line_area.width() - 5,
+                    lh,
+                    Qt.AlignRight | Qt.AlignVCenter,
+                    str(block_num + 1),
+                )
+            block = block.next()
+            top = bottom
+            bottom = top + round(self.blockBoundingRect(block).height())
+            block_num += 1
+
+
+def _pen_mode_display(parsed: ParsedGCode) -> str:
+    """把自动推断到的抬落笔方式格式化为简短中文描述。"""
+    m = parsed.inferred_pen_mode
+    if m == PEN_Z and parsed.inferred_pen_up_z is not None:
+        if parsed.inferred_pen_down_z is not None:
+            return trf(
+                'Z 轴（抬 {v0:g} / 落 {v1:g} mm）',
+                v0=parsed.inferred_pen_up_z,
+                v1=parsed.inferred_pen_down_z,
+            )
+        return trf('Z 轴（抬 {v0:g} mm）', v0=parsed.inferred_pen_up_z)
+    if m == PEN_SERVO_ANGLE:
+        return tr("舵机角度 (S)")
+    if m == PEN_M3M5:
+        return tr("主轴 M3/M5")
+    if m == PEN_M7M9:
+        return tr("冷却 M7/M9")
+    if m == PEN_LASER:
+        return tr("激光 M3/S")
+    return tr("G0 空程 / G1 绘制")
+
+
+class GCodeEditorDialog(QDialog):
+    """可编辑 G-code 的预览、保存与直接发送到机器窗口。"""
+
+    def __init__(
+        self,
+        *,
+        text: str = "",
+        file_path: Optional[str] = None,
+        parsed: Optional[ParsedGCode] = None,
+        strokes: Optional[list[Stroke]] = None,
+        travels: Optional[list[tuple]] = None,
+        result: Optional[GCodeResult] = None,
+        send_callback: Optional[Callable[[list[str], float, str, Optional[dict]], bool]] = None,
+        machine_panel=None,
+        parent=None,
+    ) -> None:
+        super().__init__(parent)
+        self._file_path: Optional[str] = str(file_path) if file_path else None
+        self._send_callback = send_callback
+        self._machine_panel = machine_panel
+        self._parsed: Optional[ParsedGCode] = parsed
+        self._result: Optional[GCodeResult] = result
+        self._dirty: bool = False
+        self.confirm_on_close: bool = True
+
+        self._reparse_timer = QTimer(self)
+        self._reparse_timer.setSingleShot(True)
+        self._reparse_timer.timeout.connect(self._reparse_from_text)
+
+        self.resize(960, 660)
         root = QVBoxLayout(self)
+        root.setSpacing(6)
+
+        # ---- 顶部工具条 ----
+        bar = QHBoxLayout()
+        bar.setSpacing(6)
+        self.open_btn = QPushButton(tr("打开 G-code…"))
+        self.open_btn.clicked.connect(self.open_file)
+        self.save_btn = QPushButton(tr("保存"))
+        self.save_btn.setToolTip(tr("保存到当前文件（Ctrl+S）"))
+        self.save_btn.clicked.connect(self.save_file)
+        self.save_as_btn = QPushButton(tr("另存为…"))
+        self.save_as_btn.clicked.connect(self.save_file_as)
+        self.reload_btn = QPushButton(tr("重新载入"))
+        self.reload_btn.clicked.connect(self.reload_file)
+        self.reload_btn.setEnabled(bool(self._file_path))
+        self.invert_y_check = QCheckBox(tr("翻转 Y 轴预览"))
+        self.invert_y_check.setToolTip(
+            tr("仅影响左侧路径显示方向（部分机器原点在左上角时导出的 Y 坐标为负值），不改写 G-code 内容。"))
+        self.invert_y_check.toggled.connect(self._on_invert_y_toggled)
+
+        for w in (self.open_btn, self.save_btn, self.save_as_btn, self.reload_btn):
+            bar.addWidget(w)
+        bar.addStretch(1)
+        bar.addWidget(self.invert_y_check)
+        root.addLayout(bar)
+
+        # ---- 中部分栏：左侧路径预览 + 右侧 G-code 代码编辑 ----
         split = QSplitter(Qt.Horizontal)
         root.addWidget(split, 1)
 
         self.preview = GCodePreview()
-        self.preview.set_paths(strokes, travels)
         split.addWidget(self.preview)
 
-        self.text = QPlainTextEdit()
-        self.text.setReadOnly(True)
-        f = QFont("monospace")
-        f.setStyleHint(QFont.Monospace)
-        self.text.setFont(f)
-        self.text.setPlainText(result.text())
+        self.text = _GCodeCodeEdit()
         split.addWidget(self.text)
-        split.setSizes([520, 380])
+        split.setSizes([520, 440])
 
-        info_text = (
-            trf('共 {v0} 行\u3000|\u3000笔画 {v1} 条\u3000|\u3000绘制 {v2:.1f} mm\u3000|\u3000空程 {v3:.1f} mm\u3000|\u3000预计 {v4}', v0=len(result.lines), v1=result.stroke_count, v2=result.draw_length, v3=result.travel_length, v4=format_duration(result.estimated_seconds)))
-        if getattr(result, "suggested_draw_feed", 0.0) > 0:
-            # 加速度感知估算发现「设置的进给跑不出来」：短笔画受加速度
-            # 限制峰速有物理上限，给一条可达速度的建议（只建议不代改）
-            info_text += (
-                trf('\n提示：当前书写速度按本机加速度跑不满，一半笔画实际可达约 {v0:.0f} mm/min（耗时估算已按真实速度模型计算）', v0=result.suggested_draw_feed))
-        info = QLabel(info_text)
-        info.setWordWrap(True)
-        root.addWidget(info)
+        # ---- 统计信息 ----
+        self.info_label = QLabel()
+        self.info_label.setWordWrap(True)
+        root.addWidget(self.info_label)
 
-        # 图例条：蓝线绘制 / 红虚线空程 / 绿点起点
+        # ---- 底部图例 + 机器控制/发送按钮 ----
         legend_row = QHBoxLayout()
         legend_row.setContentsMargins(0, 0, 0, 0)
         legend_row.setSpacing(14)
-        for swatch, color, text in (
+        for swatch, color, label_txt in (
             ("━", "#1e3ca0", tr("绘制路径")),
             ("┄", "#c87878", tr("空程移动")),
             ("●", "#00a000", tr("起点")),
@@ -182,17 +503,351 @@ class GCodePreviewDialog(QDialog):
             item.setSpacing(4)
             mark = QLabel(swatch)
             mark.setStyleSheet(f"color: {color}; font-weight: bold;")
-            lab = QLabel(text)
+            lab = QLabel(label_txt)
             set_role(lab, "muted")
             item.addWidget(mark)
             item.addWidget(lab)
             legend_row.addLayout(item)
         legend_row.addStretch(1)
 
-        buttons = QDialogButtonBox(QDialogButtonBox.Close)
-        buttons.rejected.connect(self.reject)
-        buttons.accepted.connect(self.accept)
-        legend_row.addWidget(buttons)
+        self.send_btn = QPushButton(tr("发送到机器"))
+        set_role(self.send_btn, "primary")
+        self.send_btn.clicked.connect(self._on_send_clicked)
+        self.pause_btn = QPushButton(tr("暂停"))
+        self.pause_btn.clicked.connect(self._on_pause_clicked)
+        self.abort_btn = QPushButton(tr("中止"))
+        set_role(self.abort_btn, "danger")
+        self.abort_btn.clicked.connect(self._on_abort_clicked)
+        self.close_btn = QPushButton(tr("关闭"))
+        self.close_btn.clicked.connect(self.close)
+
+        has_machine_ctrl = (self._send_callback is not None or self._machine_panel is not None)
+        self.send_btn.setVisible(self._send_callback is not None)
+        self.pause_btn.setVisible(has_machine_ctrl and self._machine_panel is not None)
+        self.abort_btn.setVisible(has_machine_ctrl and self._machine_panel is not None)
+        for btn in (self.send_btn, self.pause_btn, self.abort_btn, self.close_btn):
+            legend_row.addWidget(btn)
         root.addLayout(legend_row)
+
+        # 快捷键 Ctrl+S 保存
+        sc_save = QShortcut(QKeySequence.Save, self)
+        sc_save.activated.connect(self.save_file)
+
+        # 初始化文本与预览
+        init_text = text if text else (result.text() if result is not None else "")
+        self.text.blockSignals(True)
+        self.text.setPlainText(init_text)
+        self.text.blockSignals(False)
+
+        if self._parsed is None and (strokes is None or result is None):
+            self._parsed = parse_gcode(
+                init_text,
+                accel_xy=self._accel_xy(),
+            )
+        if self._parsed is not None:
+            self.preview.set_paths(self._parsed.strokes, self._parsed.travels)
+        elif strokes is not None:
+            self.preview.set_paths(strokes, travels)
+        self._update_info_label()
+        self._update_title()
+
+        self.text.textChanged.connect(self._on_text_changed)
+
+        self._state_timer: Optional[QTimer] = None
+        if self._machine_panel is not None:
+            self._sync_machine_buttons()
+            self._state_timer = QTimer(self)
+            self._state_timer.timeout.connect(self._sync_machine_buttons)
+            self._state_timer.start(150)
+
         localize_dialog_buttons(self)
-        fit_dialog_to_screen(self, 900, 620)
+        fit_dialog_to_screen(self, 960, 660)
+
+    def _accel_xy(self) -> float:
+        if self._machine_panel is None:
+            return 0.0
+        prof = getattr(self._machine_panel.link, "profile", None)
+        if prof is None:
+            return 0.0
+        return float(getattr(prof, "accel_xy", 0.0) or 0.0)
+
+    def _on_invert_y_toggled(self, checked: bool) -> None:
+        self.preview.set_invert_y_display(checked)
+
+    def _on_text_changed(self) -> None:
+        if not self._dirty:
+            self._dirty = True
+            self._update_title()
+        delay = 800 if self.text.blockCount() > 20000 else 350
+        self._reparse_timer.start(delay)
+
+    def _reparse_from_text(self) -> ParsedGCode:
+        parsed = parse_gcode(
+            self.text.toPlainText(),
+            accel_xy=self._accel_xy(),
+        )
+        self._parsed = parsed
+        self._result = None
+        self.preview.set_paths(parsed.strokes, parsed.travels)
+        self._update_info_label()
+        return parsed
+
+    def current_parsed(self) -> ParsedGCode:
+        """若存在待执行的防抖重解析则立即执行，确保发送与统计都是最新版本。"""
+        if self._reparse_timer.isActive():
+            self._reparse_timer.stop()
+            return self._reparse_from_text()
+        if self._parsed is None:
+            return self._reparse_from_text()
+        return self._parsed
+
+    def _update_title(self) -> None:
+        name = Path(self._file_path).name if self._file_path else tr("G-code 预览")
+        mark = " *" if self._dirty else ""
+        if self._file_path:
+            self.setWindowTitle(trf('G-code 编辑器 — {v0}{v1}', v0=name, v1=mark))
+        else:
+            self.setWindowTitle(f"{name}{mark}")
+
+    def _update_info_label(self) -> None:
+        if self._parsed is not None:
+            p = self._parsed
+            raw_lines = self.text.blockCount()
+            parts = [
+                trf(
+                    '共 {v0} 行（有效 {v1} 条）\u3000|\u3000笔画 {v2} 条\u3000|\u3000绘制 {v3:.1f} mm\u3000|\u3000空程 {v4:.1f} mm\u3000|\u3000预计 {v5}',
+                    v0=raw_lines,
+                    v1=p.command_count,
+                    v2=p.stroke_count,
+                    v3=p.draw_length,
+                    v4=p.travel_length,
+                    v5=format_duration(p.estimated_seconds),
+                )
+            ]
+            extra = [trf('笔控：{v0}', v0=_pen_mode_display(p))]
+            if p.bounds is not None:
+                x0, x1, y0, y1 = p.bounds
+                extra.append(
+                    trf('范围 X[{v0:.1f}, {v1:.1f}] Y[{v2:.1f}, {v3:.1f}] mm',
+                        v0=x0, v1=x1, v2=y0, v3=y1)
+                )
+            if p.z_range is not None:
+                extra.append(trf('Z[{v0:g}, {v1:g}]', v0=p.z_range[0], v1=p.z_range[1]))
+            parts.append("\u3000|\u3000".join(extra))
+            self.info_label.setText("\n".join(parts))
+            return
+
+        if self._result is not None:
+            r = self._result
+            info_text = trf(
+                '共 {v0} 行\u3000|\u3000笔画 {v1} 条\u3000|\u3000绘制 {v2:.1f} mm\u3000|\u3000空程 {v3:.1f} mm\u3000|\u3000预计 {v4}',
+                v0=len(r.lines),
+                v1=r.stroke_count,
+                v2=r.draw_length,
+                v3=r.travel_length,
+                v4=format_duration(r.estimated_seconds),
+            )
+            if getattr(r, "suggested_draw_feed", 0.0) > 0:
+                info_text += trf(
+                    '\n提示：当前书写速度按本机加速度跑不满，一半笔画实际可达约 {v0:.0f} mm/min（耗时估算已按真实速度模型计算）',
+                    v0=r.suggested_draw_feed,
+                )
+            self.info_label.setText(info_text)
+
+    def _sync_machine_buttons(self) -> None:
+        mp = self._machine_panel
+        if mp is None:
+            return
+        link = mp.link
+        st = link.state
+        self.send_btn.setEnabled(
+            st not in (State.RUNNING, State.PAUSED, State.ALARM)
+        )
+        if st is State.PAUSED:
+            self.pause_btn.setText(tr("继续"))
+            self.pause_btn.setEnabled(True)
+        elif st is State.RUNNING:
+            self.pause_btn.setText(tr("暂停"))
+            self.pause_btn.setEnabled(True)
+        else:
+            self.pause_btn.setText(tr("暂停"))
+            self.pause_btn.setEnabled(False)
+        self.abort_btn.setEnabled(st in (State.RUNNING, State.PAUSED))
+
+    def _on_send_clicked(self) -> None:
+        if self._send_callback is None:
+            return
+        # 若从「生成预览」打开且未做任何编辑，直接沿用原生成结果，避免重解析丢失自定义指令或切换预览坐标系
+        if not self._dirty and self._result is not None:
+            raw_lines = [ln.strip() for ln in self._result.lines if ln.strip()]
+            if not raw_lines:
+                QMessageBox.information(self, tr("发送到机器"), tr("当前没有可发送的 G-code 指令。"))
+                return
+            source_name = Path(self._file_path).name if self._file_path else tr("G-code 预览")
+            self._send_callback(
+                raw_lines,
+                float(self._result.draw_length or 0.0),
+                source_name,
+                None,
+            )
+            self._sync_machine_buttons()
+            return
+        parsed = self.current_parsed()
+        if not parsed.lines:
+            QMessageBox.information(self, tr("发送到机器"), tr("当前没有可发送的 G-code 指令。"))
+            return
+        pen_hint: dict = {}
+        if parsed.inferred_pen_mode:
+            pen_hint["pen_mode"] = parsed.inferred_pen_mode
+        if parsed.inferred_pen_up_z is not None:
+            pen_hint["pen_up_z"] = parsed.inferred_pen_up_z
+        if parsed.inferred_pen_down_z is not None:
+            pen_hint["pen_down_z"] = parsed.inferred_pen_down_z
+        if parsed.inferred_pen_up_s is not None:
+            pen_hint["pen_up_s"] = parsed.inferred_pen_up_s
+        if parsed.inferred_pen_down_s is not None:
+            pen_hint["pen_down_s"] = parsed.inferred_pen_down_s
+        source_name = Path(self._file_path).name if self._file_path else tr("G-code 编辑器")
+        self._send_callback(
+            parsed.lines,
+            parsed.draw_length,
+            source_name,
+            pen_hint or None,
+        )
+        self._sync_machine_buttons()
+
+    def _on_pause_clicked(self) -> None:
+        if self._machine_panel is not None:
+            self._machine_panel._toggle_pause()
+            self._sync_machine_buttons()
+
+    def _on_abort_clicked(self) -> None:
+        if self._machine_panel is not None:
+            self._machine_panel._abort()
+            self._sync_machine_buttons()
+
+    def _confirm_discard_edit(self) -> bool:
+        if not self._dirty or not self.confirm_on_close or not self.isVisible():
+            return True
+        choice = ask_save_discard_cancel(
+            self,
+            tr("未保存的 G-code 修改"),
+            tr("当前 G-code 内容有未保存的修改，是否保存？"),
+        )
+        if choice == "save":
+            return self.save_file()
+        return choice == "discard"
+
+    def load_file(self, path: str | Path) -> bool:
+        """从磁盘加载指定 G-code 文件到编辑器并刷新预览。"""
+        p = str(path)
+        try:
+            content = load_gcode_file(p)
+        except Exception as exc:
+            QMessageBox.critical(self, tr("打开失败"), f"{p}\n\n{exc}")
+            return False
+        self._file_path = p
+        self._dirty = False
+        self._reparse_timer.stop()
+        self.text.blockSignals(True)
+        self.text.setPlainText(content)
+        self.text.blockSignals(False)
+        self._reparse_from_text()
+        self.preview.reset_view()
+        self.reload_btn.setEnabled(True)
+        self._update_title()
+        return True
+
+    def open_file(self) -> bool:
+        if not self._confirm_discard_edit():
+            return False
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            tr("打开 G-code 文件"),
+            filedialog.start_dir(),
+            tr("G-code 文件 (*.gcode *.nc *.ngc);;所有文件 (*)"),
+        )
+        if not path:
+            return False
+        filedialog.remember(path)
+        return self.load_file(path)
+
+    def reload_file(self) -> bool:
+        if not self._file_path:
+            return False
+        if not self._confirm_discard_edit():
+            return False
+        return self.load_file(self._file_path)
+
+    def save_file(self) -> bool:
+        if not self._file_path:
+            return self.save_file_as()
+        try:
+            save_gcode_file(self._file_path, self.text.toPlainText())
+        except Exception as exc:
+            QMessageBox.critical(self, tr("保存失败"), str(exc))
+            return False
+        self._dirty = False
+        self._update_title()
+        return True
+
+    def save_file_as(self) -> bool:
+        default_name = Path(self._file_path).name if self._file_path else "output.gcode"
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            tr("保存 G-code"),
+            filedialog.path_for(default_name),
+            tr("G-code (*.gcode *.nc *.ngc);;所有文件 (*)"),
+        )
+        if not path:
+            return False
+        if Path(path).suffix.lower() not in (".gcode", ".nc", ".ngc"):
+            path += ".gcode"
+        filedialog.remember(path)
+        try:
+            save_gcode_file(path, self.text.toPlainText())
+        except Exception as exc:
+            QMessageBox.critical(self, tr("保存失败"), str(exc))
+            return False
+        self._file_path = path
+        self._dirty = False
+        self.reload_btn.setEnabled(True)
+        self._update_title()
+        return True
+
+    def closeEvent(self, event) -> None:
+        if not self._confirm_discard_edit():
+            event.ignore()
+            return
+        if self._reparse_timer.isActive():
+            self._reparse_timer.stop()
+        if self._state_timer is not None:
+            self._state_timer.stop()
+        super().closeEvent(event)
+
+
+class GCodePreviewDialog(GCodeEditorDialog):
+    """兼容原有接口的 G-code 预览对话框（现已支持直接编辑、保存与发送）。"""
+
+    def __init__(
+        self,
+        result: GCodeResult,
+        strokes: list[Stroke],
+        travels: Optional[list[tuple]] = None,
+        parent=None,
+        *,
+        send_callback: Optional[Callable[[list[str], float, str, Optional[dict]], bool]] = None,
+        machine_panel=None,
+    ) -> None:
+        super().__init__(
+            text=result.text(),
+            file_path=None,
+            parsed=None,
+            strokes=strokes,
+            travels=travels,
+            result=result,
+            send_callback=send_callback,
+            machine_panel=machine_panel,
+            parent=parent,
+        )
+        self.setWindowTitle(tr("G-code 预览"))

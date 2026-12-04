@@ -1007,9 +1007,10 @@ def test_axis_options_take_effect_immediately_without_restart(qapp, tmp_path):
     finally:
         w1.close()
 
-    # 打开项目 → 勾选三项 → 不重启直接生成、发送、AI 导出
+    # 打开项目（切换到从文件读取参数模式）→ 勾选三项 → 不重启直接生成、发送、AI 导出
     st2 = Settings(_MemoryBackend())
     st2.set(K_AI_ENABLED, False)
+    st2.set("machine/param_load_mode", "from_file")
     w2 = MainWindow(settings=st2)
     w2.confirm_on_close = False
     try:
@@ -1060,6 +1061,7 @@ def test_axis_options_take_effect_immediately_without_restart(qapp, tmp_path):
 
     st3 = Settings(_MemoryBackend())
     st3.set(K_AI_ENABLED, False)
+    st3.set("machine/param_load_mode", "from_file")
     w3 = MainWindow(settings=st3)
     w3.confirm_on_close = False
     try:
@@ -1180,3 +1182,129 @@ def test_machine_panel_free_pause_resume_ui_and_frozen_timer(qapp):
         p.link.disconnect()
     finally:
         win.close()
+
+
+def test_param_load_mode_persistence_and_switch(qapp, tmp_path):
+    """参数读取策略：默认保留上次参数，切到从文件读取可持久化且按钮可手动载入。"""
+    from writerstudio.core.document import PageSpec
+    from writerstudio.machine.config import GCodeConfig
+    from writerstudio.project import ProjectData, save_project
+    from writerstudio.settings import (
+        K_AI_ENABLED,
+        PARAM_MODE_FILE,
+        PARAM_MODE_LAST,
+        Settings,
+        _MemoryBackend,
+    )
+
+    proj_path = tmp_path / "param_mode.wsproj"
+    doc = Document(page=PageSpec(210.0, 297.0, 10.0))
+    save_project(
+        proj_path,
+        ProjectData(
+            document=doc,
+            machine_config=GCodeConfig(pen_mode="m3m5", draw_feed=1888.0),
+            start_point=StartPoint("canvas", (12.0, 34.0), (12.0, 34.0)),
+        ),
+    )
+
+    backend = _MemoryBackend()
+    st1 = Settings(backend)
+    st1.set(K_AI_ENABLED, False)
+    w1 = MainWindow(settings=st1)
+    w1.confirm_on_close = False
+    try:
+        # 1) 默认使用上次使用的参数
+        assert w1.machine_panel.param_load_mode() == PARAM_MODE_LAST
+        assert not w1.machine_panel.load_file_params_btn.isEnabled()
+
+        w1.machine_panel.draw_feed.setValue(5123.0)
+        assert w1._load_project_path(str(proj_path))
+        assert w1.machine_panel.load_file_params_btn.isEnabled()
+        # 上次参数被保留，未被文件里的 1888 覆盖
+        assert w1.machine_panel.current_config().draw_feed == pytest.approx(5123.0)
+        assert w1.machine_panel.current_config().pen_mode == "z"
+
+        # 2) 切换为「从项目文件读取参数」并持久化，新建窗口保持该选择
+        w1.machine_panel.param_mode_file_radio.click()
+        assert st1.param_load_mode() == PARAM_MODE_FILE
+    finally:
+        w1.close()
+
+    st2 = Settings(backend)
+    st2.set(K_AI_ENABLED, False)
+    w2 = MainWindow(settings=st2)
+    w2.confirm_on_close = False
+    try:
+        assert w2.machine_panel.param_load_mode() == PARAM_MODE_FILE
+        assert w2._load_project_path(str(proj_path))
+        assert w2.machine_panel.current_config().pen_mode == "m3m5"
+        assert w2.machine_panel.current_config().draw_feed == pytest.approx(1888.0)
+    finally:
+        w2.close()
+
+
+def test_machine_panel_paused_pen_test_and_checkpoint_resume_bar(qapp, tmp_path):
+    """暂停状态下允许落笔测试/抬笔；中止后的断点在面板底部显示并可一键续写。"""
+    from writerstudio.machine.serial_link import State
+    from writerstudio.ui.machine_panel import MachinePanel
+
+    cp_file = tmp_path / "panel_cp.json"
+    p = MachinePanel(checkpoint_path=cp_file, persist_checkpoint=True)
+    fake = FakeSerial(simulate_full=True)
+    p.link._greeting = False
+    p.link.single_step = True
+    try:
+        p.link.connect_backend(fake)
+        job = [
+            "G21", "G90", "G1 Z0 F12000", "G0 X10 Y10",
+            "G1 Z6 F12000", "G1 X20 Y10 F4400", "G1 X40 Y10 F4400",
+            "G1 Z0 F12000",
+        ]
+        p.link.load_job_lines(job, source_name="test_cp.gcode", draw_length=30.0)
+        end = time.time() + 3.0
+        while time.time() < end and "G1 X20 Y10 F4400" not in fake.out_lines:
+            fake.feed("ok\n")
+            qapp.processEvents()
+            time.sleep(0.02)
+
+        # 暂停并排空
+        p.pause_btn.click()
+        qapp.processEvents()
+        fake.feed("ok\n")
+        fake.feed("ok\n")
+        time.sleep(0.05)
+        qapp.processEvents()
+        assert p.link.state is State.PAUSED
+
+        # 软件暂停态允许调 Z 深后立即「落笔测试」和「抬笔」
+        p.pen_down_z.setValue(6.5)
+        cmds = p.pen_test(hold_ms=0)
+        assert cmds == ["G1 G90 Z6.5 F12000"]
+        assert p.pen_up_now() == ["G1 G90 Z0 F12000"]
+
+        # 中止后保存断点文件并在底部显示「继续上次进度」条
+        p._abort()
+        qapp.processEvents()
+        assert cp_file.is_file()
+        assert not p._checkpoint_bar.isHidden()
+        assert p._resume_cp_btn.isEnabled()
+
+        # 点击续写直到完成，断点条与磁盘文件自动清除
+        fake.simulate_full = False
+        assert p.resume_saved_checkpoint()
+        end = time.time() + 3.0
+        while time.time() < end and p.link.progress() != (len(job), len(job)):
+            qapp.processEvents()
+            time.sleep(0.02)
+        end = time.time() + 1.0
+        while time.time() < end and p.link.state is not State.IDLE:
+            qapp.processEvents()
+            time.sleep(0.02)
+        qapp.processEvents()
+        assert p.link.progress() == (len(job), len(job))
+        assert p._checkpoint_bar.isHidden()
+        assert not cp_file.exists()
+    finally:
+        p.link.disconnect()
+        p.close()

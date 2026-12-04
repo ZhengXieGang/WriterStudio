@@ -535,15 +535,31 @@ def test_main_window_open_restores(qapp, tmp_path):
 
     win = _make_window()
     qapp.processEvents()
+    # 默认保留上次使用的参数：文件内参数不会自动覆盖当前面板，需点「从当前文件载入参数」或切换模式
+    win.machine_panel.draw_feed.setValue(3333.0)
     assert win._load_project_path(str(p))
     assert len(win.controller.doc) == 1
     assert win.controller.doc.objects[0].name == "星星"
     assert win.controller.doc.page.width == 150.0
-    assert win.machine_panel.current_config().pen_mode == "m3m5"
+    assert win.machine_panel.current_config().pen_mode == "z"
+    assert win.machine_panel.current_config().draw_feed == pytest.approx(3333.0)
     assert not win._dirty
     # 最近文件已记录
     assert str(p) in win.settings.recent_files()
+    # 主动载入当前项目文件里保存的参数后立即生效
+    win.machine_panel.load_file_params_btn.click()
+    assert win.machine_panel.current_config().pen_mode == "m3m5"
+    assert win.machine_panel.current_config().draw_feed == pytest.approx(1234.0)
     win.close()
+
+    # 切换为「从项目文件读取参数」模式后打开文件自动读取文件内参数
+    win2 = _make_window()
+    win2.machine_panel.param_mode_file_radio.setChecked(True)
+    qapp.processEvents()
+    assert win2._load_project_path(str(p))
+    assert win2.machine_panel.current_config().pen_mode == "m3m5"
+    assert win2.machine_panel.current_config().draw_feed == pytest.approx(1234.0)
+    win2.close()
 
 
 def test_main_window_persists_settings(qapp, tmp_path):
@@ -953,3 +969,185 @@ def test_history_pool_actually_shrinks_file(tmp_path):
     # 15 步 × 10 对象 = 150 个实例，唯一版本 ≈ 10（初始）+ 15（每步动一个）
     assert total_instances == 150
     assert len(raw["history_pool"]) <= 25
+
+
+def test_rebuild_history_skips_replay_preserves_meta_and_roundtrips(tmp_path):
+    """rebuild_history 不重放全文档、保留对象 meta，且支持完整撤销/重做与再次保存。"""
+    path, entries = _history_project(tmp_path)
+    loaded = load_project(path)
+    loaded.document.objects[0].meta["layout"] = {"sentinel": True}
+
+    from writerstudio.ui.controller import DocumentController
+    ctrl = DocumentController(loaded.document)
+    signals = []
+    ctrl.documentReplaced.connect(lambda: signals.append("replaced"))
+    ctrl.rebuild_history(loaded.history, loaded.history_pool, emit_replaced=False)
+
+    assert signals == []
+    assert loaded.document.objects[0].meta.get("layout") == {"sentinel": True}
+    assert ctrl.can_undo
+
+    # 连续撤销两次再全部重做，应恢复到最初保存的最终位置
+    ctrl.undo()
+    ctrl.undo()
+    prev = entries[1]["doc"]["objects"]
+    assert [(o.name, tuple(o.transform.as_tuple())) for o in ctrl.doc.objects] == [
+        (o["name"], tuple(o["transform"])) for o in prev
+    ]
+    ctrl.redo()
+    ctrl.redo()
+    assert [(o.name, tuple(o.transform.as_tuple())) for o in ctrl.doc.objects] == [
+        (o.name, tuple(o.transform.as_tuple())) for o in loaded.document.objects
+    ]
+
+    # 直接另存不重排、不膨胀池
+    out = tmp_path / "resaved.wsproj"
+    save_project(out, ProjectData(document=ctrl.doc,
+                                  history=ctrl.saved_history(),
+                                  history_pool=ctrl.saved_history_pool()))
+    raw = json.loads(out.read_text(encoding="utf-8"))
+    assert len(raw["history_pool"]) == 4
+
+
+def test_regenerate_all_only_missing_policy():
+    """only_missing=True 只补算缺笔画或缺 layout_box 的对象，已有结果直接跳过。"""
+    from writerstudio.core.document import SourceSpec
+
+    m = FontManager(user_font_dir="/nonexistent-xyz")
+    doc = Document()
+    obj_ready = make_text_object(
+        TextSpec(text="AB", font_names=["futural"], size=10), m)
+    obj_ready.meta["keep"] = "ok"
+
+    obj_no_box = make_static_object([make_rect(0, 0, 5, 5)], name="旧文本")
+    obj_no_box.source = SourceSpec(
+        "text", {"text": "CD", "font_names": ["futural"], "size": 10})
+
+    obj_empty = make_static_object([], name="空公式")
+    obj_empty.source = SourceSpec("equation", {"latex": "x+1", "size": 6.0})
+
+    doc.add(obj_ready)
+    doc.add(obj_no_box)
+    doc.add(obj_empty)
+    proj = ProjectData(document=doc)
+
+    n = regenerate_all(proj, m, only_missing=True)
+    assert n == 2
+    assert obj_ready.meta.get("keep") == "ok"
+    assert "layout_box" in obj_no_box.source.data
+    assert len(obj_empty.local_strokes) > 0
+
+
+def test_load_project_native_split_matches_python(tmp_path):
+    """Rust 切分 history_pool 路径与纯 Python 回退路径结果严格一致（含缩进与 \\uXXXX 转义）。"""
+    from writerstudio import _native
+
+    doc = Document()
+    doc.add(make_static_object([Stroke([(0.0, 0.0), (5.0, 5.0)])], name="中文对象"))
+    raw = project_to_data(ProjectData(document=doc))
+    pool_obj = object_to_data(doc.objects[0])
+    raw["history_pool"] = [pool_obj, "ignore-non-dict"]
+    raw["history_refs"] = [{"text": "移动", "page": raw["doc"]["page"],
+                            "objects": [0], "references": [], "metadata": {}}]
+
+    # 测试带缩进 + ensure_ascii=True（包含 \uXXXX 转义）格式
+    p = tmp_path / "escaped.wsproj"
+    p.write_text(json.dumps(raw, ensure_ascii=True, indent=2), encoding="utf-8")
+
+    _native.set_enabled(True)
+    p_rust = load_project(p)
+    _native.set_enabled(False)
+    try:
+        p_py = load_project(p)
+    finally:
+        _native.set_enabled(True)
+
+    assert p_rust.history_pool == p_py.history_pool
+    assert p_rust.history == p_py.history
+    assert len(p_rust.document.objects) == len(p_py.document.objects)
+    assert p_rust.document.objects[0].name == p_py.document.objects[0].name
+
+
+def test_only_missing_regenerates_legacy_markdown_table_box():
+    """only_missing=True 对含表格却缺 table_box 的旧 Markdown 对象补算框几何，纯文本 Markdown 跳过。"""
+    from writerstudio.content.builder import make_markdown_object
+
+    m = FontManager(user_font_dir="/nonexistent-xyz")
+    md_tbl = make_markdown_object("| 甲 | 乙 |\n|---|---|\n| 1 | 2 |\n",
+                                  m, font_names=["futural"])
+    md_tbl.source.data.pop("table_box", None)
+
+    md_plain = make_markdown_object("# 纯标题\n\n普通段落",
+                                    m, font_names=["futural"])
+    md_plain.meta["keep_plain"] = True
+
+    doc = Document()
+    doc.add(md_tbl)
+    doc.add(md_plain)
+    proj = ProjectData(document=doc)
+
+    assert regenerate_all(proj, m, only_missing=True) == 1
+    assert md_tbl.source.data.get("table_box") is not None
+    assert md_plain.meta.get("keep_plain") is True
+
+
+def test_load_project_rejects_corrupt_pool_item_and_normalizes_slash(tmp_path):
+    """损坏 history_pool 项必须在打开时抛出 JSONDecodeError；含 \\/ 转义与 Python 逐字节一致。"""
+    from writerstudio import _native
+
+    bad = tmp_path / "corrupt_item.wsproj"
+    bad.write_text(
+        '{"format":"writerstudio-project","version":1,'
+        '"doc":{"page":{},"objects":[]},'
+        '"history_refs":[{"text":"t","page":{},"objects":[0],"references":[],"metadata":{}}],'
+        '"history_pool":[{"a": BROKEN_TOKEN}]}',
+        encoding="utf-8",
+    )
+    _native.set_enabled(True)
+    with pytest.raises(json.JSONDecodeError):
+        load_project(bad)
+
+    slash = tmp_path / "slash.wsproj"
+    slash.write_text(
+        '{"format":"writerstudio-project","version":1,'
+        '"doc":{"page":{},"objects":[]},'
+        '"history_refs":[{"text":"t","page":{},"objects":[0],"references":[],"metadata":{}}],'
+        '"history_pool":[{"url":"a\\/b"}]}',
+        encoding="utf-8",
+    )
+    _native.set_enabled(True)
+    sr = load_project(slash)
+    _native.set_enabled(False)
+    try:
+        sp = load_project(slash)
+    finally:
+        _native.set_enabled(True)
+    assert sr.history_pool == sp.history_pool == ['{"url":"a/b"}']
+
+
+def test_rebuild_history_coalesces_undo_panel_refresh(qapp, tmp_path):
+    """rebuild_history 重建 20 步历史时只触发常数次 indexChanged，且 UndoPanel 条目齐全。"""
+    from writerstudio.ui.controller import DocumentController
+    from writerstudio.ui.undo_panel import UndoPanel
+
+    doc = Document()
+    obj = make_static_object([Stroke([(0, 0), (10, 10)])], name="o")
+    doc.add(obj)
+    entries = []
+    for i in range(20):
+        obj.translate(1.0, 0.0)
+        entries.append({"text": f"步骤 {i}", "doc": _snapshot(doc)})
+
+    path = tmp_path / "many_steps.wsproj"
+    save_project(path, ProjectData(document=doc, history=entries))
+    loaded = load_project(path)
+
+    ctrl = DocumentController(loaded.document)
+    panel = UndoPanel(ctrl)
+    seen = []
+    ctrl.undo_stack.indexChanged.connect(lambda idx: seen.append(idx))
+
+    ctrl.rebuild_history(loaded.history, loaded.history_pool, emit_replaced=False)
+    assert len(seen) <= 2
+    assert panel.list.count() == 21   # 「初始状态」+ 20 步
+    panel.close()

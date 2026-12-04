@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import time
+from pathlib import Path
 from typing import Optional
 
 from PySide6.QtCore import QSettings, QTimer, Signal
@@ -23,6 +24,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QPushButton,
+    QRadioButton,
     QScrollArea,
     QSizePolicy,
     QSpinBox,
@@ -32,6 +34,12 @@ from PySide6.QtWidgets import (
 
 
 from ..i18n import tr, trf
+from ..machine.checkpoint import (
+    JobCheckpoint,
+    clear_checkpoint,
+    load_checkpoint,
+    save_checkpoint,
+)
 from ..machine.config import (
     PEN_LASER,
     PEN_M3M5,
@@ -43,6 +51,7 @@ from ..machine.config import (
 from ..machine.gcode_gen import format_duration
 from ..machine.serial_link import GrblLink, LinkEvent, State, list_ports
 from ..machine.start_point import MODE_CANVAS, MODE_REGISTERED, StartPoint
+from ..settings import PARAM_MODE_FILE, PARAM_MODE_LAST
 from .icons import action_icon
 from .style import FIELD_HEIGHT, MarqueeLabel, set_role, spin, unify_inputs
 
@@ -53,8 +62,11 @@ class MachinePanel(QWidget):
     """GRBL 机器控制面板。"""
 
     generateRequested = Signal()      # 请求生成 G-code 预览
+    openGcodeRequested = Signal()     # 请求打开/编辑 .gcode 文件
     sendRequested = Signal()          # 请求发送当前文档
     exportRequested = Signal()        # 请求导出 G-code 文件
+    paramLoadModeChanged = Signal(str)    # 参数读取策略变更（last_used / from_file）
+    loadFileParamsRequested = Signal()    # 手动点击「从当前文件载入参数」
     statusUpdated = Signal(object)    # 机器状态更新（MachineStatus）
     profileDetected = Signal(object)  # 连接探测到固件能力档案（MachineProfile）
     # -- 写字起点（起点 = 画布标记，三者共享同一位置）--
@@ -73,7 +85,9 @@ class MachinePanel(QWidget):
     PEN_TEST_HOLD_MS = 1500
 
     def __init__(self, link: Optional[GrblLink] = None,
-                 parent: Optional[QWidget] = None) -> None:
+                 parent: Optional[QWidget] = None,
+                 checkpoint_path: Optional[Path] = None,
+                 persist_checkpoint: bool = True) -> None:
         super().__init__(parent)
         self.linkEventReceived.connect(self._on_event)
         self.link = link or GrblLink(on_event=self.linkEventReceived.emit)
@@ -84,14 +98,18 @@ class MachinePanel(QWidget):
         self._pause_started: Optional[float] = None
         self._paused_total: float = 0.0
         self._pen_test_cfg: Optional[GCodeConfig] = None
+        self._checkpoint_path: Optional[Path] = checkpoint_path
+        self._persist_checkpoint: bool = bool(persist_checkpoint)
+        self._saved_checkpoint: Optional[JobCheckpoint] = None
         self._pen_test_timer = QTimer(self)
         self._pen_test_timer.setSingleShot(True)
         self._pen_test_timer.timeout.connect(self._on_pen_test_timeout)
         self._build_ui()
         self._ui_timer = QTimer(self)
         self._ui_timer.timeout.connect(self._tick_progress)
-        self._ui_timer.start(500)
+        self._ui_timer.start(150)
         self._refresh_ports()
+        self._load_saved_checkpoint()
         self._on_state(State.DISCONNECTED)
 
     # ------------------------------------------------------------------ UI
@@ -319,6 +337,33 @@ class MachinePanel(QWidget):
         ctrl_root.addWidget(sp)
 
         # ======================== 参数页（低频配置） ========================
+        # ---- 参数读取模式 ----
+        param_box = QGroupBox(tr("参数读取"))
+        param_lay = QVBoxLayout(param_box)
+        param_lay.setContentsMargins(6, 6, 6, 6)
+        param_lay.setSpacing(4)
+        self._param_mode_group = QButtonGroup(self)
+        self.param_mode_last_radio = QRadioButton(tr("使用上次使用的参数"))
+        self.param_mode_last_radio.setToolTip(
+            tr("打开 .wsproj 项目文件时保留当前机器参数与写字起点，避免被不同文档的参数意外覆盖。"))
+        self.param_mode_file_radio = QRadioButton(tr("从项目文件读取参数"))
+        self.param_mode_file_radio.setToolTip(
+            tr("打开 .wsproj 项目文件时自动恢复文件中保存的机器参数与写字起点。"))
+        self.param_mode_last_radio.setChecked(True)
+        self._param_mode_group.addButton(self.param_mode_last_radio, 0)
+        self._param_mode_group.addButton(self.param_mode_file_radio, 1)
+        self._param_mode_group.idToggled.connect(self._on_param_mode_toggled)
+        param_lay.addWidget(self.param_mode_last_radio)
+        param_lay.addWidget(self.param_mode_file_radio)
+        self.load_file_params_btn = QPushButton(tr("从当前文件载入参数"))
+        self.load_file_params_btn.setToolTip(
+            tr("立即把当前打开的项目文件里保存的机器参数与起点应用到面板。"))
+        self.load_file_params_btn.setEnabled(False)
+        self.load_file_params_btn.clicked.connect(
+            self.loadFileParamsRequested.emit)
+        param_lay.addWidget(self.load_file_params_btn)
+        cfg_root.addWidget(param_box)
+
         # ---- 抬落笔设置 ----
         pen = QGroupBox(tr("抬落笔"))
         pf = QFormLayout(pen)
@@ -493,6 +538,28 @@ class MachinePanel(QWidget):
         fl = QVBoxLayout(footer)
         fl.setContentsMargins(6, 4, 6, 6)
         fl.setSpacing(5)
+
+        # 断点续写提示条（仅存在上次未完成作业时显示）
+        self._checkpoint_bar = QWidget()
+        cp_row = QHBoxLayout(self._checkpoint_bar)
+        cp_row.setContentsMargins(0, 0, 0, 0)
+        cp_row.setSpacing(4)
+        self._resume_cp_btn = QPushButton(tr("继续上次进度"))
+        set_role(self._resume_cp_btn, "primary")
+        self._resume_cp_btn.setToolTip(
+            tr("从上次暂停或意外中断的位置无缝续写（自动先抬笔、清偏移、回位再落笔）。"))
+        self._resume_cp_btn.clicked.connect(self.resume_saved_checkpoint)
+        self._clear_cp_btn = QPushButton("×")
+        self._clear_cp_btn.setToolTip(tr("清除未完成断点记录"))
+        self._clear_cp_btn.setSizePolicy(
+            QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self._clear_cp_btn.setFixedSize(FIELD_HEIGHT, FIELD_HEIGHT)
+        self._clear_cp_btn.clicked.connect(self.discard_saved_checkpoint)
+        cp_row.addWidget(self._resume_cp_btn, 1)
+        cp_row.addWidget(self._clear_cp_btn, 0)
+        self._checkpoint_bar.setVisible(False)
+        fl.addWidget(self._checkpoint_bar)
+
         self.progress_label = MarqueeLabel(tr("—"))
         set_role(self.progress_label, "muted")
         fl.addWidget(self.progress_label)
@@ -501,9 +568,13 @@ class MachinePanel(QWidget):
         gen_row.setSpacing(4)
         self._gen_btn = QPushButton(tr("生成预览"))
         self._gen_btn.clicked.connect(self.generateRequested.emit)
+        self._open_gcode_btn = QPushButton(tr("打开 G-code"))
+        self._open_gcode_btn.setToolTip(tr("打开并编辑外部 .gcode / .nc 文件后发送到机器"))
+        self._open_gcode_btn.clicked.connect(self.openGcodeRequested.emit)
         self._exp_btn = QPushButton(tr("导出 G-code…"))
         self._exp_btn.clicked.connect(self.exportRequested.emit)
         gen_row.addWidget(self._gen_btn)
+        gen_row.addWidget(self._open_gcode_btn)
         gen_row.addWidget(self._exp_btn)
         fl.addLayout(gen_row)
 
@@ -591,6 +662,7 @@ class MachinePanel(QWidget):
             (self.pen_test_btn, (self.pen_test_btn.text(),)),
             (self.pen_up_btn, (self.pen_up_btn.text(),)),
             (self._gen_btn, (self._gen_btn.text(),)),
+            (self._open_gcode_btn, (self._open_gcode_btn.text(),)),
             (self._exp_btn, (self._exp_btn.text(),)),
             (self.send_btn, (self.send_btn.text(),)),
             (self.pause_btn, (tr("暂停"), tr("继续"))),
@@ -602,6 +674,10 @@ class MachinePanel(QWidget):
                               QSizePolicy.Policy.Fixed)
             min_w = max(fm.horizontalAdvance(t) for t in labels) + 12
             btn.setMinimumWidth(min_w)
+        # 断点续写条的清除按钮保持紧凑正方形（不被 unify_inputs 改宽）
+        self._clear_cp_btn.setSizePolicy(
+            QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self._clear_cp_btn.setFixedSize(FIELD_HEIGHT, FIELD_HEIGHT)
 
     # --------------------------------------------------------------- 端口
     def _refresh_ports(self) -> None:
@@ -685,15 +761,26 @@ class MachinePanel(QWidget):
             self.fw_label.setText(tr("—"))
         elif st is State.CONNECTING:
             self.fw_label.setText(tr("读取中…"))
+        self._refresh_checkpoint_bar()
 
     # ------------------------------------------------- 进度与笔寿命
     def _update_paused_progress(self) -> None:
         """暂停期间在进度栏清晰展示当前进度与最后暂停位置。"""
         acked, total = self.link.progress()
+        draining = getattr(self.link, "is_draining_pause", False)
         if total > 0:
             pct = min(100.0, acked / total * 100.0)
             pt = self.link.pause_point
-            if pt is not None and pt[1] is not None:
+            if draining and pt is not None and pt[1] is not None:
+                px, py = pt[1]
+                self.set_progress(trf(
+                    '已暂停（正在抬笔…）：{v0:.0f}%（{v1}/{v2} 行 · X {v3:.1f}, Y {v4:.1f}）',
+                    v0=pct, v1=acked, v2=total, v3=px, v4=py))
+            elif draining:
+                self.set_progress(trf(
+                    '已暂停（正在抬笔…）：{v0:.0f}%（{v1}/{v2} 行）',
+                    v0=pct, v1=acked, v2=total))
+            elif pt is not None and pt[1] is not None:
                 px, py = pt[1]
                 self.set_progress(trf(
                     '已暂停：{v0:.0f}%（{v1}/{v2} 行 · X {v3:.1f}, Y {v4:.1f}）',
@@ -702,6 +789,8 @@ class MachinePanel(QWidget):
                 self.set_progress(trf(
                     '已暂停：{v0:.0f}%（{v1}/{v2} 行）',
                     v0=pct, v1=acked, v2=total))
+        elif draining:
+            self.set_progress(tr("正在抬笔暂停…"))
         else:
             self.set_progress(tr("已暂停（控制器保持中）"))
 
@@ -799,7 +888,12 @@ class MachinePanel(QWidget):
         elif e.kind == "stale":
             self.state_label.setText(tr("无响应？"))
             self.progress_label.setText(trf('{v0}（检查 USB/固件）', v0=e.text))
+        elif e.kind == "checkpoint" and e.checkpoint is not None:
+            self._save_checkpoint(e.checkpoint)
+        elif e.kind == "checkpoint_cleared":
+            self._clear_saved_checkpoint()
         elif e.kind == "job_done":
+            self._clear_saved_checkpoint()
             self._job_started = None
             self._pause_started = None
             self._paused_total = 0.0
@@ -814,6 +908,78 @@ class MachinePanel(QWidget):
                     pass
         elif e.kind == "line" and "作业" in e.text:
             self.progress_label.setText(e.text)
+
+    # --------------------------------------------------------------- 断点续写
+    def _load_saved_checkpoint(self) -> None:
+        if not self._persist_checkpoint and self._checkpoint_path is None:
+            self._saved_checkpoint = None
+            self._refresh_checkpoint_bar()
+            return
+        self._saved_checkpoint = load_checkpoint(self._checkpoint_path)
+        self._refresh_checkpoint_bar()
+
+    def _save_checkpoint(self, cp: JobCheckpoint) -> None:
+        self._saved_checkpoint = cp if cp.has_remaining else None
+        if self._saved_checkpoint is not None and (
+                self._persist_checkpoint or self._checkpoint_path is not None):
+            try:
+                save_checkpoint(self._saved_checkpoint, self._checkpoint_path)
+            except Exception:
+                pass
+        self._refresh_checkpoint_bar()
+
+    def _clear_saved_checkpoint(self) -> None:
+        self._saved_checkpoint = None
+        if self._persist_checkpoint or self._checkpoint_path is not None:
+            clear_checkpoint(self._checkpoint_path)
+        self._refresh_checkpoint_bar()
+
+    def discard_saved_checkpoint(self) -> None:
+        """清除已保存的断点提示条。"""
+        self._clear_saved_checkpoint()
+
+    def _refresh_checkpoint_bar(self) -> None:
+        cp = self._saved_checkpoint
+        show = (
+            cp is not None
+            and cp.has_remaining
+            and self.link.state in (State.IDLE, State.DISCONNECTED)
+        )
+        self._checkpoint_bar.setVisible(show)
+        if not show or cp is None:
+            return
+        pct = cp.progress_percent
+        if self.link.connected and self.link.state is State.IDLE:
+            self._resume_cp_btn.setEnabled(True)
+            self._resume_cp_btn.setText(trf('继续上次进度 ({v0:.0f}%)', v0=pct))
+        else:
+            self._resume_cp_btn.setEnabled(False)
+            self._resume_cp_btn.setText(
+                trf('有断点待续写 ({v0:.0f}% · 请先连接)', v0=pct))
+
+    def resume_saved_checkpoint(self) -> bool:
+        """从上次暂停或意外中断保存的断点无缝继续写字。"""
+        cp = self._saved_checkpoint
+        if cp is None or not cp.has_remaining:
+            self._clear_saved_checkpoint()
+            return False
+        if not self.link.connected:
+            self.state_label.setText(tr("未连接"))
+            return False
+        if self.link.state in (State.RUNNING, State.PAUSED, State.ALARM):
+            return False
+        self.cancel_pen_test()
+        try:
+            self.link.resume_from_checkpoint(cp, pen_cfg=self.current_config())
+        except Exception as exc:
+            self.progress_label.setText(trf('命令失败：{v0}', v0=exc))
+            return False
+        self._checkpoint_bar.setVisible(False)
+        acked, total = self.link.progress()
+        pct = min(100.0, acked / total * 100.0) if total > 0 else 0.0
+        self.set_progress(
+            trf('续写中：{v0:.0f}%（{v1}/{v2} 行）', v0=pct, v1=acked, v2=total))
+        return True
 
     def _guarded(self, fn, *args) -> None:
         """未连接时点命令按钮给界面提示，而不是抛未捕获的 ConnectionError。"""
@@ -867,9 +1033,18 @@ class MachinePanel(QWidget):
         if not self.link.connected:
             self.state_label.setText(tr("未连接"))
             return False
-        if self.link.state in (State.RUNNING, State.PAUSED):
+        if self.link.state is State.RUNNING:
             self.progress_label.setText(tr("作业进行中，无法测试抬落笔"))
             return False
+        if self.link.state is State.PAUSED:
+            # 软件已抬笔暂停（非控制器硬件 Hold）时允许手动调深并即时测试落笔/抬笔
+            st_name = ""
+            if self.link.status is not None:
+                st_name = (self.link.status.state or "").strip().lower().split(":")[0]
+            if st_name in ("hold", "door"):
+                self.progress_label.setText(tr("控制器处于保持状态，请先恢复或中止"))
+                return False
+            return True
         if self.link.state is State.ALARM:
             self.progress_label.setText(tr("机器处于报警状态，请先回零或解锁"))
             return False
@@ -915,11 +1090,17 @@ class MachinePanel(QWidget):
         return cmds
 
     def _on_pen_test_timeout(self) -> None:
-        """落笔测试保压结束：若仍处于连接空闲态则自动抬笔。"""
+        """落笔测试保压结束：若仍处于连接空闲/软件暂停态则自动抬笔。"""
         cfg = self._pen_test_cfg
         self._pen_test_cfg = None
-        if not self.link.connected or self.link.state is not State.IDLE:
+        if not self.link.connected:
             return
+        if self.link.state not in (State.IDLE, State.PAUSED):
+            return
+        if self.link.state is State.PAUSED and self.link.status is not None:
+            st_name = (self.link.status.state or "").strip().lower().split(":")[0]
+            if st_name in ("hold", "door"):
+                return
         try:
             self.link.pen_up(cfg or self.current_config())
             self.progress_label.setText(tr("落笔测试完成，已自动抬笔"))
@@ -935,6 +1116,31 @@ class MachinePanel(QWidget):
 
     def _on_single_step(self, on: bool) -> None:
         self.link.single_step = on
+
+    # --------------------------------------------------------------- 参数读取模式
+    def _on_param_mode_toggled(self, btn_id: int, checked: bool) -> None:
+        if not checked:
+            return
+        mode = PARAM_MODE_FILE if btn_id == 1 else PARAM_MODE_LAST
+        self.paramLoadModeChanged.emit(mode)
+
+    def param_load_mode(self) -> str:
+        """返回当前选中的参数读取模式（``last_used`` 或 ``from_file``）。"""
+        if self.param_mode_file_radio.isChecked():
+            return PARAM_MODE_FILE
+        return PARAM_MODE_LAST
+
+    def set_param_load_mode(self, mode: str) -> None:
+        """程序化设置参数读取模式（恢复设置时不发变更信号）。"""
+        use_file = (mode == PARAM_MODE_FILE)
+        self._param_mode_group.blockSignals(True)
+        self.param_mode_file_radio.setChecked(use_file)
+        self.param_mode_last_radio.setChecked(not use_file)
+        self._param_mode_group.blockSignals(False)
+
+    def set_has_file_params(self, has: bool) -> None:
+        """标记当前是否已打开项目文件并可从文件载入参数。"""
+        self.load_file_params_btn.setEnabled(bool(has))
 
     # --------------------------------------------------------------- 坐标轴
     def _on_axis_changed(self) -> None:

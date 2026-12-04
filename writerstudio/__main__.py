@@ -133,10 +133,14 @@ def main() -> int:
 
     win = MainWindow(settings=settings)
 
-    # 命令行可带一个项目文件直接打开
+    # 命令行可带一个项目或 G-code 文件直接打开
     args = [a for a in sys.argv[1:] if not a.startswith("-")]
     if args:
-        win._load_project_path(args[0])
+        from .machine.gcode_parser import is_gcode_path
+        if is_gcode_path(args[0]):
+            win._open_gcode_path(args[0])
+        else:
+            win._load_project_path(args[0])
 
     win.show()
     # 异常退出留下的未保存内容：问一句是否恢复（正常启动无该文件则跳过）

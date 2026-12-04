@@ -323,3 +323,21 @@ def test_win_pid_alive_checks_exit_code_and_access_denied(monkeypatch):
     # 非法 PID 直接判死
     assert recovery.pid_alive(0) is False
     assert recovery.pid_alive(-1) is False
+
+
+def test_crash_recovery_restores_machine_params_even_in_last_used_mode(win, monkeypatch):
+    """崩溃恢复即便处于默认 last_used 模式，也必须还原快照中修改过的机器参数。"""
+    from writerstudio.machine.config import GCodeConfig
+    from writerstudio.project import ProjectData, save_project
+
+    assert win.machine_panel.param_load_mode() == "last_used"
+    win.machine_panel.draw_feed.setValue(4100.0)
+    snap = ProjectData(
+        document=win.controller.doc,
+        machine_config=GCodeConfig(pen_mode="z", pen_down_z=7.4, draw_feed=1777.0),
+    )
+    save_project(str(recovery.instance_path()), snap)
+    monkeypatch.setattr("writerstudio.ui.main_window.ask_yes_no", lambda *a, **k: True)
+    assert win.maybe_offer_recovery() is True
+    assert win.machine_panel.current_config().pen_down_z == pytest.approx(7.4)
+    assert win.machine_panel.current_config().draw_feed == pytest.approx(1777.0)
