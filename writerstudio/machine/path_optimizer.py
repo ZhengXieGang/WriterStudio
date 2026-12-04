@@ -19,6 +19,7 @@ from __future__ import annotations
 import math
 from typing import Iterable, Optional, Sequence
 
+from .. import _native as native_mod
 from ..core.strokes import Stroke
 
 
@@ -175,6 +176,20 @@ def optimize_order(strokes: Sequence[Stroke],
 
     # 1) 合并首尾相接的笔画（小容差）
     merged = _merge_touching(items, tolerance)
+    if not merged:
+        return []
+
+    cur = start if start is not None else merged[0].points[0]
+    if len(merged) >= 64 and native_mod.is_available():
+        native_res = native_mod.optimize_order_native(merged, cur, allow_reverse)
+        if native_res is not None:
+            ordered: list[Stroke] = []
+            for idx, rev in native_res:
+                s = merged[idx]
+                if rev:
+                    s = Stroke(list(reversed(s.points)), s.closed, s.role, s.group)
+                ordered.append(s)
+            return ordered
 
     # 2) 贪心最近邻排序（网格加速，语义与逐对扫描一致）
     pts_all = [pt for s in merged for pt in (s.points[0], s.points[-1])]
@@ -272,6 +287,27 @@ def _merge_touching(strokes: list[Stroke], tolerance: float) -> list[Stroke]:
         return strokes
     open_strokes = [s for s in strokes if not s.closed]
     closed = [s for s in strokes if s.closed]
+    if len(open_strokes) >= 64 and native_mod.is_available():
+        chains = native_mod.merge_touching_native(open_strokes, tolerance)
+        if chains is not None:
+            result: list[Stroke] = []
+            for chain_members in chains:
+                first_idx, _ = chain_members[0]
+                first = open_strokes[first_idx]
+                if len(chain_members) == 1:
+                    result.append(first)
+                    continue
+                pts: list[tuple[float, float]] = list(first.points)
+                for j, is_end in chain_members[1:]:
+                    t = open_strokes[j]
+                    if is_end:
+                        pts.extend(reversed(t.points[:-1]))
+                    else:
+                        pts.extend(t.points[1:])
+                result.append(Stroke.from_fast(pts, False, first.role, first.group))
+            result.extend(closed)
+            return result
+
     result: list[Stroke] = []
 
     pts_all = [pt for s in open_strokes for pt in (s.points[0], s.points[-1])]

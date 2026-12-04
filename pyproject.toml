@@ -42,6 +42,7 @@ include = ["writerstudio*"]
 [tool.setuptools.package-data]
 "writerstudio.fonts" = ["builtin/**/*"]
 "writerstudio.ui" = ["app_icon.png"]
+"writerstudio._native" = ["*.so", "*.dylib", "*.dll"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

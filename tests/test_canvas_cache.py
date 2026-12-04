@@ -31,9 +31,21 @@ from writerstudio.core.geometry import AffineTransform  # noqa: E402
 from writerstudio.core.reference import ReferenceItem  # noqa: E402
 from writerstudio.core.sample import make_rect  # noqa: E402
 from writerstudio.core.strokes import Stroke  # noqa: E402
+from writerstudio import _native as native_mod  # noqa: E402
 from writerstudio.ui import items as items_mod  # noqa: E402
 from writerstudio.ui.canvas import CanvasView  # noqa: E402
 from writerstudio.ui.controller import DocumentController  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _force_qt_fallback_for_cache_tests():
+    """本文件专测无原生库时的 Qt 位图缓存降级机制；测完恢复原生状态。"""
+    was = native_mod.is_available()
+    native_mod.set_enabled(False)
+    try:
+        yield
+    finally:
+        native_mod.set_enabled(was)
 
 
 @pytest.fixture(scope="module")

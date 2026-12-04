@@ -25,10 +25,18 @@ datas = [
 datas += collect_data_files("qdarktheme")
 datas += collect_data_files("qtawesome")
 
+# 若已编译 Rust 原生动态库，随二进制一并打包进 writerstudio/_native/
+native_binaries = []
+native_dir = ROOT / "writerstudio" / "_native"
+if native_dir.is_dir():
+    for ext in ("*.so", "*.dylib", "*.dll"):
+        for lib_file in native_dir.glob(ext):
+            native_binaries.append((str(lib_file), "writerstudio/_native"))
+
 a = Analysis(
     [str(ROOT / "main.py")],
     pathex=[str(ROOT)],
-    binaries=[],
+    binaries=native_binaries,
     datas=datas,
     hiddenimports=[],
     hookspath=[],

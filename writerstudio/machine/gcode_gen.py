@@ -16,6 +16,7 @@ import math
 from dataclasses import dataclass, field
 from typing import Iterable, Optional, Sequence
 
+from .. import _native as native_mod
 from ..core.document import Document, DocumentObject
 from ..core.geometry import rdp_simplify
 from ..core.strokes import Stroke
@@ -142,6 +143,69 @@ def generate_gcode(strokes: Sequence[Stroke], config: Optional[GCodeConfig] = No
     swap, ix, iy = (bool(cfg.swap_xy), bool(cfg.invert_x), bool(cfg.invert_y))
     ox, oy = float(start_offset[0]), float(start_offset[1])
 
+    # 收笔斜抬/入笔斜落的可行性：仅 Z 轴笔控（复合移动里有 Z 词）；斜率
+    # 上限 = pen_z_feed/draw_feed（Z 方向 mm / XY 方向 mm），保证斜坡段的
+    # Z 分速度不超过 Z 抬落笔进给，GRBL 无需额外钳制
+    do_taper = (cfg.pen_mode == PEN_Z
+                and (cfg.stroke_taper_mm > 0 or cfg.entry_taper_mm > 0)
+                and cfg.draw_feed > 0 and cfg.pen_z_feed > 0
+                and cfg.pen_down_z > cfg.pen_up_z)
+    slope_cap = (cfg.pen_z_feed / cfg.draw_feed) if do_taper else 0.0
+
+    if len(use) >= 16 and native_mod.is_available():
+        pen_up_block = "\n".join(cfg.pen_up_lines())
+        pen_down_block = "\n".join(cfg.pen_down_lines())
+        pen_on_delay_line = (
+            f"G4 P{cfg._f(cfg.pen_on_delay)}" if cfg.pen_on_delay > 0 else ""
+        )
+        native_body = native_mod.generate_gcode_body_native(
+            use,
+            page_h,
+            swap,
+            ix,
+            iy,
+            ox,
+            oy,
+            start_point,
+            int(cfg.decimals),
+            do_taper,
+            float(cfg.entry_taper_mm),
+            float(cfg.stroke_taper_mm),
+            float(cfg.pen_down_z),
+            float(cfg.pen_up_z),
+            float(slope_cap),
+            pen_up_block,
+            pen_down_block,
+            cfg._ff(cfg.pen_z_feed),
+            cfg._ff(cfg.draw_feed),
+            pen_on_delay_line,
+        )
+        if native_body is not None:
+            sx, sy = native_body["start_xy"]
+            cfg.return_xy = (sx, sy)
+            lines.extend(cfg.header)
+            lines.extend(cfg.start_lines())
+            lines.extend(native_body["lines"])
+            lines.extend(cfg.end_lines())
+            lines.extend(cfg.footer)
+            draw_len = native_body["draw_len"]
+            travel_len = native_body["travel_len"]
+            if cfg.include_comments:
+                lines.append(f"(draw {draw_len:.1f}mm, travel {travel_len:.1f}mm)")
+            stroke_lens = native_body["stroke_lens"]
+            travel_lens = native_body["travel_lens"]
+            est = _estimate_job(stroke_lens, travel_lens, cfg)
+            return GCodeResult(
+                lines=lines,
+                draw_length=draw_len,
+                travel_length=travel_len,
+                estimated_seconds=est,
+                stroke_count=len(use),
+                point_count=native_body["point_count"],
+                suggested_draw_feed=suggested_feed(
+                    stroke_lens, cfg.accel_xy, cfg.draw_feed),
+            )
+
     def _m(p: tuple[float, float]) -> tuple[float, float]:
         mx, my = page_to_machine(p, page_h, swap, ix, iy)
         return (mx + ox, my + oy)
@@ -160,15 +224,6 @@ def generate_gcode(strokes: Sequence[Stroke], config: Optional[GCodeConfig] = No
 
     lines.extend(cfg.header)
     lines.extend(cfg.start_lines())     # 开始前自定义代码
-
-    # 收笔斜抬/入笔斜落的可行性：仅 Z 轴笔控（复合移动里有 Z 词）；斜率
-    # 上限 = pen_z_feed/draw_feed（Z 方向 mm / XY 方向 mm），保证斜坡段的
-    # Z 分速度不超过 Z 抬落笔进给，GRBL 无需额外钳制
-    do_taper = (cfg.pen_mode == PEN_Z
-                and (cfg.stroke_taper_mm > 0 or cfg.entry_taper_mm > 0)
-                and cfg.draw_feed > 0 and cfg.pen_z_feed > 0
-                and cfg.pen_down_z > cfg.pen_up_z)
-    slope_cap = (cfg.pen_z_feed / cfg.draw_feed) if do_taper else 0.0
 
     def _plan_taper(pts: list[tuple[float, float]]):
         """单笔的斜坡计划 ``(入笔长, 入笔ΔZ, 收笔长, 收笔ΔZ, 全长)``。

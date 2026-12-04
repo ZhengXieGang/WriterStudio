@@ -49,6 +49,17 @@ class Stroke:
         # 允许传入元组/列表混合，统一成 list[tuple]
         self.points = [(float(x), float(y)) for x, y in self.points]
 
+    @classmethod
+    def from_fast(cls, points: list[Vec2], closed: bool = False,
+                  role: str = "", group: int = -1) -> Stroke:
+        """零校验快速构造（调用方已保证 points 为 list[tuple[float, float]]）。"""
+        obj = object.__new__(cls)
+        obj.points = points
+        obj.closed = closed
+        obj.role = role
+        obj.group = group
+        return obj
+
     def __len__(self) -> int:
         return len(self.points)
 

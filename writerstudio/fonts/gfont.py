@@ -57,6 +57,7 @@ from itertools import islice
 from pathlib import Path
 from typing import Optional
 
+from .. import _native as native_mod
 from .model import FontFamily, Glyph
 
 KIND_GFONT = "gfont"
@@ -104,6 +105,10 @@ def _decrypt_header(enc: bytes) -> bytes:
     头部 1 字节填充标记 + 2 字节随机填充，尾部 7 字节填充。
     加密块长度不是 8 的倍数时按官方行为截断到整块（个别文件头部尾部损坏）。
     """
+    if native_mod.is_available():
+        res = native_mod.decrypt_gfont_header(enc)
+        if res is not None:
+            return res
     data = list(enc[: (len(enc) // 8) * 8])
     n8 = len(data)
     if n8 < 8:
@@ -118,6 +123,8 @@ def _decrypt_header(enc: bytes) -> bytes:
 
     def block_step() -> None:
         nonlocal prev, e, off, idx
+        if off + 8 > n8:
+            return
         prev = data[off - 8:off]
         e = _c([e[i] ^ data[off + i] for i in range(8)])
         off += 8
@@ -129,14 +136,18 @@ def _decrypt_header(enc: bytes) -> bytes:
             idx += 1
             cnt += 1
         elif idx == 8:
+            if off + 8 > n8:
+                return bytes(out)
             block_step()
-    remaining = plain_len                       # 阶段 2：输出明文
+    remaining = max(0, plain_len)               # 阶段 2：输出明文
     while remaining > 0:
         if idx < 8:
             out.append(e[idx] ^ prev[idx])
             idx += 1
             remaining -= 1
         elif idx == 8:
+            if off + 8 > n8:
+                return bytes(out)
             block_step()
     cnt = 1                                     # 阶段 3：跳过 7 字节尾部填充
     while cnt <= 7:
@@ -144,6 +155,8 @@ def _decrypt_header(enc: bytes) -> bytes:
             idx += 1
             cnt += 1
         elif idx == 8:
+            if off + 8 > n8:
+                return bytes(out)
             block_step()
     return bytes(out)
 
@@ -792,6 +805,19 @@ def parse_gfont(path: str | Path, name: Optional[str] = None,
     tops: list[float] = []
     bottoms: list[float] = []
     total_adv = 0.0
+
+    frame_map: Optional[dict[int, int]] = None
+    if native_mod.is_available():
+        cand_list = array("i")
+        for ch, gi in chars.items():
+            x0, y0, x1, y1 = bbox[gi]
+            if _glyph_class(ord(ch)) == "cjk" and (y1 - y0) >= 0.30 * units_per_em:
+                cand_list.append(gi)
+        if cand_list:
+            flags = native_mod.classify_gfont_frames(pts, stroke_start, glyph_start, cand_list)
+            if flags is not None:
+                frame_map = {cand_list[idx]: flags[idx] for idx in range(len(cand_list))}
+
     for ch, gi in chars.items():
         cp = ord(ch)
         x0, y0, x1, y1 = bbox[gi]
@@ -808,24 +834,38 @@ def parse_gfont(path: str | Path, name: Optional[str] = None,
         # 而不命中）+ 框心有无墨迹（区分口与回/田/国）。这一步要物化
         # 该字形的笔画（临时，逐字形即弃）。
         is_frame = False
-        strokes = None
-        if cls == "cjk" and ink_h >= 0.30 * units_per_em:
-            strokes = _glyph_strokes(pts, stroke_start, glyph_start[gi],
-                                     glyph_start[gi + 1])
-            is_frame = _has_box_frame(strokes, ink_w, ink_h)
         xs = ys = 1.0
-        if is_frame:
-            if (_all_points_near_perimeter(strokes, ink_w, ink_h)
-                    and not _frame_has_interior(strokes, ink_w, ink_h)):
-                tw = med_w * _EMPTY_FRAME_W
-                th = med_h * _EMPTY_FRAME_H
+        if cls == "cjk" and ink_h >= 0.30 * units_per_em:
+            if frame_map is not None:
+                f_kind = frame_map.get(gi, 0)
+                if f_kind != 0:
+                    is_frame = True
+                    if f_kind == 1:
+                        tw = med_w * _EMPTY_FRAME_W
+                        th = med_h * _EMPTY_FRAME_H
+                    else:
+                        tw = med_w * _FRAME_W
+                        th = med_h * _FRAME_H
+                    if tw > 0:
+                        xs = min(1.0, tw / ink_w)
+                    if th > 0:
+                        ys = min(1.0, th / ink_h)
             else:
-                tw = med_w * _FRAME_W
-                th = med_h * _FRAME_H
-            if tw > 0:
-                xs = min(1.0, tw / ink_w)
-            if th > 0:
-                ys = min(1.0, th / ink_h)
+                strokes = _glyph_strokes(pts, stroke_start, glyph_start[gi],
+                                         glyph_start[gi + 1])
+                is_frame = _has_box_frame(strokes, ink_w, ink_h)
+                if is_frame:
+                    if (_all_points_near_perimeter(strokes, ink_w, ink_h)
+                            and not _frame_has_interior(strokes, ink_w, ink_h)):
+                        tw = med_w * _EMPTY_FRAME_W
+                        th = med_h * _EMPTY_FRAME_H
+                    else:
+                        tw = med_w * _FRAME_W
+                        th = med_h * _FRAME_H
+                    if tw > 0:
+                        xs = min(1.0, tw / ink_w)
+                    if th > 0:
+                        ys = min(1.0, th / ink_h)
         # 按类别归一尺寸（绕基线缩放）；盒形字走专项通道（上面的 xs/ys），
         # 不再叠加统一缩放
         s = 1.0 if is_frame else _size_norm_scale(cp, ink_w, ink_h, cap_h,

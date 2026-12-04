@@ -344,7 +344,9 @@ def test_edit_text_action_prompts_on_empty_selection(qapp):
 
 # ================================================ 拖宽性能（定向同步/延迟命中区）
 def test_frame_drag_defers_hit_path_and_rebuilds_on_release(qapp):
-    """拖宽手柄期间跳过命中区描边（大文档高频重排的热点），松手补建。"""
+    """拖宽手柄期间跳过命中区描边（降级路径延迟补建；原生路径无需描边且命中始终可用）。"""
+    from writerstudio import _native as native_mod
+
     win = MainWindow()
     obj = _md_table_obj(win)
     item = win.canvas._items[obj.id]
@@ -353,14 +355,21 @@ def test_frame_drag_defers_hit_path_and_rebuilds_on_release(qapp):
     try:
         win._on_table_frame_resizing(obj, 60.0)     # 立即套用一次
         qapp.processEvents()
-        assert item._hit_deferred is True
-        assert item._hit_path.isEmpty()
+        if native_mod.is_available():
+            assert item._hit_deferred is False
+            assert item._native_mesh is not None
+        else:
+            assert item._hit_deferred is True
+            assert item._hit_path.isEmpty()
     finally:
         item._drag_kind = None
         win._flush_frame_resize()
     # 松手补建：命中区非空且跟随最终笔画
     assert item._hit_deferred is False
-    assert not item._hit_path.isEmpty()
+    if native_mod.is_available():
+        assert item._native_mesh is not None and not item._native_mesh.is_empty
+    else:
+        assert not item._hit_path.isEmpty()
     win.close()
 
 

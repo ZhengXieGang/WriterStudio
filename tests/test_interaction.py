@@ -262,8 +262,25 @@ def test_batch_drag_moves_all_selected_as_one_undo(qapp):
 
 
 def test_drag_preview_uses_cache_for_move_and_bitmap_for_handle(qapp):
-    """平移直接复用显示缓存；缩放/旋转才构建预览位图。"""
+    """降级模式下：平移复用显示缓存，缩放/旋转构建预览位图；原生模式实时渲染无缓存。"""
+    from writerstudio import _native as native_mod
+
     ctrl, obj, item = _make_item(qapp)
+    if native_mod.is_available():
+        item.setSelected(True)
+        item.mousePressEvent(FakeEvent((50.0, 25.0)))
+        item.mouseMoveEvent(FakeEvent((60.0, 30.0)))
+        assert item._fast_pix is None
+        item.mouseReleaseEvent(FakeEvent((60.0, 30.0)))
+        item._drag_kind = "handle"
+        item._drag_paint_hint_changed()
+        item._ensure_fast_preview()
+        assert item._fast_pix is None
+        item._drag_kind = None
+        item._pending = None
+        item._drag_paint_hint_changed()
+        return
+
     item.setSelected(True)
     item.mousePressEvent(FakeEvent((50.0, 25.0)))
     assert item._fast_pix is None          # 单击不预建

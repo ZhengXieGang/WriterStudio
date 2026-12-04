@@ -24,3 +24,9 @@ templates/*.svg
 # ---- 本地专属（个人进度文档与本机资源测试，不公开）----
 README.local.md
 tests/local/
+
+# ---- Rust 原生加速库构建产物 ----
+native/target/
+writerstudio/_native/*.so
+writerstudio/_native/*.dylib
+writerstudio/_native/*.dll

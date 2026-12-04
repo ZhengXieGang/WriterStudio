@@ -11,12 +11,15 @@
 
 from __future__ import annotations
 
+import array
 import bisect
+import itertools
 import math
 import random
 from dataclasses import dataclass, field
 from typing import Iterable, Optional, Sequence
 
+from .. import _native as native_mod
 from ..core.geometry import AffineTransform, Vec2, rdp_simplify
 from ..core.strokes import ROLE_GLYPH, ROLE_STRUCTURE, Stroke
 from .params import PerturbParams
@@ -730,6 +733,187 @@ def perturb_layout(layout, params: PerturbParams,
     f = params.intensity_factor
     style_size = float(getattr(layout.style, "size", 10.0) or 10.0)
     horizontal = getattr(layout.style, "direction", "h") == "h"
+
+    use_native_batch = native_mod.is_available()
+    if use_native_batch:
+        wobble_active = params.line_wobble * f > 0.0 or params.line_tremor * f > 0.0
+        for line in layout.lines:
+            for c in line.chars:
+                for s in c.strokes:
+                    if s.role != ROLE_GLYPH and wobble_active:
+                        use_native_batch = False
+                        break
+                if not use_native_batch:
+                    break
+            if not use_native_batch:
+                break
+
+    if use_native_batch:
+        in_pts = array.array("d")
+        in_lens = array.array("I")
+        in_flags = bytearray()
+        stroke_char_idx = array.array("i")
+        char_params = array.array("d")
+        stroke_params = array.array("d")
+        stroke_meta: list[tuple[bool, str, int]] = []
+        pts_chunks: list = []
+
+        trim_cfg = _scaled(params.stroke_trim_mm, params)
+        char_idx = 0
+
+        for line in layout.lines:
+            line_y_off = _gauss(rng, params.line_y_sigma * f)
+            line_start_dx = _gauss(rng, params.line_start_sigma * f)
+            tilt = _gauss(rng, params.line_tilt_sigma * f)
+            base_vals: Optional[list[float]] = None
+            mid_vals: Optional[list[float]] = None
+            line_len = 0.0
+            if ((params.sine_amplitude > 1e-12 or params.line_tilt_sigma > 1e-12)
+                    and line.chars):
+                xs = [_along_pos(line, c, horizontal) for c in line.chars]
+                line_len = max(getattr(line, "width", 0.0),
+                               xs[-1] if xs else 0.0, 1e-6)
+                if params.sine_amplitude > 1e-12:
+                    base_vals = _value_noise(rng, xs, line_len, 1)
+                    mid_wl = min(max(params.sine_wavelength, 15.0), line_len)
+                    mid_vals = _value_noise(rng, xs, mid_wl, 1)
+            prev_ink_right: Optional[float] = None
+            spacing_state = 0.0
+            lf_vals: Optional[list[float]] = None
+            if params.char_spacing_sigma > 1e-12 and line.chars:
+                wl = max(15.0, _SPACING_LF_WL_EM * style_size)
+                lf_vals = _value_noise(
+                    rng, [_along_pos(line, c, horizontal) for c in line.chars],
+                    wl, 1)
+
+            for ci, c in enumerate(line.chars):
+                size_factor = 1.0 + _gauss(rng, params.size_sigma * f)
+                size_factor = max(0.2, min(5.0, size_factor))
+
+                min_rel = max_rel = 0.0
+                ink_h = 0.0
+                if c.strokes:
+                    xs_all = [p[0] for st_ in c.strokes for p in st_.points]
+                    ys_all = [p[1] for st_ in c.strokes for p in st_.points]
+                    min_rel = min(xs_all) - c.origin[0]
+                    max_rel = max(xs_all) - c.origin[0]
+                    ink_h = max(ys_all) - min(ys_all)
+
+                word_start = (ci > 0 and _is_word_break(line.chars[ci - 1].char)
+                              and not _is_word_break(c.char))
+                if word_start:
+                    spacing_state = 0.0
+                rhythm = spacing_state
+                if lf_vals is not None:
+                    rhythm += (_SPACING_LF_AMP * params.char_spacing_sigma * f
+                               * lf_vals[ci])
+                if word_start and params.word_gap_em > 1e-12:
+                    rhythm += (params.word_gap_em * style_size * f
+                               * rng.uniform(0.75, 1.25))
+
+                dx_white = _gauss(rng, params.char_x_sigma * f)
+                if horizontal:
+                    dx = dx_white + rhythm
+                else:
+                    dx = dx_white
+                if ci == 0:
+                    dx += line_start_dx
+                if horizontal and c.strokes and prev_ink_right is not None:
+                    gap = max(0.15, 0.03 * ink_h)
+                    left = c.origin[0] + dx + min_rel * size_factor
+                    if left < prev_ink_right + gap:
+                        dx = prev_ink_right + gap - c.origin[0] \
+                            - min_rel * size_factor
+
+                base_dy = 0.0
+                if line_len > 0.0:
+                    base_dy += tilt * (_along_pos(line, c, horizontal) / line_len)
+                if base_vals is not None:
+                    base_dy += params.sine_amplitude * f * (
+                        base_vals[ci] + 0.5 * mid_vals[ci])
+
+                dy = _gauss(rng, params.char_y_sigma * f) + line_y_off
+                if horizontal:
+                    dy += base_dy
+                else:
+                    dx += base_dy
+                    dy -= rhythm
+                rot = _gauss(rng, params.char_rot_sigma * f)
+                shear = _gauss(rng, params.char_shear_sigma * f)
+
+                char_params.extend((
+                    float(c.origin[0]),
+                    float(c.origin[1]),
+                    float(size_factor),
+                    float(rot),
+                    float(shear),
+                    float(dx),
+                    float(dy),
+                ))
+
+                for s in c.strokes:
+                    # 严格按原顺序消耗随机数：_perturb_stroke_once -> _finish_stroke
+                    s_theta = _gauss(rng, _scaled(params.stroke_theta_sigma, params))
+                    s_dx = _gauss(rng, _scaled(params.stroke_x_sigma, params))
+                    s_dy = _gauss(rng, _scaled(params.stroke_y_sigma, params))
+                    stretch = _gauss(rng, params.stroke_stretch_sigma * f)
+                    trim_u1 = trim_u2 = 0.0
+                    if trim_cfg > 0.0:
+                        trim_u1 = rng.uniform(0.0, trim_cfg)
+                        trim_u2 = rng.uniform(0.0, trim_cfg)
+
+                    pts_chunks.append(s.points)
+                    in_lens.append(len(s.points))
+                    in_flags.append(1 if s.closed else 0)
+                    stroke_char_idx.append(char_idx)
+                    stroke_params.extend((
+                        float(s_theta),
+                        float(s_dx),
+                        float(s_dy),
+                        float(1.0 + stretch),
+                        float(trim_u1),
+                        float(trim_u2),
+                    ))
+                    stroke_meta.append((s.closed, s.role, s.group))
+
+                result.chars.append(CharPerturb(
+                    char=c.char, font_name=c.font_name, size_factor=size_factor,
+                    dx=dx, dy=dy, rotation=rot, shear=shear, sine_dy=base_dy,
+                ))
+                if horizontal and c.strokes:
+                    prev_ink_right = c.origin[0] + dx + max_rel * size_factor
+                spacing_state = (_SPACING_RHO * spacing_state
+                                 + _gauss(rng, _SPACING_AR_SIGMA
+                                          * params.char_spacing_sigma * f))
+                char_idx += 1
+
+        if in_lens:
+            in_pts.fromlist(
+                list(itertools.chain.from_iterable(itertools.chain.from_iterable(pts_chunks)))
+            )
+            out_pts_lists = native_mod.perturb_batch_native(
+                in_pts,
+                in_lens,
+                in_flags,
+                stroke_char_idx,
+                char_params,
+                stroke_params,
+                float(params.smoothing),
+                float(params.flare_mm),
+                float(params.simplify_mm),
+            )
+            if out_pts_lists is not None:
+                simp_active = params.simplify_mm > 0.0
+                for pts_out, (closed, role, group) in zip(out_pts_lists, stroke_meta):
+                    # 注意：原 _maybe_simplify 在 simplify_mm > 0 且 len(pts) >= 2 时构造 Stroke(pts, False) 清空 role/group
+                    if simp_active and not closed and len(pts_out) >= 2:
+                        result.strokes.append(Stroke.from_fast(pts_out, False, "", -1))
+                    else:
+                        result.strokes.append(Stroke.from_fast(pts_out, closed, role, group))
+                return result
+            # 极罕见原生失败时用同一 seed 走回 Python 路径
+            rng = random.Random(params.seed if seed is None else seed)
+            result = PerturbResult()
 
     for line in layout.lines:
         line_y_off = _gauss(rng, params.line_y_sigma * f)

@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+from . import _native as native_mod
 from .core.document import Document
 
 #: 笔迹线宽（mm）：与 G-code 实际书写、AI 预览的观感一致
@@ -45,6 +46,24 @@ def render_page_image(doc: Document, dpi: float = DEFAULT_DPI,
     else:
         img = QImage(w, h, QImage.Format_RGB32)
         img.fill(QColor("#ffffff"))
+
+    if native_mod.is_available():
+        strokes = list(_iter_strokes(doc))
+        if strokes:
+            mesh = native_mod.NativeStrokeMesh.from_strokes(strokes)
+            if not mesh.is_empty:
+                renderer = native_mod.NativeRenderer()
+                renderer.render_into_qimage(
+                    mesh,
+                    img,
+                    (scale, 0.0, 0.0, -scale, 0.0, page.height * scale),
+                    max(1.0, STROKE_WIDTH_MM * scale),
+                    (17, 17, 17, 255),
+                    clear_mode=1 if transparent else 2,
+                    bg_rgb=(255, 255, 255),
+                    draw_single_points=True,
+                )
+        return img
 
     painter = QPainter(img)
     painter.setRenderHint(QPainter.Antialiasing)

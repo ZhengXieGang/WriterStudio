@@ -22,12 +22,21 @@ runs:
           texlive-fonts-recommended texlive-pictures \
           texlive-xetex fonts-noto-cjk
 
+    - name: 配置 Rust 工具链（构建原生笔画加速库）
+      uses: dtolnay/rust-toolchain@stable
+
     - name: 配置 Python ${{ inputs.python-version }}
       uses: actions/setup-python@v7
       with:
         python-version: ${{ inputs.python-version }}
         cache: pip
         cache-dependency-path: pyproject.toml
+
+    - name: 编译并测试 Rust 原生库
+      shell: bash
+      run: |
+        cargo test --manifest-path native/Cargo.toml
+        python scripts/build_native.py
 
     - name: 安装项目、AI（MCP）及测试依赖
       shell: bash

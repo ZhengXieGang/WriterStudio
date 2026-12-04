@@ -33,6 +33,7 @@ from PySide6.QtGui import (
     QPainterPath,
     QPainterPathStroker,
     QPen,
+    QPicture,
     QPixmap,
     QTransform,
 )
@@ -41,9 +42,11 @@ from PySide6.QtWidgets import (
     QGraphicsObject,
     QGraphicsSceneHoverEvent,
     QGraphicsSceneMouseEvent,
+    QWidget,
 )
 
 
+from .. import _native as native_mod
 from ..i18n import tr, trf
 from ..core.document import DocumentObject
 from ..core.geometry import AffineTransform
@@ -885,7 +888,15 @@ class ObjectGraphicsItem(TransformGraphicsItem):
         self._hit_deferred = False   # 拖宽中跳过了命中区描边，待松手补建
         self._fast_pix: Optional[QPixmap] = None
         self._fast_rect = QRectF()
+        self._native_mesh: Optional[native_mod.NativeStrokeMesh] = None
+        self._native_bbox = QRectF()
+        self._paint_exposed: Optional[QRectF] = None
+        self._paint_widget = None
         super().__init__(obj, controller)
+
+    @staticmethod
+    def _use_native() -> bool:
+        return native_mod.is_available()
 
     @property
     def obj(self) -> DocumentObject:
@@ -921,6 +932,22 @@ class ObjectGraphicsItem(TransformGraphicsItem):
         self._rebuild_path()
 
     def _rebuild_path(self) -> None:
+        self._disp_pix = None       # 笔画变了，位图缓存失效
+        self._disp_rect = QRectF()
+        self._fast_pix = None       # 拖拽预览也一起作废（内容已变）
+
+        if self._use_native():
+            mesh = native_mod.NativeStrokeMesh.from_strokes(self.model.local_strokes)
+            self._native_mesh = mesh
+            self._native_bbox = mesh.bbox()
+            # 保持每次内容重建产生新的 _path 对象身份（供 sync 跳过检查兼容）
+            self._path = QPainterPath()
+            self._hit_path = QPainterPath()
+            self._hit_deferred = False
+            return
+
+        self._native_mesh = None
+        self._native_bbox = QRectF()
         path = QPainterPath()
         for s in self.model.local_strokes:
             if not s.points:
@@ -931,9 +958,6 @@ class ObjectGraphicsItem(TransformGraphicsItem):
             if s.closed:
                 path.closeSubpath()
         self._path = path
-        self._disp_pix = None       # 笔画变了，位图缓存失效
-        self._disp_rect = QRectF()
-        self._fast_pix = None       # 拖拽预览也一起作废（内容已变）
         # 命中区 = 笔迹沿线一个小抓取宽度，而不是 boundingRect——
         # boundingRect 带 6mm+ 的手柄余量，会让线条旁的空白也能抓起对象、
         # 且橡皮框选在那里起不了作用。
@@ -955,6 +979,8 @@ class ObjectGraphicsItem(TransformGraphicsItem):
         return stroker.createStroke(path)
 
     def _local_bbox(self) -> QRectF:
+        if self._native_mesh is not None:
+            return QRectF(self._native_bbox)
         return self._path.boundingRect()
 
     def _hit_content(self, local_pos: QPointF) -> bool:
@@ -968,11 +994,38 @@ class ObjectGraphicsItem(TransformGraphicsItem):
         # 未选中时不放宽——否则大对象的框会挡住橡皮框选和点击下层对象。
         if self.isSelected() and self._local_bbox().contains(local_pos):
             return True
+        if self._native_mesh is not None:
+            if not self._native_mesh.is_empty:
+                return self._native_mesh.hit_test(
+                    local_pos.x(), local_pos.y(), HIT_GRAB_MM * 0.5)
+            return self.boundingRect().contains(local_pos)
         if not self._path.isEmpty():
             return self._hit_path.contains(local_pos)
         return self.boundingRect().contains(local_pos)
 
+    def paint(self, painter: QPainter, option, widget=None) -> None:
+        self._paint_exposed = (
+            QRectF(option.exposedRect)
+            if option is not None and hasattr(option, "exposedRect")
+            else None
+        )
+        self._paint_widget = widget
+        try:
+            super().paint(painter, option, widget)
+        finally:
+            self._paint_exposed = None
+            self._paint_widget = None
+
     def _paint_content(self, painter: QPainter) -> None:
+        if self._use_native():
+            # 若运行时从降级切回原生（或尚未构建网格），惰性补建一次网格
+            if self._native_mesh is None and self.model.local_strokes:
+                mesh = native_mod.NativeStrokeMesh.from_strokes(self.model.local_strokes)
+                self._native_mesh = mesh
+                self._native_bbox = mesh.bbox()
+            self._paint_native(painter)
+            return
+
         # 缩放/旋转手柄拖动期间用起始时刻的本地位图预览（内容会随变换被
         # 拉伸）；纯移动不改分辨率，直接用显示缓存 1:1 跟随，最清晰。
         if (self._drag_kind == 'handle' and self._fast_pix is not None
@@ -989,6 +1042,120 @@ class ObjectGraphicsItem(TransformGraphicsItem):
         if not self._paint_with_display_cache(painter, bbox):
             self._paint_strokes(painter)
 
+    def _paint_native(self, painter: QPainter) -> None:
+        """使用 Rust 实时 SDF 光栅化当前可见局部笔画区域（无缩略图缓存）。"""
+        mesh = self._native_mesh
+        if mesh is None or mesh.is_empty:
+            return
+        bbox = self._local_bbox()
+        if bbox.isNull() and bbox.width() <= 0.0 and bbox.height() <= 0.0:
+            return
+
+        dev = painter.device()
+        # 非光栅同步设备（如 QPicture / 打印机 / PDF）无固定像素视口或延迟回放，
+        # 直接走原生矢量 _paint_strokes() 保证矢量保真且不会因复用缓冲或 dev.width()=0 丢图
+        if isinstance(dev, QPicture):
+            if self._path.isEmpty() and self.model.local_strokes:
+                path = QPainterPath()
+                for s in self.model.local_strokes:
+                    if not s.points:
+                        continue
+                    path.moveTo(*s.points[0])
+                    for pt in s.points[1:]:
+                        path.lineTo(*pt)
+                    if s.closed:
+                        path.closeSubpath()
+                self._path = path
+            self._paint_strokes(painter)
+            return
+        wt = painter.worldTransform()
+        dpr = max(1.0, float(dev.devicePixelRatioF() or 1.0)) if dev is not None else 1.0
+        if self._paint_widget is not None:
+            vw = float(self._paint_widget.width())
+            vh = float(self._paint_widget.height())
+        elif isinstance(dev, QWidget):
+            vw = float(dev.width())
+            vh = float(dev.height())
+        elif dev is not None:
+            vw = float(dev.width()) / dpr
+            vh = float(dev.height()) / dpr
+        else:
+            return
+
+        if vw <= 0.0 or vh <= 0.0:
+            return
+
+        ppm = self._painter_ppm(painter)
+        pad = 3.0 / max(ppm, 1e-6)
+        vis_local = bbox.adjusted(-pad, -pad, pad, pad)
+        if painter.hasClipping():
+            clip_r = painter.clipBoundingRect()
+            if clip_r.isValid():
+                vis_local = vis_local.intersected(clip_r.adjusted(-pad, -pad, pad, pad))
+        if self._paint_exposed is not None and self._paint_exposed.isValid():
+            vis_local = vis_local.intersected(
+                self._paint_exposed.adjusted(-pad, -pad, pad, pad))
+        if vis_local.isEmpty():
+            return
+
+        # 映射本地可见矩形四角到逻辑设备坐标，计算视口裁剪后的整数物理像素框
+        corners = (
+            wt.map(vis_local.topLeft()),
+            wt.map(vis_local.topRight()),
+            wt.map(vis_local.bottomRight()),
+            wt.map(vis_local.bottomLeft()),
+        )
+        lx0 = min(c.x() for c in corners)
+        ly0 = min(c.y() for c in corners)
+        lx1 = max(c.x() for c in corners)
+        ly1 = max(c.y() for c in corners)
+
+        if lx1 < 0.0 or ly1 < 0.0 or lx0 > vw or ly0 > vh:
+            return
+
+        phys_w = int(math.ceil(vw * dpr))
+        phys_h = int(math.ceil(vh * dpr))
+        px0 = max(0, int(math.floor(lx0 * dpr)) - 1)
+        py0 = max(0, int(math.floor(ly0 * dpr)) - 1)
+        px1 = min(phys_w, int(math.ceil(lx1 * dpr)) + 1)
+        py1 = min(phys_h, int(math.ceil(ly1 * dpr)) + 1)
+        pw = px1 - px0
+        ph = py1 - py0
+        if pw <= 0 or ph <= 0:
+            return
+
+        transform6 = (
+            float(wt.m11() * dpr),
+            float(wt.m21() * dpr),
+            float(wt.m12() * dpr),
+            float(wt.m22() * dpr),
+            float(wt.dx() * dpr - px0),
+            float(wt.dy() * dpr - py0),
+        )
+        rgba = (
+            COLOR_INK.red(),
+            COLOR_INK.green(),
+            COLOR_INK.blue(),
+            COLOR_INK.alpha(),
+        )
+        img = native_mod.get_gui_renderer().render_to_image(
+            mesh,
+            transform6,
+            pw,
+            ph,
+            1.6,
+            rgba,
+            draw_single_points=False,
+        )
+        if img is None:
+            return
+        img.setDevicePixelRatio(dpr)
+        painter.save()
+        painter.setWorldTransform(QTransform())
+        painter.setRenderHint(QPainter.SmoothPixmapTransform, False)
+        painter.drawImage(QPointF(px0 / dpr, py0 / dpr), img)
+        painter.restore()
+
     #: 超过这个描边元素数就改由后台线程重建缓存（主线程渲染要几百毫秒）
     _DISPLAY_CACHE_ASYNC_ELEMS = 12000
 
@@ -998,10 +1165,19 @@ class ObjectGraphicsItem(TransformGraphicsItem):
         # 外缘就会像被削掉一点；留 2 像素（本地单位）足够覆盖两者。
         return 2.0 / max(ppm, 1e-6)
 
+    def display_cache_target_ppm(self, view_ppm: float) -> float:
+        if self._use_native():
+            return 0.0
+        return super().display_cache_target_ppm(view_ppm)
+
     def display_element_count(self) -> int:
+        if self._native_mesh is not None:
+            return self._native_mesh.point_count
         return self._path.elementCount()
 
     def display_cache_async_threshold(self) -> int:
+        if self._use_native():
+            return 0
         return self._DISPLAY_CACHE_ASYNC_ELEMS
 
     def request_display_cache_async(self, view_ppm: float) -> int:
@@ -1049,6 +1225,11 @@ class ObjectGraphicsItem(TransformGraphicsItem):
         painter.drawPath(self._path)
 
     def _drag_paint_hint_changed(self) -> None:
+        if self._use_native():
+            self._fast_pix = None
+            self._fast_rect = QRectF()
+            self.update()
+            return
         if self._drag_kind == 'handle':
             # 第一次真正拖动时按当前分辨率构建（单击不预建）
             self._fast_pix = None
@@ -1064,6 +1245,8 @@ class ObjectGraphicsItem(TransformGraphicsItem):
         self.update()
 
     def _ensure_fast_preview(self) -> None:
+        if self._use_native():
+            return
         if self._drag_kind != 'handle':
             return
         if self._fast_pix is None:

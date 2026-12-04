@@ -543,6 +543,19 @@ class CanvasView(QGraphicsView):
         self._schedule_cache_refresh()
 
     # ------------------------------------------------- 显示缓存的延迟重建
+    def _has_cached_items(self) -> bool:
+        """是否存在依赖显示缓存的对象（参考图，或降级模式下的笔画对象）。"""
+        for it in self._scene.items():
+            if not isinstance(it, (ObjectGraphicsItem, ReferenceGraphicsItem)):
+                continue
+            if not it.isVisible():
+                continue
+            if isinstance(it, ReferenceGraphicsItem):
+                return True
+            if not it._use_native():
+                return True
+        return False
+
     def _schedule_cache_refresh(self) -> None:
         """缩放/平移停手后再按新分辨率重建对象位图。
 
@@ -554,11 +567,16 @@ class CanvasView(QGraphicsView):
         self._cache_batch.clear()
         self._pending_cache.clear()
         self._async_timer.stop()
+        if not self._has_cached_items():
+            self._cache_timer.stop()
+            return
         self._cache_timer.start(CACHE_REFRESH_IDLE_MS)
 
     # --------------------------------------------- 交互期间的快速绘制开关
     def _begin_fast_rendering(self) -> None:
         """滚轮/滚动条移动期间关掉位图平滑插值，停手后恢复。"""
+        if not self._has_cached_items():
+            return
         hints = self.renderHints()
         if hints & QPainter.SmoothPixmapTransform:
             self.setRenderHints(hints & ~QPainter.SmoothPixmapTransform)
