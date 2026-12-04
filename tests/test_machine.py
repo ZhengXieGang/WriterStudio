@@ -1405,3 +1405,361 @@ def test_link_pause_at_travel_with_jog_returns_without_lowering_pen():
         assert "G1 Z6 F12000" not in tail[i_back:i_travel]
     finally:
         link.disconnect()
+
+
+def test_parse_status_bf_and_lookahead_throttle():
+    """验证 Bf 规划缓冲余量解析，以及 Run 状态下的自适应前瞻节流。"""
+    st = grbl.parse_status("<Run|MPos:10.000,20.000,6.000|Bf:14,128|FS:4400,0>")
+    assert st is not None
+    assert st.planner_avail == 14
+    assert st.rx_avail == 128
+
+    class _BfFakeSerial(FakeSerial):
+        """保持 Run 且按当前测试槽位回报 Bf（不因 FakeSerial 默认 Idle 清零）。"""
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.planner_avail = 15
+
+        def _status_bytes(self) -> bytes:
+            return (
+                f"<Run|MPos:0.000,0.000,0.000|Bf:{self.planner_avail},128|FS:4400,0>"
+            ).encode()
+
+    fake = _BfFakeSerial()
+    link = GrblLink()
+    link._greeting = False
+    link.max_planner_queued = 3
+    link.lookahead_seconds = 0.5
+    link.connect_backend(fake)
+    try:
+        # 注入 <Run|...|Bf:15,128> 建立 planner_capacity = 15，再注入 Bf:12,128（已占 3 槽）
+        fake.feed("<Run|MPos:0.000,0.000,0.000|Bf:15,128|FS:4400,0>\n")
+        assert _wait(lambda: link.status is not None and link._planner_capacity == 15)
+        fake.planner_avail = 12
+        fake.feed("<Run|MPos:0.000,0.000,0.000|Bf:12,128|FS:4400,0>\n")
+        assert _wait(lambda: link.status.planner_avail == 12)
+
+        job = [f"G1 X{i} Y0 F4400" for i in range(1, 20)]
+        link.load_job_lines(job)
+        time.sleep(0.05)
+        # 在途已占用 3 槽，即使 ok 都已回也不得继续灌满串口缓冲
+        sent_job = [ln for ln in fake.out_lines if ln.startswith("G1 X")]
+        assert len(sent_job) == 0
+
+        # 控制器释放规划槽到 Bf:14（已占 1 槽 < 3），发出 2 行补满 3 槽后限流；
+        # 由于测试中 _BfFakeSerial 状态轮询始终返回 Bf:14（已占 1 槽），每轮主动 ? 校准会再释放 2 槽，
+        # 因此在 40ms 窗口内发出行数必然显著低于全量 19 行（不会一次性灌满 RX 缓冲）
+        fake.planner_avail = 14
+        fake.feed("<Run|MPos:1.000,0.000,0.000|Bf:14,128|FS:4400,0>\n")
+        assert _wait(lambda: len([ln for ln in fake.out_lines if ln.startswith("G1 X")]) >= 2)
+        time.sleep(0.04)
+        sent_cnt = len([ln for ln in fake.out_lines if ln.startswith("G1 X")])
+        assert 2 <= sent_cnt < len(job)
+    finally:
+        link.disconnect()
+
+
+def test_pause_draining_queues_manual_pen_and_jog_without_cutting_in():
+    """暂停抬笔尚在排空队列时，手动落笔测试/点动不得插队到抬笔之前。"""
+    cfg = GCodeConfig(pen_mode=PEN_Z, pen_up_z=0.0, pen_down_z=6.0,
+                      pen_z_feed=12000.0)
+    fake = FakeSerial(simulate_full=True)
+    link = GrblLink()
+    link._greeting = False
+    link.single_step = True
+    link.connect_backend(fake)
+    job = [
+        "G21", "G90", "G1 Z0 F12000", "G0 X10 Y10",
+        "G1 Z6 F12000", "G1 X20 Y10 F4400", "G1 X30 Y10 F4400",
+    ]
+    try:
+        link.load_job_lines(job)
+        end = time.time() + 3.0
+        while time.time() < end and "G1 X20 Y10 F4400" not in fake.out_lines:
+            fake.feed("ok\n")
+            time.sleep(0.02)
+
+        link.pause(pen_cfg=cfg)
+        assert link.is_draining_pause
+        # 此时 G1 Z0 F12000 仍在 _injected 里未发出，立刻点一次手动落笔测试与点动
+        link.pen_down(cfg)
+        link.jog(5.0, 0.0, feed=2000.0)
+        assert "G1 G90 Z6 F12000" not in fake.out_lines
+
+        idx = len(fake.out_lines)
+        fake.simulate_full = False
+        fake.feed("ok\n")
+        assert _wait(lambda: "$J=G21G91 X5 F2000" in fake.out_lines, timeout=2.0)
+        tail = fake.out_lines[idx:]
+        assert tail.index("G1 Z0 F12000") < tail.index("G1 G90 Z6 F12000")
+        assert tail.index("G1 G90 Z6 F12000") < tail.index("$J=G21G91 X5 F2000")
+    finally:
+        link.disconnect()
+
+
+def test_resume_servo_mode_restores_implicit_g1_and_checkpoint_roundtrip(tmp_path):
+    """舵机模式挪位后自动补发模态 G1；中止后通过 JobCheckpoint 无缝从上次进度续写。"""
+    from writerstudio.machine.checkpoint import (
+        JobCheckpoint,
+        load_checkpoint,
+        save_checkpoint,
+    )
+    from writerstudio.machine.config import PEN_SERVO_ANGLE
+
+    cfg = GCodeConfig(pen_mode=PEN_SERVO_ANGLE, pen_up_s=50, pen_down_angle=10)
+    fake = FakeSerial(simulate_full=True)
+    link = GrblLink()
+    link._greeting = False
+    link.single_step = True
+    link.connect_backend(fake)
+    job = [
+        "G21",
+        "G90",
+        "M3 S50",
+        "G0 X10 Y10",
+        "M3 S10",
+        "G1 X20 Y10 F2000",
+        "X30 Y10",          # 故意省略 G1 依赖模态运动码
+        "M3 S50",
+        "G0 X40 Y10",
+        "M3 S10",
+        "G1 X50 Y10 F2000",
+        "M3 S50",
+    ]
+    try:
+        link.load_job_lines(job, source_name="servo_demo.gcode", draw_length=30.0)
+        end = time.time() + 3.0
+        while time.time() < end and "G1 X20 Y10 F2000" not in fake.out_lines:
+            fake.feed("ok\n")
+            time.sleep(0.02)
+
+        link.pause(pen_cfg=cfg)
+        fake.feed("ok\n")
+        assert _wait(lambda: fake.out_lines[-1] == "M3 S50", timeout=2.0)
+        fake.feed("ok\n")
+        time.sleep(0.04)
+        link.jog(10.0, 0.0, feed=2000.0)
+
+        # 生成并持久化断点，随后模拟意外中止并重连续写
+        cp = link.build_checkpoint(pen_cfg=cfg)
+        assert cp is not None
+        assert cp.next_index == 6
+        assert cp.xy == (20.0, 10.0)
+        assert cp.pen_down is True
+        assert cp.motion == "G1"
+
+        cp_file = tmp_path / "cp.json"
+        save_checkpoint(cp, cp_file)
+        loaded = load_checkpoint(cp_file)
+        assert isinstance(loaded, JobCheckpoint)
+        assert loaded.progress_percent == pytest.approx(50.0)
+
+        # 先验证常规 resume() 对隐式 G1 的补发
+        idx_res = len(fake.out_lines)
+        fake.feed("ok\n")  # ack jog
+        link.resume(pen_cfg=cfg)
+        end = time.time() + 3.0
+        while time.time() < end and "X30 Y10" not in fake.out_lines:
+            fake.feed("ok\n")
+            time.sleep(0.02)
+        tail = fake.out_lines[idx_res:]
+        assert tail.index("G90 G0 X20 Y10") < tail.index("M3 S10")
+        assert tail.index("M3 S10") < tail.index("G1")
+        assert tail.index("G1") < tail.index("X30 Y10")
+
+        # 再模拟中止并调用 resume_from_checkpoint 从第 6 行无缝续写至完成
+        link.abort(pen_cfg=cfg)
+        idx_cp = len(fake.out_lines)
+        fake.simulate_full = False
+        link.resume_from_checkpoint(loaded, pen_cfg=cfg)
+        assert _wait(lambda: link.progress() == (len(job), len(job)), timeout=3.0)
+        cp_tail = fake.out_lines[idx_cp:]
+        assert "G90 G0 X20 Y10" in cp_tail
+        assert "M3 S10" in cp_tail
+        assert "X30 Y10" in cp_tail
+        assert "G1 X50 Y10 F2000" in cp_tail
+        assert cp_tail.index("G90 G0 X20 Y10") < cp_tail.index("X30 Y10")
+    finally:
+        link.disconnect()
+
+
+def test_realistic_grbl16_lookahead_prevents_planner_flood_and_sawtooth():
+    """真实 16 槽规划器仿真：无论是否报 Bf，队列深度均压在低水位且不发生灌爆锯齿。"""
+    import collections
+
+    class RealisticGrbl16(FakeSerial):
+        def __init__(self, planner_cap=16, seg_sec=0.08, report_bf=True):
+            super().__init__()
+            self.planner_cap = planner_cap
+            self.seg_sec = seg_sec
+            self.report_bf = report_bf
+            self.planner = collections.deque()
+            self.rx_hold = collections.deque()
+            self.max_planner_depth = 0
+            self.max_rx_hold = 0
+
+        def _tick(self):
+            now = time.monotonic()
+            while self.planner and self.planner[0][0] <= now:
+                self.planner.popleft()
+            while self.rx_hold and len(self.planner) < self.planner_cap:
+                line = self.rx_hold.popleft()
+                end = max(now, self.planner[-1][0] if self.planner else now) + self.seg_sec
+                self.planner.append((end, line))
+                self.max_planner_depth = max(self.max_planner_depth, len(self.planner))
+                self._in.extend(b"ok\n")
+            self.state = "Run" if self.planner else "Idle"
+
+        def read(self, size=1):
+            self._tick()
+            return super().read(size)
+
+        @property
+        def in_waiting(self):
+            self._tick()
+            return super().in_waiting
+
+        def _on_command(self, line):
+            self._tick()
+            self.out_lines.append(line)
+            if line.startswith(("G0 ", "G1 ")):
+                if len(self.planner) < self.planner_cap:
+                    now = time.monotonic()
+                    end = max(now, self.planner[-1][0] if self.planner else now) + self.seg_sec
+                    self.planner.append((end, line))
+                    self.max_planner_depth = max(self.max_planner_depth, len(self.planner))
+                    self._in.extend(b"ok\n")
+                else:
+                    self.rx_hold.append(line)
+                    self.max_rx_hold = max(self.max_rx_hold, len(self.rx_hold))
+            else:
+                self._in.extend(b"ok\n")
+
+        def _status_bytes(self):
+            self._tick()
+            bf = f"|Bf:{max(0, self.planner_cap - len(self.planner))},128" if self.report_bf else ""
+            return f"<{self.state}|MPos:0.000,0.000,0.000{bf}|FS:4400,0>".encode()
+
+    for report_bf in (True, False):
+        sim = RealisticGrbl16(seg_sec=0.08, report_bf=report_bf)
+        link = GrblLink()
+        link._greeting = False
+        link.connect_backend(sim)
+        try:
+            sim.feed(sim._status_bytes().decode() + "\n")
+            time.sleep(0.03)
+            job = (
+                ["G21", "G90", "G1 Z0 F12000", "G0 X0 Y0", "G1 Z6 F12000"]
+                + [f"G1 X{i * 10} Y0 F4400" for i in range(1, 35)]
+            )
+            link.load_job_lines(job)
+            time.sleep(0.6)
+            assert sim.max_planner_depth <= 6
+            assert sim.max_rx_hold == 0
+        finally:
+            link.disconnect()
+
+
+def test_pause_and_checkpoint_respect_cnc_pen_hint_and_g20_units():
+    """传统 CNC Z 方向（Z5抬/Z0落）不误压笔，G20 英寸作业用 G21 包裹 mm 抬落笔。"""
+    from writerstudio.machine.gcode_parser import parse_gcode
+
+    # 1) 传统 CNC（Z 抬=5 > Z 落=0）在默认弹簧面板（Z 抬=0/Z 落=6）下暂停必须抬到 Z5
+    spring_cfg = GCodeConfig(pen_mode=PEN_Z, pen_up_z=0.0, pen_down_z=6.0,
+                             pen_z_feed=12000.0)
+    cnc_parsed = parse_gcode(
+        "G21\nG90\nG0 Z5\nG0 X10 Y10\nG1 Z0 F600\nG1 X20 Y10 F1200\nG1 X30 Y10 F1200\n"
+    )
+    hint = {
+        "pen_mode": cnc_parsed.inferred_pen_mode,
+        "pen_up_z": cnc_parsed.inferred_pen_up_z,
+        "pen_down_z": cnc_parsed.inferred_pen_down_z,
+    }
+    fake = FakeSerial(simulate_full=True)
+    link = GrblLink()
+    link._greeting = False
+    link.single_step = True
+    link.connect_backend(fake)
+    try:
+        link.load_job(cnc_parsed.lines, pen_hint=hint)
+        while "G1 X20 Y10 F1200" not in fake.out_lines:
+            fake.feed("ok\n")
+            time.sleep(0.01)
+        idx = len(fake.out_lines)
+        link.pause(pen_cfg=spring_cfg)
+        fake.feed("ok\n")
+        assert _wait(lambda: len(fake.out_lines) > idx)
+        assert fake.out_lines[idx] == "G1 Z5 F12000"
+    finally:
+        link.disconnect()
+
+    # 2) G20 英寸作业暂停与断点续写：mm 抬落笔外层必须有 G21 ... G20 包裹，切回后恢复英寸坐标与 F
+    fake2 = FakeSerial(simulate_full=True)
+    link2 = GrblLink()
+    link2._greeting = False
+    link2.single_step = True
+    link2.connect_backend(fake2)
+    try:
+        g20_job = [
+            "G20", "G90", "G0 Z0.2", "G0 X1.0 Y1.0",
+            "G1 Z-0.05 F20", "G1 X2.0 Y1.0 F40", "G1 X3.0 Y1.0 F40",
+        ]
+        link2.load_job_lines(g20_job)
+        while "G1 X2.0 Y1.0 F40" not in fake2.out_lines:
+            fake2.feed("ok\n")
+            time.sleep(0.01)
+        idx_p = len(fake2.out_lines)
+        link2.pause(pen_cfg=spring_cfg)
+        for _ in range(3):
+            fake2.feed("ok\n")
+            time.sleep(0.02)
+        assert _wait(lambda: len(fake2.out_lines) >= idx_p + 3)
+        assert fake2.out_lines[idx_p:idx_p + 3] == ["G21", "G1 Z0 F12000", "G20"]
+
+        cp = link2.build_checkpoint(pen_cfg=spring_cfg)
+        assert cp is not None and not cp.units_mm
+        link2.abort(pen_cfg=spring_cfg)
+        idx_r = len(fake2.out_lines)
+        fake2.simulate_full = False
+        link2.resume_from_checkpoint(cp, pen_cfg=spring_cfg)
+        assert _wait(lambda: link2.progress() == (len(g20_job), len(g20_job)))
+        tail = fake2.out_lines[idx_r:]
+        assert tail.index("G21") < tail.index("G1 Z0 F12000") < tail.index("G20")
+        assert tail.index("G20") < tail.index("G90 G0 X2 Y1")
+        i_back = tail.index("G90 G0 X2 Y1")
+        i_next = tail.index("G1 X3.0 Y1.0 F40")
+        assert "G21" in tail[i_back:i_next]
+        assert "G1 Z-1.27 F12000" in tail[i_back:i_next]
+        assert tail[i_next - 1] == "G20"
+    finally:
+        link2.disconnect()
+
+
+def test_alarm_preserves_checkpoint_for_resume():
+    """作业途中触发 ALARM:1 时必须先保存并派发 checkpoint，解锁后可继续。"""
+    fake = FakeSerial(simulate_full=True)
+    link = GrblLink()
+    link._greeting = False
+    link.single_step = True
+    events = []
+    link.set_event_handler(events.append)
+    link.connect_backend(fake)
+    job = [
+        "G21", "G90", "G1 Z0 F12000", "G0 X10 Y10",
+        "G1 Z6 F12000", "G1 X20 Y10 F4400", "G1 X30 Y10 F4400",
+    ]
+    try:
+        link.load_job_lines(job, source_name="alarm_job.gcode")
+        while "G1 X20 Y10 F4400" not in fake.out_lines:
+            fake.feed("ok\n")
+            time.sleep(0.01)
+        fake.feed("ALARM:1\n")
+        assert _wait(lambda: link.state is State.ALARM)
+        cp = link.last_checkpoint
+        assert cp is not None
+        # 当场报警的第 6 行 (G1 X20 Y10) 尚未回 ok 确认完成，断点必须保守停在已 ack 的第 5 行以便补写该笔
+        assert cp.next_index == 5
+        assert any(e.kind == "checkpoint" and e.checkpoint is not None for e in events)
+    finally:
+        link.disconnect()

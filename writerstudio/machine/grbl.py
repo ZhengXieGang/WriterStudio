@@ -114,6 +114,8 @@ class MachineStatus:
     feed: Optional[float] = None
     speed: Optional[float] = None
     spindle: Optional[float] = None
+    planner_avail: Optional[int] = None
+    rx_avail: Optional[int] = None
     pins: str = ""
     raw: str = ""
 
@@ -196,6 +198,12 @@ def parse_status(text: str) -> Optional[MachineStatus]:
                 st.feed = float(val)
             elif key == "S":
                 st.spindle = float(val)
+            elif key == "Bf":
+                vals = [int(v) for v in val.split(",") if v != ""]
+                if len(vals) >= 1:
+                    st.planner_avail = vals[0]
+                if len(vals) >= 2:
+                    st.rx_avail = vals[1]
             elif key == "Pn":
                 st.pins = val
         except (ValueError, TypeError):
