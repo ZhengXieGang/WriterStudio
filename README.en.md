@@ -1,8 +1,17 @@
+# WriterStudio
+
 [简体中文](README.md) | **English**
+
+[![Release](https://img.shields.io/github/v/release/ZhengXieGang/WriterStudio?style=flat-square&logo=github&label=Release)](https://github.com/ZhengXieGang/WriterStudio/releases)
+[![License](https://img.shields.io/github/license/ZhengXieGang/WriterStudio?style=flat-square&color=blue&label=License)](LICENSE)
+![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?style=flat-square&logo=python&logoColor=white)
+![Rust](https://img.shields.io/badge/Rust-Native%20Accel-DEA584?style=flat-square&logo=rust&logoColor=black)
+![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-555555?style=flat-square)
+![MCP](https://img.shields.io/badge/AI-MCP%20Ready-7C3AED?style=flat-square)
 
 A GRBL pen plotter host application. Text, tables, LaTeX formulas, TikZ and SVG vector graphics, stroke editing and handwriting simulation in one tool: mix multiple fonts, tune random handwriting perturbation, and align work to paper with reference layers.
 
-![WriterStudio UI: an MCP-generated page of a classical Chinese poem — text, Markdown notes and a table, a TikZ moonlit scene, a LaTeX formula, with a handwriting font and light random perturbation](resources/preview.png)
+![WriterStudio UI: an AI (MCP) auto-layout demo of a sanitized OTL discrete power amplifier lab note on a clean white page, showcasing full handwriting perturbation, mixed single-stroke fonts, a TikZ hand-drawn OTL schematic, single-stroke equations, and a Markdown tuning table](resources/preview.png)
 
 ## Download
 
@@ -123,6 +132,7 @@ python scripts/make_appimage.py  # Linux: assemble the directory build into an A
 │   ├── machine/    G-code generation / GRBL protocol / serial link / path optimization
 │   ├── ai/         AI layout (MCP service + stdio bridge)
 │   └── ui/         PySide6 UI layer
+├── native/         Rust native rendering & geometry library (optional build, pure-Python fallback)
 ├── tests/          unit tests (`python -m pytest -q`, offscreen)
 ├── tools/          helper scripts
 └── scripts/        AppImage packaging, AI layout demo scripts

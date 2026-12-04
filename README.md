@@ -1,9 +1,18 @@
+# WriterStudio
+
 **简体中文** | [English](README.en.md)
+
+[![Release](https://img.shields.io/github/v/release/ZhengXieGang/WriterStudio?style=flat-square&logo=github&label=Release)](https://github.com/ZhengXieGang/WriterStudio/releases)
+[![License](https://img.shields.io/github/license/ZhengXieGang/WriterStudio?style=flat-square&color=blue&label=License)](LICENSE)
+![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?style=flat-square&logo=python&logoColor=white)
+![Rust](https://img.shields.io/badge/Rust-Native%20Accel-DEA584?style=flat-square&logo=rust&logoColor=black)
+![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-555555?style=flat-square)
+![MCP](https://img.shields.io/badge/AI-MCP%20Ready-7C3AED?style=flat-square)
 
 GRBL 写字机上位机软件。文字、表格、LaTeX公式、TikZ、SVG矢量图，笔画编辑，手写模拟 一个软件全搞定：
 可多字体混排、可调手写随机扰动、可纸张对齐参考层。
 
-![WriterStudio 软件界面：MCP 智能排版生成一页《静夜思》——古诗、Markdown 注释与表格、TikZ 月夜线稿、LaTeX 公式，手写字库加轻微随机扰动](resources/preview.png)
+![WriterStudio 软件界面：AI (MCP) 自动排版生成的脱敏版《实验五：OTL 分立功率放大器实验》双栏手写笔记，纯白纸面无底图，启用完整三级手写扰动与多字体混排，包含 TikZ 手绘 OTL 电路原理图、性能指标单线公式与调试指标对比表](resources/preview.png)
 
 ## 下载与使用
 
@@ -149,6 +158,7 @@ python scripts/make_appimage.py  # Linux：把目录版组装成 AppImage（零�
 │   ├── machine/    G-code 生成 / GRBL 协议 / 串口链路 / 路径优化
 │   ├── ai/         AI 智能排版（MCP 服务 + stdio 桥）
 │   └── ui/         PySide6 界面层
+├── native/         Rust 原生渲染与几何加速库（可选编译，缺失时自动降级纯 Python）
 ├── tests/          单元测试（`python -m pytest -q`，离屏运行）
 ├── tools/          辅助脚本
 └── scripts/        AppImage 组装、AI 排版演示脚本
