@@ -18,6 +18,9 @@ on:
 permissions:
   contents: read           # 各构建任务默认只读；写权限只授予 release 任务
 
+env:
+  PYTHONUTF8: "1"          # 统一 Windows runner 的 Python 控制台/I/O 编码为 UTF-8
+
 concurrency:
   group: build-${{ github.ref }}
   cancel-in-progress: false    # 发布流程不互相取消

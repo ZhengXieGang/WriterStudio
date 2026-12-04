@@ -16,6 +16,9 @@ on:
 permissions:
   contents: read
 
+env:
+  PYTHONUTF8: "1"          # 统一 Windows runner 的 Python 控制台/I/O 编码为 UTF-8
+
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true        # 同分支新推送取消旧运行，省额度
