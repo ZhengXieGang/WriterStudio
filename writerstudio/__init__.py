@@ -10,4 +10,4 @@
     writerstudio.machine 机器连接（P5）
 """
 
-__version__ = "0.3.4"
+__version__ = "0.4.0"
