@@ -29,18 +29,17 @@ Optional TeX toolchain (`xelatex` + `pdftocairo`).
 ## Features
 
 ### Content
-* **Multi-font layout**: assign any font to any character in a document, with an automatic fallback chain (e.g. Chinese Kai + Latin single-stroke font)
-* **Random handwriting perturbation**: size/position/line-start offset/baseline drift/stroke-level jitter, three presets plus full parameter control, deterministic (same seed reproduces; reshuffle the whole page)
-* **Markdown**: headings/lists/tables; table rules are hand-drawn with random jitter, and cell text follows rule undulation
-* **LaTeX**: formulas rendered by the built-in mathtext engine (no TeX needed); full LaTeX documents fall back to a built-in layout engine for common constructs (headings/sections/lists/formulas/simple tables) when TeX is missing, and upgrade to faithful PDF→SVG compilation when a TeX toolchain is detected; TikZ graphics require TeX
-* **Vector drawing and SVG import**: rectangles/ellipses/lines; SVG import with hand-drawn jitter
-* **Writing direction**: horizontal and vertical
-* **Per-character font overrides**: assign a font/scale to selected characters
+
+* **Multi-font text.** Supports horizontal and vertical layout, per-character font and scale overrides, and automatic glyph fallback.
+* **Handwriting perturbation.** Four presets plus full parameter control, independent hand-drawn rules for graphics and tables, and seed-based reproducibility.
+* **Markdown and tables.** Renders headings, lists, and tables with hand-drawn table rules and offset cell text.
+* **LaTeX and TikZ.** Formulas render with built-in `mathtext` without TeX. Full documents use a built-in subset engine without TeX and switch to `xelatex` plus `pdftocairo` when installed. TikZ requires TeX and can reflow node labels with your font chain.
+* **SVG, PDF, and DXF import.** Interactive preview with optional hand-drawn jitter. PDF extracts vectors or reflows text into handwriting fonts, and DXF supports layer filtering, block expansion, and unit scaling.
 
 ### Editing and layout
 * Stroke editing tools: move/transform/bend/re-perturb/delete individual strokes
-* Paper presets and **reference layers**: import images/SVGs as alignment underlays
-* **Export**: G-code (for the plotter), PNG (custom resolution, 300 DPI default), SVG (vector, 1 unit = 1 mm)
+* Paper presets and **reference layers**: import image/SVG/PDF underlays for alignment
+* **Export**: G-code (for the plotter), PNG (custom resolution, 300 DPI default), SVG (vector, 1 unit = 1 mm), PDF (1:1 mm vector), and CAD DXF
 
 ## Supported font formats
 
