@@ -15,6 +15,7 @@ from .document import (
 from .geometry import AffineTransform, BBox, Vec2
 from .reference import (
     KIND_IMAGE,
+    KIND_PDF,
     KIND_SVG,
     REFERENCE_KINDS,
     ReferenceItem,
@@ -43,6 +44,7 @@ __all__ = [
     "ReferenceItem",
     "KIND_IMAGE",
     "KIND_SVG",
+    "KIND_PDF",
     "REFERENCE_KINDS",
     "fit_reference_to_box",
     "make_polyline",

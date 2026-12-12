@@ -33,7 +33,7 @@ def test_content_dialog_builds_all_pages(qapp):
     dlg.resize(700, 560)
     dlg.show()
     qapp.processEvents()
-    assert dlg.stack.count() == 5   # Markdown/公式/LaTeX/TikZ/SVG
+    assert dlg.stack.count() == 7   # Markdown/公式/LaTeX/TikZ/SVG/PDF/DXF
     # Markdown 预览应产出信息
     assert "笔画" in dlg.preview_label.text()
     dlg.close()

@@ -143,6 +143,66 @@ def test_machine_panel_start_point_from_ui(qapp):
     win.close()
 
 
+@pytest.mark.parametrize("mode", [MODE_CANVAS, MODE_REGISTERED])
+def test_machine_panel_edits_start_coordinates(qapp, mode):
+    win = MainWindow()
+    p = win.machine_panel
+    if mode == MODE_REGISTERED:
+        p.start_point.pen_marker = (20.0, 30.0)
+    p.set_start_point(mode, 5.0, 8.0)
+    assert p.start_x_spin.value() == pytest.approx(5.0)
+    assert p.start_y_spin.value() == pytest.approx(8.0)
+    assert not hasattr(p, "edit_start_coords_btn")
+
+    changed = []
+    p.startPointChanged.connect(lambda: changed.append(True))
+    p.start_x_spin.setValue(42.25)
+    p.start_y_spin.setValue(61.5)
+
+    assert p.start_point.mode == mode
+    assert p.start_point.point == pytest.approx((42.25, 61.5))
+    expected_marker = ((20.0, 30.0) if mode == MODE_REGISTERED
+                       else (42.25, 61.5))
+    assert p.start_point.pen_marker == pytest.approx(expected_marker)
+    assert p.start_x_spin.value() == pytest.approx(42.25)
+    assert p.start_y_spin.value() == pytest.approx(61.5)
+    assert len(changed) == 2
+    assert win._dirty
+    win.close()
+
+
+def test_jog_card_does_not_expand_blank_space(qapp):
+    from PySide6.QtWidgets import QGridLayout, QGroupBox
+    from writerstudio.ui.machine_panel import MachinePanel
+
+    panel = MachinePanel()
+    panel.resize(460, 700)
+    panel.show()
+    panel.switch_control_card(1)
+    qapp.processEvents()
+
+    jog = next(box for box in panel.findChildren(QGroupBox)
+               if "Jog" in box.title())
+    form = jog.layout().itemAt(0).geometry()
+    pad = jog.layout().itemAt(1).geometry()
+    assert pad.y() - form.y() - form.height() <= 10
+    grid = jog.findChild(QGridLayout)
+    assert grid.itemAtPosition(0, 1).widget().height() == 42
+    panel.close()
+
+
+def test_insert_menu_action_labels_have_no_ellipsis(qapp):
+    win = MainWindow()
+    actions = (
+        win.act_insert_md, win.act_insert_eq, win.act_insert_tex,
+        win.act_insert_tikz, win.act_import_svg, win.act_import_pdf,
+        win.act_import_dxf, win.act_add_ref_image, win.act_add_ref_svg,
+        win.act_add_ref_pdf,
+    )
+    assert all(not action.text().endswith(("…", "...")) for action in actions)
+    win.close()
+
+
 def test_machine_panel_connect_via_fake(qapp):
     win = MainWindow()
     fake = FakeSerial()
@@ -880,17 +940,15 @@ def test_firmware_label_only_shows_when_connected(qapp):
 
 
 def test_start_summary_copy_follows_theme(qapp):
-    """起点摘要：不再提示拖动微调/机械原点询问；颜色交给主题（浅色下不白字白底）。"""
+    """起点坐标显示在输入框，摘要只显示状态。"""
     from writerstudio.machine.start_point import MODE_CANVAS
     win = MainWindow()
     p = win.machine_panel
-    p.start_point.mode = MODE_CANVAS
-    p.start_point.pen_marker = (12.0, 34.0)
-    p._update_start_summary()
+    p.set_start_point(MODE_CANVAS, 12.0, 34.0)
     text = p.start_summary.text()
-    assert "12.0" in text and "34.0" in text
-    assert "可拖动" not in text
-    assert "机械原点" not in text
+    assert text == "已标记"
+    assert p.start_x_spin.value() == pytest.approx(12.0)
+    assert p.start_y_spin.value() == pytest.approx(34.0)
     assert p.start_summary.styleSheet() == ""
     win.close()
 

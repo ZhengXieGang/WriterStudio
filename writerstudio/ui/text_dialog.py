@@ -284,9 +284,9 @@ class TextEditDialog(QDialog):
         param_box.addStretch(1)
         mid.addLayout(param_box, 2)
 
-        # ===== 页签 2：手写扰动（宽弹窗双栏排布） =====
+        # ===== 页签 2：手写扰动（宽弹窗双栏排布，纯文本隐藏图形线条分组） =====
         self.perturb_panel = PerturbPanel(
-            params=self._spec.perturb, size_hint=10.0, columns=2)
+            params=self._spec.perturb, size_hint=10.0, columns=2, mode="text")
         self.perturb_panel.paramsChanged.connect(self._update_preview)
         self.perturb_panel.set_size_hint(self.size_spin.value())
         self.tabs.addTab(self.perturb_panel, tr("手写扰动"))

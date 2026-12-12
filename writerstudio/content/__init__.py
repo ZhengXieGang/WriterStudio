@@ -1,18 +1,23 @@
-"""富内容：Markdown（含表格）、LaTeX 公式/文档、SVG 矢量图导入。"""
+"""富内容：Markdown（含表格）、LaTeX 公式/文档、SVG / PDF / CAD DXF 矢量图导入。"""
 
 from .builder import (
+    SOURCE_DXF,
     SOURCE_EQUATION,
     SOURCE_LATEX,
     SOURCE_MARKDOWN,
+    SOURCE_PDF,
     SOURCE_SVG,
     SOURCE_TIKZ,
+    make_dxf_object,
     make_equation_object,
     make_latex_object,
     make_markdown_object,
+    make_pdf_object,
     make_svg_object,
     make_tikz_object,
     regenerate_content_object,
 )
+from .dxf_import import DXFImportResult, dxf_available, import_dxf, inspect_dxf
 from .equation import (
     equation_bbox,
     mathtext_available,
@@ -29,6 +34,16 @@ from .latex_doc import (
     toolchain_report,
 )
 from .markdown import MarkdownResult, MarkdownStyle, render_markdown
+from .pdf_import import (
+    PDFImportResult,
+    import_pdf,
+    optimize_pdf_strokes,
+    pdf_available,
+    pdf_info,
+    pdf_page_count,
+    pdf_page_size_mm,
+)
+from .pdf_text import PdfTextSpan, extract_pdf_text_spans
 from .svg_import import SVGImportResult, import_svg, svg_available
 from .tikz import TIKZ_SAMPLE, render_tikz, tikz_available, tikz_report
 
@@ -43,6 +58,19 @@ __all__ = [
     "import_svg",
     "SVGImportResult",
     "svg_available",
+    "import_pdf",
+    "optimize_pdf_strokes",
+    "PDFImportResult",
+    "PdfTextSpan",
+    "extract_pdf_text_spans",
+    "pdf_available",
+    "pdf_info",
+    "pdf_page_count",
+    "pdf_page_size_mm",
+    "import_dxf",
+    "inspect_dxf",
+    "DXFImportResult",
+    "dxf_available",
     "render_latex_document",
     "compile_tex_source",
     "LatexResult",
@@ -59,10 +87,14 @@ __all__ = [
     "SOURCE_LATEX",
     "SOURCE_SVG",
     "SOURCE_TIKZ",
+    "SOURCE_PDF",
+    "SOURCE_DXF",
     "make_markdown_object",
     "make_equation_object",
     "make_latex_object",
     "make_svg_object",
     "make_tikz_object",
+    "make_pdf_object",
+    "make_dxf_object",
     "regenerate_content_object",
 ]

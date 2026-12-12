@@ -23,8 +23,10 @@ from pathlib import Path
 from typing import Any, Optional
 
 from ..content.builder import (
+    make_dxf_object,
     make_equation_object,
     make_markdown_object,
+    make_pdf_object,
     make_tikz_object,
 )
 from ..content.tikz import tikz_available
@@ -171,16 +173,19 @@ class AiTools:
 
     # ============================================================ 参考图层
     def tool_list_references(self, args: dict) -> dict:
-        """列出参考图层（底图）：图片/SVG 对齐辅助，**永不参与书写与 G-code**。"""
+        """列出参考图层（底图）：图片/SVG/PDF 对齐辅助，**永不参与书写与 G-code**。"""
         page = self._page
         refs = []
         for r in self._doc.references:
-            refs.append({
+            item = {
                 "id": r.id, "name": r.name, "kind": r.kind, "path": r.path,
                 "visible": r.visible, "locked": r.locked,
                 "opacity": round(float(r.opacity), 3),
                 "bbox": _bbox_to_ai(page, r.world_bbox()),
-            })
+            }
+            if r.kind == "pdf":
+                item["page"] = int(getattr(r, "page_index", 0) or 0) + 1
+            refs.append(item)
         return {
             "references": refs, "count": len(refs),
             "note": "参考图只用于视觉对齐（表单套打等），不会写进 G-code；"
@@ -189,9 +194,10 @@ class AiTools:
         }
 
     def tool_add_reference_image(self, args: dict) -> dict:
-        """添加参考图层（底图）：把图片或 SVG 放到页面上用于对齐。
+        """添加参考图层（底图）：把图片、SVG 或 PDF 放到页面上用于对齐。
 
-        path: 文件绝对路径（.png/.jpg/.jpeg/.bmp/.tif/.tiff/.webp/.gif/.svg）。
+        path: 文件绝对路径（.png/.jpg/.jpeg/.bmp/.tif/.tiff/.webp/.gif/.svg/.pdf）。
+        page: PDF 文件时的 1-based 页码（默认 1）。
         x/y + anchor: 落点（默认 anchor=center）；省略 x/y 时按页边距内
         等比适配并居中（与软件界面「添加参考图片」一致）。
         width_mm: 指定显示宽度(mm)，省略按原尺寸；height_mm 同理（只给一个
@@ -205,10 +211,25 @@ class AiTools:
             raise ToolError(f"文件不存在：{p}")
         from ..ui.reference_panel import make_reference_from_file
         kind = args.get("kind") or None
-        if kind is not None and kind not in ("image", "svg"):
-            raise ToolError("kind 只能是 image 或 svg（省略时按扩展名判断）")
+        if kind is not None and kind not in ("image", "svg", "pdf"):
+            raise ToolError("kind 只能是 image、svg 或 pdf（省略时按扩展名判断）")
+        page_num = 1
+        if args.get("page") is not None:
+            page_num = int(_num(args["page"], "page", lo=1, hi=10000))
+        page_index = page_num - 1
+        is_pdf = (kind == "pdf") or (kind is None and p.suffix.lower() == ".pdf")
+        if is_pdf:
+            try:
+                from ..content.pdf_import import pdf_page_count
+                total = pdf_page_count(p)
+                if page_index >= total:
+                    raise ToolError(f"PDF 页码超出范围：{page_num}（共 {total} 页）")
+            except ToolError:
+                raise
+            except Exception as exc:
+                raise ToolError(f"读取参考 PDF 失败：{exc}") from exc
         try:
-            ref = make_reference_from_file(str(p), kind=kind)
+            ref = make_reference_from_file(str(p), kind=kind, page_index=page_index)
         except Exception as exc:
             raise ToolError(f"读取参考图失败：{exc}") from exc
         if args.get("opacity") is not None:
@@ -224,10 +245,13 @@ class AiTools:
         self.win.controller.add_reference(ref)
         self._refresh_references(ref)
         page = self._page
-        return {"ok": True, "id": ref.id, "name": ref.name, "kind": ref.kind,
-                "bbox": _bbox_to_ai(page, ref.world_bbox()),
-                "opacity": round(float(ref.opacity), 3),
-                **self._fits_note(ref.world_bbox())}
+        out = {"ok": True, "id": ref.id, "name": ref.name, "kind": ref.kind,
+               "bbox": _bbox_to_ai(page, ref.world_bbox()),
+               "opacity": round(float(ref.opacity), 3),
+               **self._fits_note(ref.world_bbox())}
+        if ref.kind == "pdf":
+            out["page"] = int(ref.page_index) + 1
+        return out
 
     def tool_update_reference(self, args: dict) -> dict:
         """修改参考图：透明度/可见/锁定、位置与大小（不改文件本身）。
@@ -407,6 +431,10 @@ class AiTools:
             return str(d.get("latex", "")).strip()[:80]
         if k == "svg":
             return str(d.get("path", ""))
+        if k == "pdf":
+            return f"{d.get('path', '')}#page={int(d.get('page_index', 0) or 0) + 1}"
+        if k == "dxf":
+            return str(d.get("path", ""))
         return ""
 
     def _fits_note(self, box: BBox) -> dict:
@@ -546,7 +574,7 @@ class AiTools:
         pairs = []
         for obj in self._doc.objects:
             kind = obj.source.kind
-            if kind not in ("text", "markdown", "equation", "latex", "svg", "tikz"):
+            if kind not in ("text", "markdown", "equation", "latex", "svg", "tikz", "pdf", "dxf"):
                 continue
             old_snap = snapshot_object(obj)
             try:
@@ -656,7 +684,10 @@ class AiTools:
         )
         if seed is not None:
             spec.font_seed = int(seed)
-        obj = self._make_text(spec)
+        custom_name = args.get("name")
+        if custom_name is not None and not isinstance(custom_name, str):
+            raise ToolError("name 必须是字符串")
+        obj = self._make_text(spec, name=custom_name)
         if not obj.local_strokes:
             fonts = self.win.font_manager.visible_entries()
             raise ToolError(
@@ -666,9 +697,9 @@ class AiTools:
                                anchor=self._common_anchor(args))
         return self._added_result(obj, missing=self._missing_of(obj))
 
-    def _make_text(self, spec: TextSpec):
+    def _make_text(self, spec: TextSpec, name: Optional[str] = None):
         from ..fonts.builder import make_text_object
-        return make_text_object(spec, self.win.font_manager)
+        return make_text_object(spec, self.win.font_manager, name=name)
 
     def tool_add_markdown(self, args: dict) -> dict:
         from ..content.markdown import MarkdownStyle
@@ -762,6 +793,141 @@ class AiTools:
                                anchor=self._common_anchor(args))
         return self._added_result(obj, missing=self._missing_of(obj))
 
+    def tool_add_pdf(self, args: dict) -> dict:
+        """导入 PDF 指定页的矢量图形与文档文字为可绘制对象。"""
+        path = args.get("path")
+        if not isinstance(path, str) or not path.strip():
+            raise ToolError("path 必须是 PDF 文件的绝对路径")
+        p = Path(path).expanduser()
+        if not p.exists():
+            raise ToolError(f"文件不存在：{p}")
+        page_num = 1
+        if args.get("page") is not None:
+            page_num = int(_num(args["page"], "page", lo=1, hi=10000))
+        page_index = page_num - 1
+        width_mm = args.get("width_mm")
+        if width_mm is not None:
+            width_mm = _num(width_mm, "width_mm", lo=1.0, hi=2000.0)
+        wobble_amp = _num(args.get("wobble_amplitude", 0.0) or 0.0,
+                          "wobble_amplitude", lo=0.0, hi=10.0)
+        wobble_wl = _num(args.get("wobble_wavelength", 20.0) or 20.0,
+                         "wobble_wavelength", lo=1.0, hi=500.0)
+        text_mode = str(args.get("text_mode") or "auto")
+        if text_mode not in ("auto", "font", "outline", "none"):
+            raise ToolError("text_mode 只能是 auto / font / outline / none")
+        font_names = self._fonts_by_names(args.get("font_names"))
+        eff_fonts = (font_names if font_names is not None
+                     else self.win._default_font_chain())
+        text_scale = _num(args.get("text_scale", 1.0) or 1.0,
+                          "text_scale", lo=0.2, hi=5.0)
+        optimize = bool(args.get("optimize", True))
+        name = args.get("name")
+        if name is not None and not isinstance(name, str):
+            raise ToolError("name 必须是字符串")
+        from ..content.pdf_import import import_pdf
+        try:
+            imp = import_pdf(
+                str(p), page_index=page_index, target_width_mm=width_mm,
+                text_mode=text_mode, font_names=eff_fonts,
+                manager=self.win.font_manager, text_scale=text_scale,
+                optimize=optimize,
+            )
+            obj = make_pdf_object(
+                str(p),
+                page_index=page_index,
+                target_width_mm=width_mm,
+                name=name,
+                wobble_amplitude=wobble_amp,
+                wobble_wavelength=wobble_wl,
+                perturb=self._parse_perturb(args.get("perturb"),
+                                            args.get("seed")),
+                seed=args.get("seed"),
+                text_mode=text_mode,
+                font_names=eff_fonts,
+                manager=self.win.font_manager,
+                text_scale=text_scale,
+                optimize=optimize,
+                imported=imp,
+            )
+        except Exception as exc:
+            raise ToolError(f"PDF 导入失败：{exc}") from exc
+        if not obj.local_strokes:
+            detail = "；".join(imp.warnings) if imp.warnings else "未发现可绘制矢量路径"
+            raise ToolError(f"PDF 第 {page_num} 页未提取到任何笔画：{detail}")
+        self._place_and_add(obj, self._common_pos(args), "添加PDF",
+                              anchor=self._common_anchor(args))
+        res = self._added_result(obj, missing=self._missing_of(obj))
+        res.update({
+            "page": page_num,
+            "page_count": imp.page_count,
+            "stroke_count": len(obj.local_strokes),
+            "raw_stroke_count": imp.raw_stroke_count,
+            "text_count": imp.text_count,
+            "engine": imp.engine,
+        })
+        if imp.warnings:
+            res["warnings"] = list(imp.warnings)
+        return res
+
+    def tool_add_dxf(self, args: dict) -> dict:
+        """导入 CAD DXF 图纸的几何实体为可绘制对象。"""
+        path = args.get("path")
+        if not isinstance(path, str) or not path.strip():
+            raise ToolError("path 必须是 DXF 文件的绝对路径")
+        p = Path(path).expanduser()
+        if not p.exists():
+            raise ToolError(f"文件不存在：{p}")
+        width_mm = args.get("width_mm")
+        if width_mm is not None:
+            width_mm = _num(width_mm, "width_mm", lo=1.0, hi=2000.0)
+        unit = args.get("unit")
+        if unit is not None and not isinstance(unit, str):
+            raise ToolError("unit 必须是字符串（auto/mm/cm/m/in/ft/pt）")
+        layers = args.get("layers")
+        if layers is not None:
+            if not isinstance(layers, list) or not all(isinstance(x, str) for x in layers):
+                raise ToolError("layers 必须是图层名字符串列表")
+        wobble_amp = _num(args.get("wobble_amplitude", 0.0) or 0.0,
+                          "wobble_amplitude", lo=0.0, hi=10.0)
+        wobble_wl = _num(args.get("wobble_wavelength", 20.0) or 20.0,
+                         "wobble_wavelength", lo=1.0, hi=500.0)
+        name = args.get("name")
+        if name is not None and not isinstance(name, str):
+            raise ToolError("name 必须是字符串")
+        from ..content.dxf_import import import_dxf
+        try:
+            imp = import_dxf(str(p), target_width_mm=width_mm,
+                             unit_override=unit, layers=layers)
+            obj = make_dxf_object(
+                str(p),
+                target_width_mm=width_mm,
+                unit_override=unit,
+                layers=layers,
+                name=name,
+                wobble_amplitude=wobble_amp,
+                wobble_wavelength=wobble_wl,
+                perturb=self._parse_perturb(args.get("perturb"),
+                                            args.get("seed")),
+                seed=args.get("seed"),
+                imported=imp,
+            )
+        except Exception as exc:
+            raise ToolError(f"DXF 导入失败：{exc}") from exc
+        if not obj.local_strokes:
+            detail = "；".join(imp.warnings) if imp.warnings else "未发现可绘制几何实体"
+            raise ToolError(f"DXF 未提取到任何笔画：{detail}")
+        self._place_and_add(obj, self._common_pos(args), "添加DXF",
+                              anchor=self._common_anchor(args))
+        res = self._added_result(obj)
+        res.update({
+            "unit": imp.unit_name,
+            "layers": list(imp.layers),
+            "stroke_count": len(obj.local_strokes),
+        })
+        if imp.warnings:
+            res["warnings"] = list(imp.warnings)
+        return res
+
     def tool_update_text(self, args: dict) -> dict:
         obj = self._find(args.get("object_id"))
         if obj.source.kind != "text":
@@ -793,13 +959,16 @@ class AiTools:
         if "perturb" in args or "seed" in args:
             spec.perturb = self._parse_perturb(
                 args.get("perturb", spec.perturb.to_data()), args.get("seed"))
+        custom_name = args.get("name") if "name" in args else None
+        if custom_name is not None and not isinstance(custom_name, str):
+            raise ToolError("name 必须是字符串")
         from ..ui.controller import snapshot_object
         old = snapshot_object(obj)
-        update_text_object(obj, spec, self.win.font_manager)
+        update_text_object(obj, spec, self.win.font_manager, name=custom_name)
         self.win.controller.replace_objects(
             [(obj, old, snapshot_object(obj))], f"AI：修改文本（{obj.name}）")
         self.win.canvas.sync_scene()
-        return {"ok": True, "id": obj.id,
+        return {"ok": True, "id": obj.id, "name": obj.name,
                 "bbox": _bbox_to_ai(self._page, self._world_bbox(obj)),
                 "missing": self._missing_of(obj)}
 
@@ -922,6 +1091,49 @@ class AiTools:
                     "点「发送到机器」，发送前建议先用界面预览确认",
         }
 
+    def tool_export_pdf(self, args: dict) -> dict:
+        """把当前页面导出为 1:1 物理尺寸的矢量 PDF 文档。"""
+        path = str(args.get("path") or "").strip()
+        if not path:
+            raise ToolError("path 不能为空（.pdf 文件绝对路径）")
+        if not self._doc.objects:
+            raise ToolError("文档为空，没有可导出的内容")
+        p = Path(path).expanduser().resolve()
+        if p.suffix.lower() != ".pdf":
+            p = p.with_suffix(".pdf")
+        p.parent.mkdir(parents=True, exist_ok=True)
+        transparent = bool(args.get("transparent", False))
+        self.win.global_perturb.flush()
+        from ..export import save_page_pdf
+        count = save_page_pdf(self._doc, str(p), transparent=transparent)
+        page = self._page
+        return {
+            "ok": True, "path": str(p), "object_count": count,
+            "width_mm": page.width, "height_mm": page.height,
+            "transparent": transparent,
+        }
+
+    def tool_export_dxf(self, args: dict) -> dict:
+        """把当前页面导出为 CAD DXF 图纸（AC1015 ASCII DXF，单位 mm，按对象分图层）。"""
+        path = str(args.get("path") or "").strip()
+        if not path:
+            raise ToolError("path 不能为空（.dxf 文件绝对路径）")
+        if not self._doc.objects:
+            raise ToolError("文档为空，没有可导出的内容")
+        p = Path(path).expanduser().resolve()
+        if p.suffix.lower() != ".dxf":
+            p = p.with_suffix(".dxf")
+        p.parent.mkdir(parents=True, exist_ok=True)
+        self.win.global_perturb.flush()
+        from ..export import save_page_dxf
+        count = save_page_dxf(self._doc, str(p))
+        page = self._page
+        return {
+            "ok": True, "path": str(p), "object_count": count,
+            "width_mm": page.width, "height_mm": page.height,
+            "unit": "mm",
+        }
+
     # ============================================================ 机器辅助
     def tool_pen_test(self, args: dict) -> dict:
         """单次落笔/抬笔测试（用于换笔/换纸时标定落笔深度）。
@@ -949,8 +1161,8 @@ class AiTools:
 
         z_raw = args.get("z")
         to_z = _num(z_raw, "z", lo=-10.0, hi=50.0) if z_raw is not None else None
-        hold_ms = int(_num(args.get("hold_ms", mp.PEN_TEST_HOLD_MS),
-                           "hold_ms", lo=100, hi=10000))
+        hold_ms = int(_num(args.get("hold_ms", 1500),
+                           "hold_ms", lo=100, hi=60000))
         apply_z = bool(args.get("apply_z", False))
 
         cfg = mp.current_config()
@@ -1039,6 +1251,282 @@ class AiTools:
             "machine_xy": [round(pos[0], 3), round(pos[1], 3)],
             "marker_page_ai": marker_page_ai,
         }
+
+    def tool_get_machine_settings(self, args: dict) -> dict:
+        """读取当前机器控制面板的完整参数与连接/起点状态快照。"""
+        mp = self.win.machine_panel
+        cfg = mp.current_config()
+        pstate = mp.panel_state()
+        sp = mp.current_start_point()
+        return {
+            "ok": True,
+            "pen_mode": cfg.pen_mode,
+            "pen_up_z": round(float(cfg.pen_up_z), 3),
+            "pen_down_z": round(float(cfg.pen_down_z), 3),
+            "pen_z_feed": round(float(cfg.pen_z_feed), 1),
+            "stroke_taper_mm": round(float(cfg.stroke_taper_mm), 3),
+            "entry_taper_mm": round(float(cfg.entry_taper_mm), 3),
+            "pen_down_s": int(cfg.pen_down_s),
+            "pen_down_angle": int(cfg.pen_down_angle),
+            "pen_up_s": int(cfg.pen_up_s),
+            "laser_power": int(cfg.laser_power),
+            "laser_preview_power": int(cfg.laser_preview_power),
+            "pen_on_delay": round(float(cfg.pen_on_delay), 3),
+            "pen_off_delay": round(float(cfg.pen_off_delay), 3),
+            "draw_feed": round(float(cfg.draw_feed), 1),
+            "travel_feed": round(float(cfg.travel_feed), 1),
+            "swap_xy": bool(cfg.swap_xy),
+            "invert_x": bool(cfg.invert_x),
+            "invert_y": bool(cfg.invert_y),
+            "order_mode": str(cfg.order_mode),
+            "simplify_mm": round(float(cfg.simplify_mm), 3),
+            "return_to_start": bool(cfg.return_to_start),
+            "custom_start_gcode": str(cfg.custom_start_gcode),
+            "custom_end_gcode": str(cfg.custom_end_gcode),
+            "baud": int(mp.baud()),
+            "jog_step": round(float(pstate["jog_step"]), 3),
+            "jog_feed": int(pstate["jog_feed"]),
+            "single_step": bool(pstate["single_step"]),
+            "sleep_after": bool(pstate["sleep_after"]),
+            "dtr": bool(pstate["dtr"]),
+            "rts": bool(pstate["rts"]),
+            "param_load_mode": str(mp.param_load_mode()),
+            "connected": bool(mp.link.connected),
+            "link_state": str(mp.link.state.value),
+            "start_point": {
+                "mode": sp.mode,
+                "point": [round(float(sp.point[0]), 3),
+                          round(float(sp.point[1]), 3)],
+                "pen_marker": (
+                    [round(float(sp.pen_marker[0]), 3),
+                     round(float(sp.pen_marker[1]), 3)]
+                    if sp.pen_marker is not None else None
+                ),
+            },
+        }
+
+    def tool_set_machine_settings(self, args: dict) -> dict:
+        """修改机器控制面板参数（支持局部更新、校验、UI 同步与持久化控制）。
+
+        注意：
+        * Z 轴模式同时兼容弹簧回位笔架（pen_down_z > pen_up_z，如 6.0 / 0.0）
+          与传统负向 CNC（pen_down_z < pen_up_z），仅禁止两者相等；
+        * 轴映射（swap_xy/invert_x/invert_y）变更后会同步刷新主窗口轴基线
+          与画布原点/标记，避免笔位校准错位；
+        * persist=False 时仅对本次会话生效，退出软件不会覆盖磁盘原配置。
+        """
+        from ..machine.config import GCodeConfig, PEN_MODES, PEN_SERVO_ANGLE, PEN_Z
+        from ..machine.serial_link import State as LinkState
+        from ..machine.start_point import StartPoint
+        from ..settings import PARAM_MODE_FILE, PARAM_MODE_LAST
+        from ..ui.machine_panel import _BAUD_RATES
+
+        allowed_keys = {
+            "pen_mode", "pen_up_z", "pen_down_z", "pen_z_feed",
+            "stroke_taper_mm", "entry_taper_mm",
+            "pen_down_s", "pen_down_angle", "pen_up_s",
+            "laser_power", "laser_preview_power",
+            "pen_on_delay", "pen_off_delay",
+            "draw_feed", "travel_feed",
+            "swap_xy", "invert_x", "invert_y",
+            "order_mode", "simplify_mm", "return_to_start",
+            "custom_start_gcode", "custom_end_gcode",
+            "baud", "jog_step", "jog_feed",
+            "single_step", "sleep_after", "dtr", "rts",
+            "param_load_mode", "persist",
+        }
+        unknown = sorted(k for k in args.keys() if k not in allowed_keys)
+        if unknown:
+            raise ToolError(
+                f"未知的机器参数字段：{', '.join(unknown)}。"
+                f"可用字段：{', '.join(sorted(allowed_keys))}")
+
+        mp = self.win.machine_panel
+        if mp.link.state in (LinkState.RUNNING, LinkState.PAUSED):
+            raise ToolError("作业进行中或已暂停，禁止远程修改机器参数（请先完成或中止作业）")
+
+        def _bool_val(v, name: str) -> bool:
+            if isinstance(v, bool):
+                return v
+            raise ToolError(f"{name} 必须是布尔值 (true/false)，收到：{v!r}")
+
+        def _int_val(v, name: str, lo: int, hi: int) -> int:
+            if isinstance(v, bool):
+                raise ToolError(f"{name} 必须是整数，不能是布尔值")
+            n = _num(v, name, lo=float(lo), hi=float(hi))
+            iv = int(round(n))
+            if abs(n - iv) > 1e-6:
+                raise ToolError(f"{name} 必须是整数，收到：{v!r}")
+            return iv
+
+        cfg = mp.current_config()
+        pstate = mp.panel_state()
+        new_baud = mp.baud()
+        new_load_mode = mp.param_load_mode()
+        updated: list[str] = []
+
+        # 1) 抬落笔方式（先于 Z/S 联合校验；兼容下划线别名 servo_angle -> servo-angle）
+        if "pen_mode" in args and args["pen_mode"] is not None:
+            mode = str(args["pen_mode"]).strip().lower()
+            if mode == "servo_angle":
+                mode = PEN_SERVO_ANGLE
+            if mode not in PEN_MODES:
+                raise ToolError(
+                    f"pen_mode 只能是 {' / '.join(PEN_MODES.keys())}，收到：{mode!r}")
+            cfg.pen_mode = mode
+            updated.append("pen_mode")
+
+        # 2) 浮点参数校验
+        float_specs = (
+            ("pen_up_z", -10.0, 50.0),
+            ("pen_down_z", -10.0, 50.0),
+            ("pen_z_feed", 1.0, 20000.0),
+            ("stroke_taper_mm", 0.0, 5.0),
+            ("entry_taper_mm", 0.0, 5.0),
+            ("pen_on_delay", 0.0, 5.0),
+            ("pen_off_delay", 0.0, 5.0),
+            ("draw_feed", 1.0, 20000.0),
+            ("travel_feed", 1.0, 30000.0),
+            ("simplify_mm", 0.0, 1.0),
+        )
+        for key, lo, hi in float_specs:
+            if key in args and args[key] is not None:
+                setattr(cfg, key, _num(args[key], key, lo=lo, hi=hi))
+                updated.append(key)
+
+        # 3) 整数参数校验
+        int_specs = (
+            ("pen_down_s", 0, 30000),
+            ("pen_down_angle", 0, 30000),
+            ("pen_up_s", 0, 30000),
+            ("laser_power", 0, 30000),
+            ("laser_preview_power", 0, 30000),
+        )
+        for key, lo, hi in int_specs:
+            if key in args and args[key] is not None:
+                setattr(cfg, key, _int_val(args[key], key, lo, hi))
+                updated.append(key)
+
+        # 4) 布尔配置项
+        for key in ("swap_xy", "invert_x", "invert_y", "return_to_start"):
+            if key in args and args[key] is not None:
+                setattr(cfg, key, _bool_val(args[key], key))
+                updated.append(key)
+
+        # 5) 顺序与自定义 G-code
+        if "order_mode" in args and args["order_mode"] is not None:
+            om = str(args["order_mode"]).strip().lower()
+            if om not in ("reading", "shortest"):
+                raise ToolError(f"order_mode 只能是 reading 或 shortest，收到：{om!r}")
+            cfg.order_mode = om
+            updated.append("order_mode")
+        for key in ("custom_start_gcode", "custom_end_gcode"):
+            if key in args and args[key] is not None:
+                if not isinstance(args[key], str):
+                    raise ToolError(f"{key} 必须是字符串")
+                setattr(cfg, key, args[key].strip())
+                updated.append(key)
+
+        # 6) Z 轴逻辑一致性：正负方向皆合法，仅禁止抬笔与落笔 Z 完全相等
+        if cfg.pen_mode == PEN_Z and abs(cfg.pen_down_z - cfg.pen_up_z) < 1e-9:
+            raise ToolError(
+                f"Z 轴模式下 pen_down_z ({cfg.pen_down_z}) 与 pen_up_z "
+                f"({cfg.pen_up_z}) 不能相等，否则无法完成抬落笔动作")
+
+        # 7) 面板散项（波特率、点动、串口电平、单步/休眠、参数读取模式）
+        if "baud" in args and args["baud"] is not None:
+            b = _int_val(args["baud"], "baud", 9600, 250000)
+            if b not in _BAUD_RATES:
+                raise ToolError(
+                    f"baud 必须是支持列表之一 {_BAUD_RATES}，收到：{b}")
+            if mp.link.connected and b != mp.baud():
+                raise ToolError("当前串口已连接，请先断开连接再修改波特率")
+            new_baud = b
+            updated.append("baud")
+        if "jog_step" in args and args["jog_step"] is not None:
+            pstate["jog_step"] = _num(args["jog_step"], "jog_step", lo=0.1, hi=100.0)
+            updated.append("jog_step")
+        if "jog_feed" in args and args["jog_feed"] is not None:
+            pstate["jog_feed"] = _int_val(args["jog_feed"], "jog_feed", 10, 20000)
+            updated.append("jog_feed")
+        for key in ("single_step", "sleep_after", "dtr", "rts"):
+            if key in args and args[key] is not None:
+                pstate[key] = _bool_val(args[key], key)
+                updated.append(key)
+        if "param_load_mode" in args and args["param_load_mode"] is not None:
+            lm = str(args["param_load_mode"]).strip().lower()
+            if lm not in (PARAM_MODE_LAST, PARAM_MODE_FILE):
+                raise ToolError(
+                    f"param_load_mode 只能是 {PARAM_MODE_LAST} 或 "
+                    f"{PARAM_MODE_FILE}，收到：{lm!r}")
+            new_load_mode = lm
+            updated.append("param_load_mode")
+
+        persist = _bool_val(args.get("persist", True), "persist")
+
+        if not persist:
+            disk_cfg = GCodeConfig()
+            self.win.settings.load_machine_into(disk_cfg, StartPoint())
+            disk_pstate = self.win.settings.panel_state()
+            disk_baud = self.win.settings.baud()
+            disk_load_mode = self.win.settings.param_load_mode()
+
+        # 全部校验通过后再一次性写入 UI，保证校验失败时无部分污染
+        mp.config = cfg
+        mp._apply_config_to_ui()
+        mp.apply_panel_state(pstate)
+        mp.set_baud(new_baud)
+        mp.set_param_load_mode(new_load_mode)
+        # 显式同步主窗口轴基线与画布原点/起点标记（_apply_config_to_ui 屏蔽了轴复选框信号）
+        self.win._on_machine_config_changed()
+
+        if persist:
+            self.win._session_only_overrides = {}
+            self.win.settings.save_machine(mp.current_config(),
+                                           mp.current_start_point())
+            self.win.settings.set_panel_state(**mp.panel_state())
+            self.win.settings.set_baud(mp.baud())
+            self.win.settings.set_param_load_mode(mp.param_load_mode())
+            self.win.settings.sync()
+        else:
+            overrides = getattr(self.win, "_session_only_overrides", None)
+            if not isinstance(overrides, dict):
+                overrides = {}
+                self.win._session_only_overrides = overrides
+            cur_cfg = mp.current_config()
+            cur_pstate = mp.panel_state()
+            cur_baud = mp.baud()
+            cur_load_mode = mp.param_load_mode()
+            for field in updated:
+                if field == "baud":
+                    okey = "baud"
+                    dval, nval = disk_baud, cur_baud
+                elif field == "param_load_mode":
+                    okey = "param_load_mode"
+                    dval, nval = disk_load_mode, cur_load_mode
+                elif field in cur_pstate:
+                    okey = f"panel:{field}"
+                    dval, nval = disk_pstate[field], cur_pstate[field]
+                else:
+                    okey = f"cfg:{field}"
+                    dval, nval = getattr(disk_cfg, field), getattr(cur_cfg, field)
+                if okey in overrides:
+                    overrides[okey] = (overrides[okey][0], nval)
+                else:
+                    overrides[okey] = (dval, nval)
+
+        warnings: list[str] = []
+        if new_load_mode == PARAM_MODE_FILE:
+            warnings.append(
+                "当前参数读取策略为 from_file，后续 open_project 会以项目文件内保存的"
+                "机器参数覆盖面板值（可设 param_load_mode='last_used' 保持当前机型参数）")
+
+        snapshot = self.tool_get_machine_settings({})
+        snapshot["updated"] = updated
+        snapshot["persisted"] = persist
+        if warnings:
+            snapshot["warnings"] = warnings
+        return snapshot
 
     # ============================================================ 检查
     def tool_check_layout(self, args: dict) -> dict:
@@ -1188,6 +1676,22 @@ class AiTools:
                         p = QPainter(img)
                         r.render(p)
                         p.end()
+                elif ref.kind == "pdf":
+                    from PySide6.QtCore import QSize
+                    from PySide6.QtPdf import QPdfDocument
+                    pdoc = QPdfDocument()
+                    try:
+                        if pdoc.load(ref.path) == QPdfDocument.Error.None_:
+                            pidx = max(0, int(getattr(ref, "page_index", 0) or 0))
+                            if pidx < pdoc.pageCount():
+                                w = max(1, int(ref.width_mm * scale))
+                                h = max(1, int(ref.height_mm * scale))
+                                img = pdoc.render(pidx, QSize(w, h))
+                    finally:
+                        try:
+                            pdoc.close()
+                        except Exception:
+                            pass
                 else:
                     reader = QImageReader(ref.path)
                     reader.setAutoTransform(True)

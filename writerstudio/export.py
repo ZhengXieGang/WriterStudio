@@ -1,8 +1,9 @@
-"""页面导出：PNG 位图与 SVG 矢量图。
+"""页面导出：PNG 位图与 SVG / PDF / CAD DXF 矢量图。
 
-两种格式都按**页面物理尺寸**输出——SVG 的 1 用户单位 = 1 mm、PNG 按 DPI
-换算像素——打印或导入矢量软件时与纸面 1:1 对应。只导出可见对象；页边距、
-参考层等编辑辅助不进入输出（那是定位用的，不属于作品内容）。
+四种格式都按**页面物理尺寸**输出——SVG / DXF 的 1 用户单位 = 1 mm、PDF 按
+72 pt/in (1:1 物理尺寸)、PNG 按 DPI 换算像素——打印或导入矢量 / CAD 软件时
+与纸面 1:1 对应。只导出可见对象；页边距、参考层等编辑辅助不进入输出
+（那是定位用的，不属于作品内容）。
 """
 
 from __future__ import annotations
@@ -158,6 +159,186 @@ def save_page_svg(doc: Document, path: str,
     except OSError as exc:
         raise OSError(f"SVG 写入失败：{exc}") from exc
     return text.count("<path ")
+
+
+# ---------------------------------------------------------------------------
+# PDF 导出（纯 Python PDF 1.4 矢量输出，1:1 物理尺寸）
+# ---------------------------------------------------------------------------
+_MM_TO_PT = 72.0 / _MM_PER_INCH
+
+
+def _pdf_num(v: float) -> str:
+    s = f"{v:.4f}".rstrip("0").rstrip(".")
+    return "0" if s in ("", "-0") else s
+
+
+def page_to_pdf(doc: Document, stroke_width_mm: float = STROKE_WIDTH_MM,
+                transparent: bool = False) -> bytes:
+    """页面 → 纯 Python PDF 1.4 矢量字节流（1:1 物理 mm，默认白底可选透明）。"""
+    page = doc.page
+    w_pt = max(1.0, page.width * _MM_TO_PT)
+    h_pt = max(1.0, page.height * _MM_TO_PT)
+    lw_pt = max(0.1, float(stroke_width_mm) * _MM_TO_PT)
+
+    lines: list[str] = []
+    if not transparent:
+        lines.append(f"1 1 1 rg 0 0 {_pdf_num(w_pt)} {_pdf_num(h_pt)} re f")
+    lines.append(f"0.0667 0.0667 0.0667 RG {_pdf_num(lw_pt)} w 1 J 1 j")
+
+    for obj in doc.objects:
+        if not obj.visible:
+            continue
+        for s in obj.world_strokes():
+            pts = s.points
+            if not pts:
+                continue
+            lines.append(
+                f"{_pdf_num(pts[0][0] * _MM_TO_PT)} {_pdf_num(pts[0][1] * _MM_TO_PT)} m"
+            )
+            for x, y in pts[1:]:
+                lines.append(f"{_pdf_num(x * _MM_TO_PT)} {_pdf_num(y * _MM_TO_PT)} l")
+            if len(pts) == 1:
+                lines.append(
+                    f"{_pdf_num(pts[0][0] * _MM_TO_PT)} {_pdf_num(pts[0][1] * _MM_TO_PT)} l"
+                )
+            lines.append("h S" if s.closed else "S")
+
+    stream = ("\n".join(lines) + "\n").encode("ascii")
+    objs = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        (f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {_pdf_num(w_pt)} {_pdf_num(h_pt)}] "
+         "/Resources << >> /Contents 4 0 R >>").encode("ascii"),
+        f"<< /Length {len(stream)} >>\nstream\n".encode("ascii") + stream + b"endstream",
+    ]
+    buf = bytearray(b"%PDF-1.4\n")
+    offsets = [0]
+    for idx, body in enumerate(objs, 1):
+        offsets.append(len(buf))
+        buf.extend(f"{idx} 0 obj\n".encode("ascii"))
+        buf.extend(body)
+        buf.extend(b"\nendobj\n")
+
+    xref_pos = len(buf)
+    buf.extend(f"xref\n0 {len(objs) + 1}\n0000000000 65535 f \n".encode("ascii"))
+    for off in offsets[1:]:
+        buf.extend(f"{off:010d} 00000 n \n".encode("ascii"))
+    buf.extend(
+        (f"trailer\n<< /Size {len(objs) + 1} /Root 1 0 R >>\n"
+         f"startxref\n{xref_pos}\n%%EOF\n").encode("ascii")
+    )
+    return bytes(buf)
+
+
+def save_page_pdf(doc: Document, path: str,
+                  stroke_width_mm: float = STROKE_WIDTH_MM,
+                  transparent: bool = False) -> int:
+    """导出 PDF，返回有内容的可见对象数。"""
+    data = page_to_pdf(doc, stroke_width_mm, transparent=transparent)
+    try:
+        with open(path, "wb") as f:
+            f.write(data)
+    except OSError as exc:
+        raise OSError(f"PDF 写入失败：{exc}") from exc
+    return sum(
+        1 for obj in doc.objects
+        if obj.visible and any(s.points for s in obj.world_strokes())
+    )
+
+
+# ---------------------------------------------------------------------------
+# CAD DXF 导出（AC1015 / R2000 ASCII DXF，$INSUNITS=4 mm，按对象分图层）
+# ---------------------------------------------------------------------------
+_DXF_BAD_LAYER_CHARS = set('<>/\\":;?*|=,\r\n\t')
+
+
+def _sanitize_dxf_layer_name(name: str, used: set[str], idx: int) -> str:
+    cleaned = "".join("_" if ch in _DXF_BAD_LAYER_CHARS else ch for ch in (name or "").strip())
+    cleaned = cleaned[:64] or f"Layer_{idx}"
+    cand = cleaned
+    suffix = 2
+    while cand.casefold() in used:
+        tag = f"_{suffix}"
+        cand = f"{cleaned[:64 - len(tag)]}{tag}"
+        suffix += 1
+    used.add(cand.casefold())
+    return cand
+
+
+def _dxf_num(v: float) -> str:
+    s = f"{v:.4f}".rstrip("0").rstrip(".")
+    return "0" if s in ("", "-0") else s
+
+
+def page_to_dxf(doc: Document) -> str:
+    """页面 → AutoCAD R2000 (AC1015) ASCII DXF 文本（单位 mm，按对象分图层）。"""
+    page = doc.page
+    used_layers: set[str] = {"0"}
+    obj_layers: list[tuple[str, list]] = []
+
+    for idx, obj in enumerate(doc.objects, 1):
+        if not obj.visible:
+            continue
+        strokes = [s for s in obj.world_strokes() if s.points]
+        if not strokes:
+            continue
+        lname = _sanitize_dxf_layer_name(obj.name, used_layers, idx)
+        obj_layers.append((lname, strokes))
+
+    out: list[str] = [
+        # HEADER
+        "0", "SECTION", "2", "HEADER",
+        "9", "$ACADVER", "1", "AC1015",
+        "9", "$INSUNITS", "70", "4",
+        "9", "$MEASUREMENT", "70", "1",
+        "9", "$EXTMIN", "10", "0", "20", "0", "30", "0",
+        "9", "$EXTMAX", "10", _dxf_num(page.width), "20", _dxf_num(page.height), "30", "0",
+        "0", "ENDSEC",
+        # TABLES (LAYER)
+        "0", "SECTION", "2", "TABLES",
+        "0", "TABLE", "2", "LAYER", "70", str(1 + len(obj_layers)),
+        "0", "LAYER", "2", "0", "70", "0", "62", "7", "6", "CONTINUOUS",
+    ]
+    for lname, _ in obj_layers:
+        out.extend([
+            "0", "LAYER", "2", lname, "70", "0", "62", "7", "6", "CONTINUOUS",
+        ])
+    out.extend(["0", "ENDTAB", "0", "ENDSEC"])
+
+    # ENTITIES
+    out.extend(["0", "SECTION", "2", "ENTITIES"])
+    for lname, strokes in obj_layers:
+        for s in strokes:
+            pts = s.points
+            if len(pts) == 1:
+                out.extend([
+                    "0", "POINT", "8", lname,
+                    "10", _dxf_num(pts[0][0]), "20", _dxf_num(pts[0][1]), "30", "0",
+                ])
+                continue
+            out.extend([
+                "0", "LWPOLYLINE", "8", lname,
+                "90", str(len(pts)),
+                "70", "1" if s.closed else "0",
+            ])
+            for x, y in pts:
+                out.extend(["10", _dxf_num(x), "20", _dxf_num(y)])
+    out.extend(["0", "ENDSEC", "0", "EOF", ""])
+    return "\n".join(out)
+
+
+def save_page_dxf(doc: Document, path: str) -> int:
+    """导出 CAD DXF，返回有内容的可见对象数。"""
+    text = page_to_dxf(doc)
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text)
+    except OSError as exc:
+        raise OSError(f"DXF 写入失败：{exc}") from exc
+    return sum(
+        1 for obj in doc.objects
+        if obj.visible and any(s.points for s in obj.world_strokes())
+    )
 
 
 def _f(v: float) -> str:

@@ -31,6 +31,8 @@ K_SINGLE_STEP = "machine/single_step"  # 单步发送
 K_SLEEP_AFTER = "machine/sleep_after"  # 完成后休眠
 K_DTR = "machine/dtr"                # 连接后 DTR 电平
 K_RTS = "machine/rts"                # 连接后 RTS 电平
+K_CONTROL_CARD = "machine/control_card"  # 控制页当前选中的卡片下标
+K_CONFIG_CARD = "machine/config_card"    # 参数页当前选中的卡片下标
 K_MACHINE_CONFIG = "machine/config_json"
 K_MACHINE_PROFILE = "machine/profile_json"
 K_PARAM_LOAD_MODE = "machine/param_load_mode"
@@ -402,6 +404,18 @@ class Settings:
         self.set(K_SLEEP_AFTER, bool(sleep_after))
         self.set(K_DTR, bool(dtr))
         self.set(K_RTS, bool(rts))
+
+    def machine_cards(self) -> tuple[int, int]:
+        """机器控制面板「控制页 / 参数页」上次选中的卡片下标。"""
+        return (
+            self.get_int(K_CONTROL_CARD, 0),
+            self.get_int(K_CONFIG_CARD, 0),
+        )
+
+    def set_machine_cards(self, control_card: int, config_card: int) -> None:
+        """持久化机器控制面板「控制页 / 参数页」的当前卡片下标。"""
+        self.set(K_CONTROL_CARD, int(control_card))
+        self.set(K_CONFIG_CARD, int(config_card))
 
     # --------------------------------------------------------------- 界面
     def window_geometry(self):

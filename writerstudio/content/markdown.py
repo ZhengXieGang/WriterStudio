@@ -71,6 +71,11 @@ class MarkdownResult:
     #: 字体链画不出的字符（去重、按出现顺序）。此前 Markdown 的缺字从不
     #: 上报，表格表头里的 kΩ 会静默变成 k——AI 与用户都只能靠肉眼发现。
     missing: list[str] = field(default_factory=list)
+    #: 有序内容分段：``("strokes", list[Stroke])``（表格线/边框/公式）或
+    #: ``("text", TextLayout, in_table)``（正文/表格文字排版结果）。
+    #: 供扰动管线对文字分段施加完整字符级/行级扰动、对结构线施加线条起伏，
+    #: 同时与 ``strokes`` 保持完全一致的笔画顺序与数量。
+    segments: list = field(default_factory=list)
 
     def bbox(self) -> BBox:
         return BBox.from_points(p for s in self.strokes for p in s.points)
@@ -142,16 +147,20 @@ def _note_missing(sink: Optional[list], lay) -> None:
 
 def _append_text(strokes: list[Stroke], text: str, fonts: Sequence[FontFamily],
                  style: TextStyle, x: float, baseline_y: float,
-                 missing: Optional[list] = None) -> float:
+                 missing: Optional[list] = None,
+                 segments: Optional[list] = None) -> float:
     """在 (x, baseline_y) 处追加一行文字，返回行宽。
 
     ``missing`` 给定时汇总该行画不出的字符（供上层上报）。
+    ``segments`` 给定时同步记录该行 ``TextLayout`` 供字符级扰动复用。
     """
     if not text:
         return 0.0
     lay = layout_text(text, fonts, style, origin=(x, baseline_y))
     _note_missing(missing, lay)
     strokes.extend(lay.strokes())
+    if segments is not None:
+        segments.append(("text", lay, False))
     return lay.lines[0].width if lay.lines else 0.0
 
 
@@ -159,7 +168,8 @@ def _append_text_on_line(strokes: list[Stroke], text: str,
                          fonts: Sequence[FontFamily], style: TextStyle,
                          x: float, baseline_y: float,
                          seg: Optional[tuple], seg_nominal_y: float,
-                         missing: Optional[list] = None) -> float:
+                         missing: Optional[list] = None,
+                         segments: Optional[list] = None) -> float:
     """追加一行文字，基线贴着行界**线段**的实际位置（返回行宽）。
 
     ``seg`` 是行界的实际线段（含端点随机的微倾/垂直位移）、
@@ -173,6 +183,8 @@ def _append_text_on_line(strokes: list[Stroke], text: str,
     _note_missing(missing, lay)
     if seg is None or not lay.lines:
         strokes.extend(lay.strokes())
+        if segments is not None:
+            segments.append(("text", lay, True))
         return lay.lines[0].width if lay.lines else 0.0
     (ax, ay), (bx, by) = seg
     span = bx - ax
@@ -184,9 +196,17 @@ def _append_text_on_line(strokes: list[Stroke], text: str,
             t = min(max((pl.origin[0] + pl.advance * 0.5 - ax) / span, 0.0),
                     1.0)
             dy = (ay + (by - ay) * t) - seg_nominal_y
-        for st in pl.strokes:
-            strokes.append(Stroke([(px, py + dy) for px, py in st.points],
-                                  st.closed, st.role))
+        if dy != 0.0:
+            pl.origin = (pl.origin[0], pl.origin[1] + dy)
+        shifted = [
+            Stroke([(px, py + dy) for px, py in st.points],
+                   st.closed, st.role, st.group)
+            for st in pl.strokes
+        ]
+        pl.strokes = shifted
+        strokes.extend(shifted)
+    if segments is not None:
+        segments.append(("text", lay, True))
     return line0.width
 
 
@@ -297,8 +317,17 @@ def _cell_parts(line, fonts: Sequence[FontFamily], style: TextStyle,
     return total, parts
 
 
+def _push_segment_stroke(segments: list, stroke: Stroke) -> None:
+    """将单条非文字笔画合并写入最近的 ``strokes`` 分段。"""
+    if segments and segments[-1][0] == "strokes":
+        segments[-1][1].append(stroke)
+    else:
+        segments.append(("strokes", [stroke]))
+
+
 def _append_math_on_line(strokes: list[Stroke], eq, x: float, baseline_y: float,
-                         seg: Optional[tuple], seg_nominal_y: float) -> float:
+                         seg: Optional[tuple], seg_nominal_y: float,
+                         segments: Optional[list] = None) -> float:
     """把公式笔画摆到 ``(x, baseline_y)``；纵向跟随行界线段的实际位置。
 
     与文字一样按**刚体平移**（公式整块跟着线走，不跟着线的倾角扭曲），
@@ -315,9 +344,11 @@ def _append_math_on_line(strokes: list[Stroke], eq, x: float, baseline_y: float,
             t = min(max((x + box.width * 0.5 - ax) / span, 0.0), 1.0)
             dy = (ay + (by - ay) * t) - seg_nominal_y
     for st in eq:
-        strokes.append(Stroke([(px + x, py + baseline_y + dy)
-                               for px, py in st.points],
-                              st.closed, st.role))
+        ns = Stroke([(px + x, py + baseline_y + dy) for px, py in st.points],
+                    st.closed, st.role, st.group)
+        strokes.append(ns)
+        if segments is not None:
+            _push_segment_stroke(segments, ns)
     return box.width
 
 
@@ -416,6 +447,7 @@ class _Renderer:
         self.fonts = list(fonts)
         self.style = style
         self.strokes: list[Stroke] = []
+        self.segments: list = []
         self.y = 0.0                 # 当前光标（顶部基线参考，向下递减）
         self.max_x = 0.0
         self.blocks: list[str] = []
@@ -423,6 +455,11 @@ class _Renderer:
         self._table_n = 0            # 表格序号：混入随机种子，各表抖动不同
         #: 本对象渲染中出现过的缺字（供缺字上报，见 MarkdownResult）
         self.missing: list[str] = []
+
+    def _emit_stroke(self, stroke: Stroke) -> None:
+        """追加单条结构线或公式笔画，同时登记到有序分段。"""
+        self.strokes.append(stroke)
+        _push_segment_stroke(self.segments, stroke)
 
     # -- 基础 ---------------------------------------------------------------
     def _text_style(self, size: float) -> TextStyle:
@@ -440,7 +477,7 @@ class _Renderer:
         ls = self._text_style(size)
         baseline = self.y - size  # 首行基线在光标下方一个字号
         _append_text(self.strokes, text, self.fonts, ls, indent, baseline,
-                             self.missing)
+                     self.missing, self.segments)
         w = _measure(text, self.fonts, ls)
         self.max_x = max(self.max_x, indent + w + extra_width)
         self.y = baseline - (self._line_height(size) - size)
@@ -488,20 +525,20 @@ class _Renderer:
                     text = _strip_inline(f"${seg}$")
                     if text:
                         w = _append_text(self.strokes, text, self.fonts, ls, x, baseline,
-                                         self.missing)
+                                         self.missing, self.segments)
                         x += w
                     continue
-                # 公式基线对齐到当前文字基线
+                # 公式基线对齐到当前文字基线（保留笔画 role/group 标记）
                 for s in eq:
                     pts = [(px + x, py + baseline) for px, py in s.points]
-                    self.strokes.append(Stroke(pts, s.closed))
+                    self._emit_stroke(Stroke(pts, s.closed, s.role, s.group))
                 box = BBox.from_points(p for s in eq for p in s.points)
                 x += box.width + size * 0.2
             else:
                 text = _strip_inline(seg)
                 if text:
                     w = _append_text(self.strokes, text, self.fonts, ls, x, baseline,
-                                         self.missing)
+                                     self.missing, self.segments)
                     x += w
         self.max_x = max(self.max_x, x)
         self.y = baseline - (self._line_height(size) - size)
@@ -516,7 +553,7 @@ class _Renderer:
             baseline = self.y - size
             marker_w = _measure(marker, self.fonts, ls)
             _append_text(self.strokes, marker, self.fonts, ls, 0.0, baseline,
-                         self.missing)
+                         self.missing, self.segments)
             self._append_wrapped(item, ls, size, ind, baseline)
             self.max_x = max(self.max_x, ind
                              + _measure(item, self.fonts, ls) + marker_w * 0)
@@ -532,7 +569,7 @@ class _Renderer:
         y = baseline
         for k, line in enumerate(lines):
             _append_text(self.strokes, line, self.fonts, ls, indent, y,
-                         self.missing)
+                         self.missing, self.segments)
             self.max_x = max(self.max_x, indent
                              + _measure(line, self.fonts, ls))
             if k < len(lines) - 1:
@@ -548,9 +585,9 @@ class _Renderer:
             self._emit_line(line, size, ind)
         bottom = self.y
         x = ind * 0.4
-        self.strokes.append(Stroke([(x, top - size * 0.4),
-                                    (x, bottom + size * 0.4)],
-                                   role=ROLE_STRUCTURE))
+        self._emit_stroke(Stroke([(x, top - size * 0.4),
+                                  (x, bottom + size * 0.4)],
+                                 role=ROLE_STRUCTURE))
         self.blocks.append("quote")
 
     def code_block(self, code: str) -> None:
@@ -563,8 +600,8 @@ class _Renderer:
     def hr(self) -> None:
         size = self.style.size
         y = self.y - size * 0.5
-        self.strokes.append(Stroke([(0.0, y), (self.style.wrap_width, y)],
-                                   role=ROLE_STRUCTURE))
+        self._emit_stroke(Stroke([(0.0, y), (self.style.wrap_width, y)],
+                                 role=ROLE_STRUCTURE))
         self.y = y - size * 0.5
         self.blocks.append("hr")
 
@@ -806,8 +843,8 @@ class _Renderer:
                 x0 = col_x[cs]
                 x1 = col_x[ce + 1] if ce + 1 < ncol else total_w
                 seg = _clip(line[0], line[1], x0 / span_x, x1 / span_x)
-                self.strokes.append(Stroke([seg[0], seg[1]],
-                                           role=ROLE_STRUCTURE))
+                self._emit_stroke(Stroke([seg[0], seg[1]],
+                                         role=ROLE_STRUCTURE))
                 for c in range(cs, ce + 1):
                     hsegs[(i, c)] = (seg[0], seg[1])
         for j in range(ncol + 1):
@@ -833,8 +870,8 @@ class _Renderer:
                 seg = _clip(line[0], line[1],
                             (ys[0] - ys[rs]) / span_y,
                             (ys[0] - ys[re + 1]) / span_y)
-                self.strokes.append(Stroke([seg[0], seg[1]],
-                                           role=ROLE_STRUCTURE))
+                self._emit_stroke(Stroke([seg[0], seg[1]],
+                                         role=ROLE_STRUCTURE))
 
         # 5) 单元格文字（按对齐方式水平定位；垂直方向**贴着所属格的底界
         # 线**书写，多行时自底向上叠——与人在格子/横线本上写字的习惯一致，
@@ -875,12 +912,13 @@ class _Renderer:
                 for payload, is_math in parts:
                     if is_math:
                         w = _append_math_on_line(self.strokes, payload, xx,
-                                                 base, seg_r, seg_y0)
+                                                 base, seg_r, seg_y0,
+                                                 self.segments)
                         xx += w + size * 0.2
                     else:
                         xx += _append_text_on_line(
                             self.strokes, payload, self.fonts, ls, xx,
-                            base, seg_r, seg_y0, self.missing)
+                            base, seg_r, seg_y0, self.missing, self.segments)
         self.y = bottom - size * 0.6
         self.max_x = max(self.max_x, total_w)
         self.blocks.append("table")
@@ -974,6 +1012,7 @@ def render_markdown(source: str, fonts: Sequence[FontFamily],
         blocks=r.blocks,
         tables=list(r.tables),
         missing=list(r.missing),
+        segments=r.segments,
     )
 
 

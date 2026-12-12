@@ -67,7 +67,7 @@ FORMAT_VERSION = 1
 FILE_SUFFIX = ".wsproj"
 
 # 可按 source 重新生成的对象类型（打开时会尝试重渲染）
-REGENERABLE_KINDS = {"text", "markdown", "equation", "latex", "svg", "tikz"}
+REGENERABLE_KINDS = {"text", "markdown", "equation", "latex", "svg", "tikz", "pdf", "dxf"}
 
 _COORD_DECIMALS = 4
 
@@ -630,7 +630,7 @@ def regenerate_all(project: ProjectData, font_manager,
                 md_text = str(obj.source.data.get("text", ""))
                 if "|" not in md_text or "---" not in md_text:
                     continue
-            elif kind in ("equation", "latex", "svg", "tikz"):
+            elif kind in ("equation", "latex", "svg", "tikz", "pdf", "dxf"):
                 continue
         before = obj.local_strokes
         before_meta = dict(obj.meta)
@@ -639,7 +639,7 @@ def regenerate_all(project: ProjectData, font_manager,
         try:
             if kind == "text":
                 ok = regenerate_text_object(obj, font_manager)
-            elif kind in ("markdown", "equation", "latex", "svg", "tikz"):
+            elif kind in ("markdown", "equation", "latex", "svg", "tikz", "pdf", "dxf"):
                 ok = regenerate_content_object(obj, font_manager)
             else:
                 continue

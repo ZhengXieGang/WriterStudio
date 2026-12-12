@@ -235,10 +235,10 @@ class PerturbParams:
 
     @classmethod
     def vector_hand_drawn(cls, reference_mm: float = 50.0) -> PerturbParams:
-        """「手绘线条」预设：以线条自身起伏为主，适合矢量图/边框/签名。
+        """历史兼容接口：纯矢量手绘线条参数（不再列为互斥总预设）。
 
-        ``reference_mm`` 取内容的特征尺寸（如包围盒较短边），用于把振幅换算成
-        与图形大小相称的毫米值——小图形抖动小、大图形抖动大，视觉效果一致。
+        新代码请优先直接使用 ``subtle`` / ``natural`` / ``strong`` 预设，
+        或通过 :meth:`apply_line_preset` 独立调整图形/表格线条手绘档位。
         """
         p = cls()
         p.enabled = True
@@ -251,6 +251,28 @@ class PerturbParams:
         p.stroke_theta_sigma = 0.8
         p.smoothing = 0.1
         return p
+
+    def apply_line_preset(self, name: str) -> None:
+        """仅更新图形/表格线条的手绘起伏参数，不覆盖任何文字扰动字段。"""
+        spec = LINE_PRESETS.get(name)
+        if spec is None:
+            return
+        wobble, wl, tremor = spec
+        self.line_wobble = wobble
+        self.line_wobble_wavelength = wl
+        self.line_tremor = tremor
+
+    def detect_line_preset(self) -> str:
+        """根据当前线条起伏参数反查匹配的线条档位名，找不到返回「自定义」。"""
+        if abs(self.line_wobble) <= 1e-9 and abs(self.line_tremor) <= 1e-9:
+            return "关闭"
+        for name in ("轻微", "自然", "强烈"):
+            wobble, wl, tremor = LINE_PRESETS[name]
+            if (abs(self.line_wobble - wobble) < 1e-6
+                    and abs(self.line_wobble_wavelength - wl) < 1e-6
+                    and abs(self.line_tremor - tremor) < 1e-6):
+                return name
+        return "自定义"
 
     def rescaled_for(self, size_mm: float, from_size: float = 10.0) -> PerturbParams:
         """按字号比例缩放平移类参数（切换字号时保持视觉扰动一致）。"""
@@ -267,10 +289,18 @@ class PerturbParams:
         return p
 
 
+# 图形/表格线条手绘档位：(line_wobble, line_wobble_wavelength, line_tremor)
+# 与 subtle / natural / strong 内的线条数值完全一致，按物理毫米量纲给值（与字号无关）。
+LINE_PRESETS: dict[str, tuple[float, float, float]] = {
+    "关闭": (0.0, 20.0, 0.0),
+    "轻微": (0.18, 16.0, 0.020),
+    "自然": (0.35, 13.0, 0.035),
+    "强烈": (0.75, 9.0, 0.060),
+}
+
 PRESETS: dict[str, Any] = {
     "关闭": None,
     "轻微": PerturbParams.subtle,
     "自然": PerturbParams.natural,
     "强烈": PerturbParams.strong,
-    "手绘线条": PerturbParams.vector_hand_drawn,
 }

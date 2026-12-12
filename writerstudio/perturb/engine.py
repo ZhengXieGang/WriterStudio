@@ -209,7 +209,7 @@ def _maybe_simplify(strokes: list[Stroke], params: PerturbParams) -> list[Stroke
             out.append(s)
             continue
         pts = rdp_simplify(list(s.points), tol)
-        out.append(Stroke(pts, False) if len(pts) >= 2 else s)
+        out.append(Stroke(pts, False, s.role, s.group) if len(pts) >= 2 else s)
     return out
 
 
@@ -903,13 +903,8 @@ def perturb_layout(layout, params: PerturbParams,
                 float(params.simplify_mm),
             )
             if out_pts_lists is not None:
-                simp_active = params.simplify_mm > 0.0
                 for pts_out, (closed, role, group) in zip(out_pts_lists, stroke_meta):
-                    # 注意：原 _maybe_simplify 在 simplify_mm > 0 且 len(pts) >= 2 时构造 Stroke(pts, False) 清空 role/group
-                    if simp_active and not closed and len(pts_out) >= 2:
-                        result.strokes.append(Stroke.from_fast(pts_out, False, "", -1))
-                    else:
-                        result.strokes.append(Stroke.from_fast(pts_out, closed, role, group))
+                    result.strokes.append(Stroke.from_fast(pts_out, closed, role, group))
                 return result
             # 极罕见原生失败时用同一 seed 走回 Python 路径
             rng = random.Random(params.seed if seed is None else seed)

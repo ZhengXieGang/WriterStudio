@@ -50,7 +50,7 @@ from .. import _native as native_mod
 from ..i18n import tr, trf
 from ..core.document import DocumentObject
 from ..core.geometry import AffineTransform
-from ..core.reference import KIND_SVG, ReferenceItem
+from ..core.reference import KIND_PDF, KIND_SVG, ReferenceItem
 from ..content.builder import SOURCE_MARKDOWN
 from ..fonts.builder import TextSpec, SOURCE_KIND_TEXT
 from ..fonts.layout import frame_box
@@ -1607,7 +1607,7 @@ class ReferenceGraphicsItem(TransformGraphicsItem):
     # ------------------------------------------------------------- 位图缓存
     def _load_pixmap(self) -> None:
         ref = self.model
-        key = (ref.path, ref.kind, ref.width_mm, ref.height_mm)
+        key = (ref.path, ref.kind, ref.page_index, ref.width_mm, ref.height_mm)
         if key == self._cache_key:
             return
         self._cache_key = key
@@ -1621,6 +1621,8 @@ class ReferenceGraphicsItem(TransformGraphicsItem):
         try:
             if ref.kind == KIND_SVG:
                 self._pix = self._render_svg(ref)
+            elif ref.kind == KIND_PDF:
+                self._pix = self._render_pdf(ref)
             else:
                 self._pix = self._read_image(ref)
         except Exception:
@@ -1628,6 +1630,28 @@ class ReferenceGraphicsItem(TransformGraphicsItem):
         if self._pix is None or self._pix.isNull():
             self._pix = None
             self._load_error = True
+
+    def _render_pdf(self, ref: ReferenceItem) -> Optional[QPixmap]:
+        from PySide6.QtPdf import QPdfDocument
+        doc = QPdfDocument()
+        try:
+            if doc.load(ref.path) != QPdfDocument.Error.None_:
+                return None
+            idx = max(0, int(getattr(ref, "page_index", 0) or 0))
+            if idx >= doc.pageCount():
+                return None
+            iw, ih = _reference_pixmap_size(
+                int(max(1.0, ref.width_mm) * _REFERENCE_PX_PER_MM),
+                int(max(1.0, ref.height_mm) * _REFERENCE_PX_PER_MM))
+            img = doc.render(idx, QSize(iw, ih))
+            if img.isNull():
+                return None
+            return QPixmap.fromImage(img)
+        finally:
+            try:
+                doc.close()
+            except Exception:
+                pass
 
     def _render_svg(self, ref: ReferenceItem) -> Optional[QPixmap]:
         from PySide6.QtSvg import QSvgRenderer

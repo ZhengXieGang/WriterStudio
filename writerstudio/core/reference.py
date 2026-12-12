@@ -24,8 +24,13 @@ _id_counter = itertools.count(1)
 
 KIND_IMAGE = "image"
 KIND_SVG = "svg"
+KIND_PDF = "pdf"
 
-REFERENCE_KINDS = {KIND_IMAGE: "图片", KIND_SVG: "SVG 矢量图"}
+REFERENCE_KINDS = {
+    KIND_IMAGE: "图片",
+    KIND_SVG: "SVG 矢量图",
+    KIND_PDF: "PDF 文档",
+}
 
 
 def new_reference_id() -> str:
@@ -52,6 +57,7 @@ class ReferenceItem:
     # 用于「原尺寸贴页」把一个按实际尺寸绘制的模板 1:1 对到页面上。
     natural_width_mm: float = 0.0
     natural_height_mm: float = 0.0
+    page_index: int = 0
 
     # -- 几何 ---------------------------------------------------------------
     def local_bbox(self) -> BBox:
@@ -125,11 +131,12 @@ class ReferenceItem:
             id=self.id if with_id else new_reference_id(),
             natural_width_mm=self.natural_width_mm,
             natural_height_mm=self.natural_height_mm,
+            page_index=self.page_index,
         )
 
     # -- 序列化 -------------------------------------------------------------
     def to_data(self) -> dict:
-        return {
+        d = {
             "name": self.name,
             "kind": self.kind,
             "path": self.path,
@@ -143,6 +150,9 @@ class ReferenceItem:
             "locked": bool(self.locked),
             "snap_to_page": bool(self.snap_to_page),
         }
+        if self.kind == KIND_PDF or self.page_index:
+            d["page_index"] = int(self.page_index)
+        return d
 
     @classmethod
     def from_data(cls, d: dict) -> ReferenceItem:
@@ -160,6 +170,7 @@ class ReferenceItem:
             snap_to_page=bool(d.get("snap_to_page", True)),
             natural_width_mm=float(d.get("natural_width_mm", 0.0)),
             natural_height_mm=float(d.get("natural_height_mm", 0.0)),
+            page_index=max(0, int(d.get("page_index", 0) or 0)),
         )
 
 

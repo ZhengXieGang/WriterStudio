@@ -1,27 +1,35 @@
 //! WriterStudio 原生加速库 C-ABI 导出与单元测试。
 
+pub mod dxf_parser;
 pub mod gcode;
 pub mod gfont;
 pub mod mesh;
 pub mod optimizer;
+pub mod pdf_stream;
 pub mod perturb;
 pub mod project_json;
 pub mod raster;
 pub mod stroke_json;
+pub mod svg_parser;
+pub mod vec_common;
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::slice;
 
+use dxf_parser::{inspect_dxf_utf8, parse_dxf_utf8};
 use gcode::{generate_gcode_body, GCodeBodyOut, GCodeParams};
 use gfont::{classify_frames, decrypt_header};
 use mesh::StrokeMesh;
 use optimizer::{merge_touching_grid, optimize_order_grid, MergeTouchingOut};
+use pdf_stream::interpret_pdf_stream_native;
 use perturb::{perturb_batch, PerturbBatchOut};
 use project_json::{split_project_json, ProjectSplitOut};
 use raster::{render_mesh, RenderCanvas};
 use stroke_json::{parse_stroke_json_bytes, StrokeJsonOut};
+use svg_parser::parse_svg_bytes;
+use vec_common::{optimize_pdf_strokes_native, NativeStroke, VecStrokeOut};
 
-const ABI_VERSION: u32 = 3;
+const ABI_VERSION: u32 = 4;
 
 #[no_mangle]
 pub extern "C" fn ws_native_abi_version() -> u32 {
@@ -963,6 +971,283 @@ pub unsafe extern "C" fn ws_stroke_json_free(out: *mut StrokeJsonOut) {
             drop(Box::from_raw(out));
         }));
     }
+}
+
+/// 读取 `VecStrokeOut` 内部坐标数组、笔画元信息与 JSON 摘要视图。
+///
+/// # Safety
+/// `out` 必须由矢量导入/优化函数返回且尚未释放，各非空输出指针有效可写。
+#[no_mangle]
+pub unsafe extern "C" fn ws_vec_out_view(
+    out: *const VecStrokeOut,
+    pts_ptr: *mut *const f64,
+    n_pts_len: *mut usize,
+    lens_ptr: *mut *const u32,
+    n_strokes: *mut usize,
+    closed_ptr: *mut *const u8,
+    roles_ptr: *mut *const u8,
+    meta_ptr: *mut *const u8,
+    meta_len: *mut usize,
+) -> i32 {
+    let res = catch_unwind(|| {
+        if out.is_null() {
+            return -1;
+        }
+        let o = &*out;
+        if !pts_ptr.is_null() {
+            *pts_ptr = o.points_xy.as_ptr();
+        }
+        if !n_pts_len.is_null() {
+            *n_pts_len = o.points_xy.len();
+        }
+        if !lens_ptr.is_null() {
+            *lens_ptr = o.stroke_lens.as_ptr();
+        }
+        if !n_strokes.is_null() {
+            *n_strokes = o.stroke_lens.len();
+        }
+        if !closed_ptr.is_null() {
+            *closed_ptr = o.stroke_closed.as_ptr();
+        }
+        if !roles_ptr.is_null() {
+            *roles_ptr = o.stroke_roles.as_ptr();
+        }
+        if !meta_ptr.is_null() {
+            *meta_ptr = o.meta_json.as_ptr();
+        }
+        if !meta_len.is_null() {
+            *meta_len = o.meta_json.len();
+        }
+        0
+    });
+    res.unwrap_or(-1)
+}
+
+/// 释放 `VecStrokeOut`。
+///
+/// # Safety
+/// `out` 必须由矢量导入/优化函数返回且未释放，或为空指针。
+#[no_mangle]
+pub unsafe extern "C" fn ws_vec_out_free(out: *mut VecStrokeOut) {
+    if !out.is_null() {
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            drop(Box::from_raw(out));
+        }));
+    }
+}
+
+/// 矢量合理化（三角网格消边、共线去重、端点拼接），失败返回空指针。
+///
+/// # Safety
+/// 当 `n_points > 0` / `n_strokes > 0` 时调用方必须保证对应指针有效可读。
+#[no_mangle]
+pub unsafe extern "C" fn ws_pdf_optimize_strokes(
+    pts_xy: *const f64,
+    n_points: usize,
+    lens: *const u32,
+    closed: *const u8,
+    roles: *const u8,
+    n_strokes: usize,
+    tol_mm: f64,
+    simplify_eps_mm: f64,
+) -> *mut VecStrokeOut {
+    let res = catch_unwind(|| {
+        if n_strokes == 0 || n_points == 0 {
+            return Box::into_raw(Box::new(VecStrokeOut::from_strokes(&[], "{}".to_string())));
+        }
+        if pts_xy.is_null() || lens.is_null() || closed.is_null() || roles.is_null() {
+            return std::ptr::null_mut();
+        }
+        let xy = slice::from_raw_parts(pts_xy, n_points.saturating_mul(2));
+        let lens_s = slice::from_raw_parts(lens, n_strokes);
+        let closed_s = slice::from_raw_parts(closed, n_strokes);
+        let roles_s = slice::from_raw_parts(roles, n_strokes);
+
+        let mut strokes = Vec::with_capacity(n_strokes);
+        let mut cursor = 0usize;
+        for i in 0..n_strokes {
+            let l = lens_s[i] as usize;
+            if cursor.saturating_add(l) > n_points {
+                return std::ptr::null_mut();
+            }
+            let mut pts = Vec::with_capacity(l);
+            for k in 0..l {
+                let idx = (cursor + k) * 2;
+                pts.push([xy[idx], xy[idx + 1]]);
+            }
+            cursor += l;
+            strokes.push(NativeStroke {
+                pts,
+                closed: closed_s[i] != 0,
+                role: roles_s[i],
+            });
+        }
+        let optimized = optimize_pdf_strokes_native(&strokes, tol_mm, simplify_eps_mm);
+        Box::into_raw(Box::new(VecStrokeOut::from_strokes(&optimized, "{}".to_string())))
+    });
+    res.unwrap_or(std::ptr::null_mut())
+}
+
+/// 解释 PDF 内容流（支持 XObject 与旋转）并完成缩放与可选矢量优化。
+///
+/// # Safety
+/// 当长度或标志非零时，调用方必须保证指针有效可读。
+#[no_mangle]
+pub unsafe extern "C" fn ws_pdf_interpret_stream(
+    stream_ptr: *const u8,
+    stream_len: usize,
+    xobj_ptr: *const u8,
+    xobj_len: usize,
+    rotate_deg: i32,
+    tolerance_pt: f64,
+    target_width_mm: f64,
+    has_extra_bbox: u8,
+    extra_bbox4: *const f64,
+    do_optimize: u8,
+    opt_tol_mm: f64,
+    opt_simplify_eps_mm: f64,
+) -> *mut VecStrokeOut {
+    let res = catch_unwind(|| {
+        let stream = if stream_len == 0 {
+            &[]
+        } else {
+            if stream_ptr.is_null() {
+                return std::ptr::null_mut();
+            }
+            slice::from_raw_parts(stream_ptr, stream_len)
+        };
+        let xobj_blob = if xobj_len == 0 {
+            &[]
+        } else {
+            if xobj_ptr.is_null() {
+                return std::ptr::null_mut();
+            }
+            slice::from_raw_parts(xobj_ptr, xobj_len)
+        };
+        let eb4 = if has_extra_bbox != 0 {
+            if extra_bbox4.is_null() {
+                return std::ptr::null_mut();
+            }
+            let s = slice::from_raw_parts(extra_bbox4, 4);
+            [s[0], s[1], s[2], s[3]]
+        } else {
+            [0.0; 4]
+        };
+        match interpret_pdf_stream_native(
+            stream,
+            xobj_blob,
+            rotate_deg,
+            tolerance_pt,
+            target_width_mm,
+            has_extra_bbox != 0,
+            eb4,
+            do_optimize != 0,
+            opt_tol_mm,
+            opt_simplify_eps_mm,
+        ) {
+            Some(out) => Box::into_raw(Box::new(out)),
+            None => std::ptr::null_mut(),
+        }
+    });
+    res.unwrap_or(std::ptr::null_mut())
+}
+
+/// 解析 SVG 字节流，遇到复杂 CSS `<style>` 或异常结构时返回空指针供 Python 回退。
+///
+/// # Safety
+/// `data` 在 `len > 0` 时必须指向至少 `len` 字节有效可读内存。
+#[no_mangle]
+pub unsafe extern "C" fn ws_svg_parse(
+    data: *const u8,
+    len: usize,
+    tolerance: f64,
+) -> *mut VecStrokeOut {
+    let res = catch_unwind(|| {
+        let buf = if len == 0 {
+            &[]
+        } else {
+            if data.is_null() {
+                return std::ptr::null_mut();
+            }
+            slice::from_raw_parts(data, len)
+        };
+        match parse_svg_bytes(buf, tolerance) {
+            Some(out) => Box::into_raw(Box::new(out)),
+            None => std::ptr::null_mut(),
+        }
+    });
+    res.unwrap_or(std::ptr::null_mut())
+}
+
+/// 解析 ASCII DXF UTF-8 字节流为归一化（mm）笔画与元数据。
+///
+/// # Safety
+/// 当各长度非零时，调用方必须保证对应指针有效可读。
+#[no_mangle]
+pub unsafe extern "C" fn ws_dxf_parse(
+    data: *const u8,
+    len: usize,
+    target_width_mm: f64,
+    tolerance: f64,
+    unit_ptr: *const u8,
+    unit_len: usize,
+    layers_ptr: *const u8,
+    layers_len: usize,
+) -> *mut VecStrokeOut {
+    let res = catch_unwind(|| {
+        let buf = if len == 0 {
+            &[]
+        } else {
+            if data.is_null() {
+                return std::ptr::null_mut();
+            }
+            slice::from_raw_parts(data, len)
+        };
+        let unit_s = if unit_len == 0 {
+            ""
+        } else {
+            if unit_ptr.is_null() {
+                return std::ptr::null_mut();
+            }
+            std::str::from_utf8(slice::from_raw_parts(unit_ptr, unit_len)).unwrap_or("")
+        };
+        let layers_s = if layers_len == 0 {
+            &[]
+        } else {
+            if layers_ptr.is_null() {
+                return std::ptr::null_mut();
+            }
+            slice::from_raw_parts(layers_ptr, layers_len)
+        };
+        match parse_dxf_utf8(buf, target_width_mm, tolerance, unit_s, layers_s) {
+            Some(out) => Box::into_raw(Box::new(out)),
+            None => std::ptr::null_mut(),
+        }
+    });
+    res.unwrap_or(std::ptr::null_mut())
+}
+
+/// 探测 ASCII DXF UTF-8 字节流的图层与单位信息。
+///
+/// # Safety
+/// `data` 在 `len > 0` 时必须指向至少 `len` 字节有效可读内存。
+#[no_mangle]
+pub unsafe extern "C" fn ws_dxf_inspect(data: *const u8, len: usize) -> *mut VecStrokeOut {
+    let res = catch_unwind(|| {
+        let buf = if len == 0 {
+            &[]
+        } else {
+            if data.is_null() {
+                return std::ptr::null_mut();
+            }
+            slice::from_raw_parts(data, len)
+        };
+        match inspect_dxf_utf8(buf) {
+            Some(out) => Box::into_raw(Box::new(out)),
+            None => std::ptr::null_mut(),
+        }
+    });
+    res.unwrap_or(std::ptr::null_mut())
 }
 
 #[cfg(test)]

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import random
+import threading
 import time
 
 import pytest
@@ -366,6 +367,114 @@ def test_link_connect_and_ok_ack():
     assert _wait(lambda: "G21" in fake.out_lines)
     link.disconnect()
     assert fake.closed
+
+
+def test_link_disconnect_does_not_wait_indefinitely_for_serial_flush():
+    class BlockingFlushSerial(FakeSerial):
+        def __init__(self):
+            super().__init__()
+            self.flush_started = threading.Event()
+            self.allow_flush = threading.Event()
+
+        def flush(self):
+            self.flush_started.set()
+            self.allow_flush.wait()
+
+    fake = BlockingFlushSerial()
+    link = GrblLink()
+    link.connect_backend(fake)
+    disconnect_thread = threading.Thread(target=link.disconnect)
+
+    try:
+        disconnect_thread.start()
+        assert fake.flush_started.wait(timeout=1.0)
+        disconnect_thread.join(timeout=1.5)
+        assert not disconnect_thread.is_alive()
+        assert fake.closed
+    finally:
+        fake.allow_flush.set()
+        if disconnect_thread.is_alive():
+            disconnect_thread.join(timeout=1.0)
+
+
+def test_link_disconnect_does_not_wait_indefinitely_for_serial_close(monkeypatch):
+    from writerstudio.machine import serial_link
+
+    monkeypatch.setattr(serial_link, "SERIAL_CLOSE_TIMEOUT", 0.02)
+
+    class BlockingCloseSerial(FakeSerial):
+        def __init__(self):
+            super().__init__()
+            self.close_started = threading.Event()
+            self.allow_close = threading.Event()
+            self.close_finished = threading.Event()
+
+        def close(self):
+            self.close_started.set()
+            self.allow_close.wait()
+            super().close()
+            self.close_finished.set()
+
+    fake = BlockingCloseSerial()
+    link = GrblLink()
+    link._greeting = False
+    link.connect_backend(fake)
+    disconnect_thread = threading.Thread(target=link.disconnect)
+
+    try:
+        disconnect_thread.start()
+        assert fake.close_started.wait(timeout=1.0)
+        disconnect_thread.join(timeout=0.5)
+        assert not disconnect_thread.is_alive()
+        assert not fake.closed
+    finally:
+        fake.allow_close.set()
+        disconnect_thread.join(timeout=1.0)
+        assert fake.close_finished.wait(timeout=1.0)
+
+
+def test_old_reader_cannot_disconnect_reconnected_serial(monkeypatch):
+    from writerstudio.machine import serial_link
+
+    monkeypatch.setattr(serial_link, "SERIAL_READER_JOIN_TIMEOUT", 0.02)
+
+    class BlockingReadSerial(FakeSerial):
+        def __init__(self):
+            super().__init__()
+            self.reading = threading.Event()
+            self.release_read = threading.Event()
+            self.block_once = True
+
+        @property
+        def in_waiting(self):
+            if self.block_once:
+                self.block_once = False
+                self.reading.set()
+                self.release_read.wait()
+                if self.closed:
+                    raise OSError("serial closed during read")
+            return super().in_waiting
+
+    link = GrblLink()
+    link._greeting = False
+    old_serial = BlockingReadSerial()
+    link.connect_backend(old_serial)
+    old_reader = link._thread
+    assert old_serial.reading.wait(timeout=1.0)
+
+    try:
+        link.disconnect()
+        new_serial = FakeSerial()
+        link.connect_backend(new_serial)
+        old_serial.release_read.set()
+        old_reader.join(timeout=1.0)
+
+        assert not old_reader.is_alive()
+        assert link._serial is new_serial
+        assert not new_serial.closed
+    finally:
+        old_serial.release_read.set()
+        link.disconnect()
 
 
 def test_link_connect_failure_resets_state():

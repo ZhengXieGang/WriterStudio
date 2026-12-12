@@ -16,8 +16,16 @@ import sys
 from pathlib import Path
 from typing import Optional
 
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QIcon, QPixmap
+from PySide6.QtCore import QPointF, QRectF, Qt
+from PySide6.QtGui import (
+    QColor,
+    QIcon,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QPixmap,
+    QPolygonF,
+)
 
 try:
     import qtawesome as qta
@@ -26,8 +34,8 @@ except Exception:            # 依赖缺失（极端环境）：整体退化为�
 
 # 动作 → 图标名（fa6 solid）。集中一处，工具栏/菜单/按钮共用。
 ACTION_ICONS: dict[str, str] = {
-    "undo": "arrow-rotate-left",
-    "redo": "arrow-rotate-right",
+    "undo": "reply",
+    "redo": "share",
     "new": "file",
     "open": "folder-open",
     "save": "floppy-disk",
@@ -35,15 +43,22 @@ ACTION_ICONS: dict[str, str] = {
     "edit_text": "pen-to-square",
     "insert_md": "table",
     "insert_eq": "square-root-variable",
+    "insert_tex": "file-code",
+    "insert_tikz": "shapes",
+    "import_svg": "bezier-curve",
+    "import_pdf": "file-pdf",
+    "import_dxf": "compass-drafting",
     "add_ref_image": "image",
+    "add_ref_svg": "vector-square",
+    "add_ref_pdf": "file-pdf",
     "duplicate": "copy",
     "delete": "trash-can",
     "stroke_edit": "pen-nib",
     "raise": "arrow-up",
     "lower": "arrow-down",
     "page_setup": "gear",
-    "rotate_cw": "rotate-right",
-    "rotate_ccw": "rotate-left",
+    "rotate_cw": "custom:rotate-page-cw",
+    "rotate_ccw": "custom:rotate-page-ccw",
     "zoom_out": "magnifying-glass-minus",
     "zoom_in": "magnifying-glass-plus",
     "fit": "up-right-and-down-left-from-center",
@@ -60,7 +75,7 @@ ACTION_ICONS: dict[str, str] = {
     "rescan": "arrows-rotate",
     "chevron_right": "chevron-right",
     "chevron_down": "chevron-down",
-    "rotate_page_cw": "arrows-rotate",
+    "rotate_page_cw": "custom:rotate-page-cw",
 }
 
 
@@ -104,11 +119,89 @@ def _drop_qta_cache() -> None:
         pass
 
 
+def _render_page_rotate_pixmap(clockwise: bool, color: str, size: int) -> QPixmap:
+    """预渲染「纸张 + 顺/逆时针 90° 旋转箭头」纯位图图标（不含 Python QIconEngine）。
+
+    在 32×32 基准坐标系中以水平对称居中方式绘制并等比缩放到 ``size``：
+    纸张主体水平严格居中，顶部紧贴一根跨越上缘的顺/逆时针圆弧箭头，四边保留均等边距，
+    有效墨迹约 23×24px，视觉重心居中并与工具栏其余图标协调一致。
+    """
+    pix = QPixmap(size, size)
+    pix.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pix)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    scale = size / 32.0
+    p.scale(scale, scale)
+    fg = QColor(color)
+
+    if not clockwise:
+        p.translate(32.0, 0.0)
+        p.scale(-1.0, 1.0)
+
+    # 1) 居中竖版纸张（x: 8..24 严格以 16.0 为中心，y: 12.2..27.6）
+    pen_page = QPen(fg, 2.3, Qt.PenStyle.SolidLine,
+                    Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+    p.setPen(pen_page)
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    page_path = QPainterPath()
+    page_path.moveTo(8.0, 12.2)
+    page_path.lineTo(20.0, 12.2)
+    page_path.lineTo(24.0, 16.2)
+    page_path.lineTo(24.0, 27.6)
+    page_path.lineTo(8.0, 27.6)
+    page_path.closeSubpath()
+    p.drawPath(page_path)
+
+    # 纸内两条居中短横线强化「页面/文档」辨识度
+    pen_line = QPen(fg, 1.9, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+    p.setPen(pen_line)
+    p.drawLine(QPointF(11.6, 18.6), QPointF(20.4, 18.6))
+    p.drawLine(QPointF(11.6, 22.8), QPointF(18.0, 22.8))
+
+    # 2) 顶部居中跨越的顺时针弯箭头（y: 4.5..11.5，宽展到 x: 5..27 与相邻图标同量级）
+    pen_arc = QPen(fg, 2.4, Qt.PenStyle.SolidLine,
+                   Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+    p.setPen(pen_arc)
+    arc_rect = QRectF(5.5, 4.6, 21.0, 13.0)
+    # Qt 角度：150°（左侧偏上）顺时针扫过 116° 至 34°（右侧偏上）
+    p.drawArc(arc_rect, 150 * 16, -116 * 16)
+
+    # 右端实心三角箭头指向右下方（顺时针）；逆时针经水平镜像后指向左下方
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(fg)
+    tip_x, tip_y = 26.8, 10.0
+    head = QPolygonF([
+        QPointF(tip_x, tip_y),
+        QPointF(tip_x - 5.2, tip_y - 0.8),
+        QPointF(tip_x - 0.5, tip_y - 5.2),
+    ])
+    p.drawPolygon(head)
+    p.end()
+    return pix
+
+
+def _custom_pixmap(name: str, color: str, size: int) -> Optional[QPixmap]:
+    """渲染内置自定义图标（以 ``custom:`` 为前缀）。"""
+    if name == "custom:rotate-page-cw":
+        return _render_page_rotate_pixmap(True, color, size)
+    if name == "custom:rotate-page-ccw":
+        return _render_page_rotate_pixmap(False, color, size)
+    return None
+
+
 def _pixmap(name: str, color: str, size: int) -> Optional[QPixmap]:
     key = (name, color, size)
     pix = _PIXMAP_CACHE.get(key)
     if pix is not None:
         return pix
+    if name.startswith("custom:"):
+        pix = _custom_pixmap(name, color, size)
+        if pix is None or pix.isNull():
+            return None
+        _PIXMAP_CACHE[key] = pix
+        return pix
+    if qta is None:
+        return None
     try:
         pix = qta.icon(f"fa6s.{name}", color=color).pixmap(size, size)
         _drop_qta_cache()
@@ -121,8 +214,8 @@ def _pixmap(name: str, color: str, size: int) -> Optional[QPixmap]:
 
 
 def icon(name: str) -> Optional[QIcon]:
-    """按 fa6s（FontAwesome 6 solid）名字取图标；库缺失/名字无效时返回
-    None（控件退化为文字）。
+    """按 fa6s（FontAwesome 6 solid）或 ``custom:`` 名字取图标；库缺失/名字无效时
+    返回 None（控件退化为文字）。
 
     **不把 qtawesome 的 QIcon 直接交给控件**：它的引擎是 Python 对象，控件
     销毁/解释器退出时 Qt 会回头调用那个引擎——那一刻 Python 侧可能已经拆了
@@ -130,7 +223,7 @@ def icon(name: str) -> Optional[QIcon]:
     detected`` 都出在这条路径上。这里先渲染成位图，再包成 Qt 侧不含任何
     Python 对象的 QIcon。
     """
-    if qta is None:
+    if not name.startswith("custom:") and qta is None:
         return None
     color = _foreground_color()
     out = QIcon()

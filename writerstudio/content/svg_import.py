@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional, Sequence
 
+from .. import _native as native_mod
 from ..core.geometry import BBox
 from ..core.strokes import ROLE_STRUCTURE, Stroke
 
@@ -47,6 +48,8 @@ class SVGImportResult:
 
 
 def svg_available() -> bool:
+    if native_mod.is_available():
+        return True
     try:
         import importlib.util
 
@@ -82,12 +85,22 @@ def parse_svg_geometry(path: str | Path, tolerance: float = 0.1
     不做 mm 换算与 Y 翻转，保留原始坐标——供需要与外部坐标（如 pdftotext
     的文字框）对齐的调用方复用同一套归一化参数。
     """
+    p = Path(path)
+    if native_mod.is_available():
+        try:
+            raw_bytes = p.read_bytes()
+        except Exception as exc:
+            raise ValueError(f"无法解析 SVG：{exc}") from exc
+        native_res = native_mod.parse_svg_native(raw_bytes, tolerance)
+        if native_res is not None:
+            return native_res
+
     from svgelements import SVG, Path as SVGPath, Shape
 
     raw: list[Stroke] = []
     warnings: list[str] = []
     try:
-        svg = SVG.parse(str(Path(path)))
+        svg = SVG.parse(str(p))
     except Exception as exc:
         raise ValueError(f"无法解析 SVG：{exc}") from exc
 

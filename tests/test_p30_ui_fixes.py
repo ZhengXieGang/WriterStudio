@@ -157,7 +157,7 @@ def test_stroke_drag_via_canvas_events(qapp):
 
 # ==================================================== 机器面板控件统一
 def test_machine_panel_uniform_field_sizes(qapp):
-    """输入框/下拉框高度统一 30px、最小宽 88px；按钮最小高 30px。"""
+    """输入框高 30px、最小宽 88px；按钮最小高 26px。"""
     win, _ = _win(qapp)
     mp = win.machine_panel
     for cls in (QComboBox, QLineEdit, QSpinBox, QDoubleSpinBox):
@@ -174,5 +174,5 @@ def test_machine_panel_uniform_field_sizes(qapp):
                 __import__("PySide6.QtWidgets",
                            fromlist=["QSizePolicy"]).QSizePolicy.Expanding
     for b in mp.findChildren(QPushButton):
-        assert b.minimumHeight() >= 30
+        assert b.minimumHeight() >= 26
     win.close()

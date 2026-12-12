@@ -54,18 +54,23 @@ Optional TeX toolchain (`xelatex` + `pdftocairo`).
 
 ## AI layout (MCP)
 
-Let AI agents (Claude Desktop, Cline and other MCP clients) lay out whole pages directly in WriterStudio: handwritten text, data tables, coordinate diagrams, formulas — ready to send to the plotter. Every change remains undoable in the app.
+MCP clients such as Claude Desktop and Cline can control a running WriterStudio window through a local bridge process. The client lays out handwritten text, Markdown tables, TikZ diagrams, and math formulas directly on the open page. Every edit stays in the app undo history.
 
-**How it works**: WriterStudio embeds a local-only service (127.0.0.1:8765), and the MCP client connects through a bridge process. The bridge is a headless translator and requires a running WriterStudio. It ships with the app:
+WriterStudio embeds a local TCP service on `127.0.0.1` using default port `8765`. The bridge process has no GUI and requires an open WriterStudio window.
 
-| Platform | Bridge location | MCP config |
-|----------|-----------------|------------|
-| Windows | Download `WriterStudioMCP.exe` separately from Releases and keep it in a fixed folder | `"command": "C:\\Tools\\WriterStudioMCP.exe"` |
-| Linux AppImage | Bundled, no extra download | `"command": "/path/to/WriterStudio-x86_64.AppImage"`, add `"--mcp"` before `args` |
-| macOS | Inside the app bundle: `/Applications/WriterStudio.app/Contents/MacOS/WriterStudioMCP` | Put that full path in `"command"` |
-| From source | `pip install '.[ai]'` provides the `writerstudio-mcp` command | or `"python -m writerstudio.ai.bridge"` |
+### Setup
 
-Windows example (the port is shown in AI Layout → AI Service Settings…, default 8765):
+1. Open WriterStudio. Open **AI Service Settings…** from the **AI Layout** menu, confirm that the service is enabled, and note the port number.
+2. Locate the bridge command for your platform:
+
+| Platform | Bridge location | `command` | `args` |
+|----------|-----------------|-----------|--------|
+| Windows | Download `WriterStudioMCP.exe` from Releases and store it in a fixed folder | `"C:\\Tools\\WriterStudioMCP.exe"` | `["--port", "8765"]` |
+| Linux AppImage | Bundled inside the AppImage | `"/path/to/WriterStudio-x86_64.AppImage"` | `["--mcp", "--port", "8765"]` |
+| macOS | `/Applications/WriterStudio.app/Contents/MacOS/WriterStudioMCP` | Full path above | `["--port", "8765"]` |
+| From source | Run `pip install '.[ai]'` to install `writerstudio-mcp` | `"writerstudio-mcp"` or `"python"` | `["--port", "8765"]` or `["-m", "writerstudio.ai.bridge", "--port", "8765"]` |
+
+3. Add the server entry to your MCP client configuration and restart the client. Windows example:
 
 ```json
 {
@@ -78,14 +83,44 @@ Windows example (the port is shown in AI Layout → AI Service Settings…, defa
 }
 ```
 
-For the Linux AppImage, `args` is `["--mcp", "--port", "8765"]`. Once configured, agents have 27 tools:
+You can also set the port with the `WRITERSTUDIO_MCP_PORT` environment variable.
 
-* **Query & font hot-reload**: page/fonts (`list_fonts` filters by name or type; `rescan_fonts` hot-reloads font directories after external scripts add or overwrite font files, with optional `regenerate=true` to reflow existing objects)/objects/reference layers;
-* **Content**: text, Markdown (tables/multiple paragraphs), TikZ graphics, math formulas — all support `anchor` (`top-left`/`center`/`bottom-left`/`baseline-left` etc.) to place directly on ruled lines; `measure_text` measures without modifying the document;
-* **Underlay alignment & calibration**: four tools manage reference layers (not part of output); `render_preview(include_references=true)` draws underlays with transparency into the preview to check form alignment; `pen_test` and `set_start_origin` assist pen-depth testing and start-point calibration over serial;
-* **Checks and output**: `check_layout` (out of page/margins/overlap, with intersecting rectangles), `check_tex` (TeX/TikZ environment check), `render_preview`, `export_gcode`, open/save project.
+<details>
+<summary><b>Available tools (27)</b></summary>
 
-**If it cannot connect**: the bridge diagnoses and reports readable errors — "nothing is listening" (app closed or service disabled), "port used by another program" (connects but does not answer, reported within 3 s), and automatically tries the port from the app settings when the configured one fails. AI Layout → AI Service Settings… shows service status and the actual port.
+| Category | Tools | Summary |
+|----------|-------|---------|
+| Page and fonts | `get_page_info`, `set_page`, `list_fonts`, `rescan_fonts`, `list_objects` | Read or update page dimensions, filter fonts by name or type, hot-reload font directories with optional reflow, and list objects |
+| Content creation | `add_text`, `add_markdown`, `add_tikz`, `add_equation` | Add handwritten text, Markdown tables and paragraphs, TikZ diagrams, and math formulas with `anchor` alignment |
+| Object editing | `update_text`, `move_object`, `transform_object`, `remove_object`, `clear_page` | Update text content or style, move, scale, rotate, remove objects, or clear the page |
+| Reference layers | `list_references`, `add_reference_image`, `update_reference`, `remove_reference` | Manage non-printing underlay images for form alignment |
+| Calibration, checks, and output | `measure_text`, `check_layout`, `check_tex`, `render_preview`, `pen_test`, `set_start_origin`, `open_project`, `save_project`, `export_gcode` | Measure text without editing the page, detect bounds and overlap errors, check the TeX toolchain, render previews, run serial pen calibration, open or save projects, and export G-code |
+
+Notes:
+
+* Pass `include_references=true` to `render_preview` to draw underlay images at their configured opacity for alignment checks.
+* Connect the plotter over serial in WriterStudio before calling `pen_test` or `set_start_origin`.
+
+</details>
+
+<details>
+<summary><b>Connection troubleshooting and self-check</b></summary>
+
+Before the first tool call, the bridge verifies the port with a 3-second `__ping` probe. Regular tool calls time out after 25 seconds. If the configured port fails, the bridge reads the port from the WriterStudio settings file and tries once more.
+
+Common errors and fixes:
+
+* No listener on the port: confirm that WriterStudio is running and that the service is enabled in **AI Service Settings…** under the **AI Layout** menu.
+* Port used by another program: the socket connects but sends no valid protocol response within 3 seconds. Change the port in **AI Service Settings…** and update the MCP configuration to match.
+* Request timed out: the operation may have finished inside WriterStudio. Call `list_objects` to inspect the page before retrying so you do not duplicate objects.
+
+Run the offline self-check to verify MCP dependencies and confirm that all 27 tools register:
+
+```bash
+python -m writerstudio.ai.bridge --self-check
+```
+
+</details>
 
 ## License
 

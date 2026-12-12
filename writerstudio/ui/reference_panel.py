@@ -35,7 +35,13 @@ from PySide6.QtWidgets import (
 
 from ..i18n import tr, trf
 from ..core.geometry import AffineTransform, BBox
-from ..core.reference import KIND_IMAGE, KIND_SVG, REFERENCE_KINDS, ReferenceItem
+from ..core.reference import (
+    KIND_IMAGE,
+    KIND_PDF,
+    KIND_SVG,
+    REFERENCE_KINDS,
+    ReferenceItem,
+)
 from .controller import DocumentController
 from .style import set_role, unify_inputs
 
@@ -53,6 +59,7 @@ class ReferencePanel(QDockWidget):
 
     addImageRequested = Signal()
     addSvgRequested = Signal()
+    addPdfRequested = Signal()
 
     def __init__(self, controller: DocumentController,
                  parent: Optional[QWidget] = None) -> None:
@@ -127,12 +134,18 @@ class ReferencePanel(QDockWidget):
         # ---- 添加参考层 ----
         add_row = QHBoxLayout()
         add_row.setSpacing(4)
-        add_img = QPushButton(tr("添加图片…"))
+        add_img = QPushButton(tr("图片…"))
+        add_img.setToolTip(tr("添加参考图片（PNG/JPG/BMP 等）"))
         add_img.clicked.connect(self.addImageRequested.emit)
-        add_svg = QPushButton(tr("添加 SVG…"))
+        add_svg = QPushButton(tr("SVG…"))
+        add_svg.setToolTip(tr("添加参考 SVG 矢量图"))
         add_svg.clicked.connect(self.addSvgRequested.emit)
+        add_pdf = QPushButton(tr("PDF…"))
+        add_pdf.setToolTip(tr("添加参考 PDF 文档（支持多页选页，不参与 G-code 输出）"))
+        add_pdf.clicked.connect(self.addPdfRequested.emit)
         add_row.addWidget(add_img)
         add_row.addWidget(add_svg)
+        add_row.addWidget(add_pdf)
         root.addLayout(add_row)
 
         # ---- 对齐定位（2×2 规范网格，避免 3 按钮挤一行在英文下撑爆左栏）----
@@ -180,7 +193,7 @@ class ReferencePanel(QDockWidget):
 
         # 同行并排按钮改用 Ignored 水平策略 + 文案最小宽，防止英文文案撑宽左 Dock
         fm = self.fontMetrics()
-        for b in (add_img, add_svg, fit, center, snap_tl, snap_c, original, rm):
+        for b in (add_img, add_svg, add_pdf, fit, center, snap_tl, snap_c, original, rm):
             b.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
             b.setMinimumWidth(fm.horizontalAdvance(b.text()) + 12)
         # 归零按钮跟 Expanding 旋钮同行，必须用 Fixed 而非 Ignored 防止越界
@@ -224,13 +237,17 @@ class ReferencePanel(QDockWidget):
         self._loading = False
         self._on_selection()
 
+    def _ref_label(self, ref: ReferenceItem) -> str:
+        size = f"{ref.width_mm:.0f}×{ref.height_mm:.0f}mm"
+        extra = f" P{ref.page_index + 1}" if ref.kind == KIND_PDF and ref.page_index > 0 else ""
+        return (f"{ref.name}  "
+                f"[{tr(REFERENCE_KINDS.get(ref.kind, ref.kind))}{extra}]  {size}")
+
     def _rebuild(self) -> None:
         self._loading = True
         self.list.clear()
         for ref in self.controller.doc.references:
-            size = f"{ref.width_mm:.0f}×{ref.height_mm:.0f}mm"
-            label = (f"{ref.name}  "
-                     f"[{tr(REFERENCE_KINDS.get(ref.kind, ref.kind))}]  {size}")
+            label = self._ref_label(ref)
             item = QListWidgetItem(label)
             item.setToolTip(label)
             item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
@@ -251,9 +268,7 @@ class ReferencePanel(QDockWidget):
             want = Qt.Checked if ref.visible else Qt.Unchecked
             if it.checkState() != want:
                 it.setCheckState(want)
-            size = f"{ref.width_mm:.0f}×{ref.height_mm:.0f}mm"
-            label = (f"{ref.name}  "
-                     f"[{tr(REFERENCE_KINDS.get(ref.kind, ref.kind))}]  {size}")
+            label = self._ref_label(ref)
             it.setText(label)
             it.setToolTip(label)
         self._loading = False
@@ -417,23 +432,49 @@ def guess_reference_name(path: str) -> str:
     return trf('参考图：{v0}', v0=Path(path).name)
 
 
-def make_reference_from_file(path: str, *, kind: Optional[str] = None) -> ReferenceItem:
+def make_reference_from_file(path: str, *, kind: Optional[str] = None,
+                             page_index: int = 0) -> ReferenceItem:
     """根据文件创建参考图（读取原始物理尺寸；失败时给出默认尺寸）。
 
     原始尺寸同时记录到 ``natural_*``，供「原尺寸贴页」把按实际尺寸绘制的
     模板 1:1 对到页面上。
     """
     p = Path(path)
-    kind = kind or (KIND_SVG if p.suffix.lower() in (".svg", ".svgz") else KIND_IMAGE)
+    sfx = p.suffix.lower()
+    if kind is None:
+        if sfx in (".svg", ".svgz"):
+            kind = KIND_SVG
+        elif sfx == ".pdf":
+            kind = KIND_PDF
+        else:
+            kind = KIND_IMAGE
+    page_idx = max(0, int(page_index or 0))
     name = guess_reference_name(path)
+    if kind == KIND_PDF and page_idx > 0:
+        name = f"{name} (P{page_idx + 1})"
 
     if kind == KIND_SVG:
         w, h = _svg_size(p)
+    elif kind == KIND_PDF:
+        w, h = _pdf_size(p, page_idx)
     else:
         w, h = _image_size(p)
     return ReferenceItem(name=name, kind=kind, path=str(p.resolve()),
                          width_mm=w, height_mm=h,
-                         natural_width_mm=w, natural_height_mm=h)
+                         natural_width_mm=w, natural_height_mm=h,
+                         page_index=page_idx if kind == KIND_PDF else 0)
+
+
+def _pdf_size(path: Path, page_index: int = 0) -> tuple[float, float]:
+    """读取 PDF 指定页的真实物理尺寸(mm)，失败退回 100×100mm。"""
+    try:
+        from ..content.pdf_import import pdf_page_size_mm
+        w, h = pdf_page_size_mm(path, page_index)
+        if w > 0 and h > 0:
+            return (float(w), float(h))
+    except Exception:
+        pass
+    return (100.0, 100.0)
 
 
 _UNIT_MM = {
@@ -535,4 +576,5 @@ __all__ = [
     "guess_reference_name",
     "KIND_IMAGE",
     "KIND_SVG",
+    "KIND_PDF",
 ]

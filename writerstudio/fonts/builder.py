@@ -22,6 +22,34 @@ from .manager import FontManager
 from .model import FontFamily
 
 SOURCE_KIND_TEXT = "text"
+#: source.data 中持久保存用户/AI 显式设置的自定义对象名（防二次编辑被默认名冲毁）
+CUSTOM_NAME_KEY = "custom_name"
+
+
+def is_pua_char(ch: str) -> bool:
+    """判断字符是否位于 Unicode 私有使用区（PUA：BMP / 补充 A / 补充 B）。"""
+    if not ch:
+        return False
+    cp = ord(ch)
+    return (
+        (0xE000 <= cp <= 0xF8FF)
+        or (0xF0000 <= cp <= 0xFFFFD)
+        or (0x100000 <= cp <= 0x10FFFD)
+    )
+
+
+def sanitize_display_name(text: str) -> str:
+    """过滤对象显示名中的 PUA 私有区字符与控制字符，避免 UI 列表出现豆腐块乱码。
+
+    仅用于对象列表/摘要等界面展示，绝不修改 ``TextSpec.text`` 原始内容。
+    """
+    if not text:
+        return ""
+    cleaned = "".join(
+        ch for ch in text
+        if not is_pua_char(ch) and (ord(ch) >= 0x20 or ch in "\t")
+    )
+    return " ".join(cleaned.split())
 
 
 @dataclass
@@ -201,9 +229,13 @@ def make_text_object(spec: TextSpec, manager: FontManager,
                      name: Optional[str] = None) -> DocumentObject:
     """用字体管理器构建文本对象（源内容已记录，可重复重新生成）。"""
     fonts = resolve_fonts(spec, manager)
+    custom_name = sanitize_display_name(name) if isinstance(name, str) else ""
+    data = spec.to_data()
+    if custom_name:
+        data[CUSTOM_NAME_KEY] = custom_name
     obj = DocumentObject(
-        name=name or _default_name(spec),
-        source=SourceSpec(SOURCE_KIND_TEXT, spec.to_data()),
+        name=custom_name or _default_name(spec),
+        source=SourceSpec(SOURCE_KIND_TEXT, data),
     )
     _apply_render(obj, spec, fonts)
     return obj
@@ -220,21 +252,37 @@ def regenerate_text_object(obj: DocumentObject, manager: FontManager) -> bool:
 
 
 def update_text_object(obj: DocumentObject, spec: TextSpec,
-                       manager: FontManager) -> None:
+                       manager: FontManager,
+                       name: Optional[str] = None) -> None:
     """更新源内容并重新生成（源与笔画同时刷新）。
 
     文字内容没变（只改字体/字号/字距等）时保留手工笔画编辑层——否则用户
     删掉的笔画会在改字号后又冒出来。文字本身变了则丢弃编辑层（下标已错位，
     沿用会删错笔画）。
+
+    名称规则：
+    * 显式传入非空 ``name`` 时，更新并持久化为自定义对象名；
+    * 显式传入空串 ``""`` 时，清除自定义对象名并恢复按正文自动生成；
+    * 省略 ``name``（``None``）时，若先前已设自定义名则保留不冲毁，否则按新
+      正文自动刷新默认名。
     """
     from ..content.stroke_edits import KEY as _EDITS_KEY
     old_data = obj.source.data
     keep_edits = (old_data.get(_EDITS_KEY)
                   if old_data.get("text", "") == spec.text else None)
+    if name is not None:
+        custom_name = sanitize_display_name(name) if isinstance(name, str) else ""
+    else:
+        raw_prev = old_data.get(CUSTOM_NAME_KEY)
+        custom_name = sanitize_display_name(raw_prev) if isinstance(raw_prev, str) else ""
     obj.source = SourceSpec(SOURCE_KIND_TEXT, spec.to_data())
     if keep_edits:
         obj.source.data[_EDITS_KEY] = keep_edits
-    obj.name = _default_name(spec)
+    if custom_name:
+        obj.source.data[CUSTOM_NAME_KEY] = custom_name
+        obj.name = custom_name
+    else:
+        obj.name = _default_name(spec)
     fonts = resolve_fonts(spec, manager)
     _apply_render(obj, spec, fonts)
 
@@ -253,8 +301,21 @@ def set_perturb(obj: DocumentObject, params: PerturbParams,
 
 
 def _default_name(spec: TextSpec) -> str:
-    first = spec.text.strip().split("\n", 1)[0]
-    if len(first) > 12:
-        first = first[:12] + "…"
+    """从文本内容提取对象默认显示名，自动过滤 PUA 私有区字符以防乱码。"""
     from ..i18n import tr, trf
-    return trf("文本：{v0}", v0=first) if first else tr("文本")
+    raw = spec.text.strip()
+    if not raw:
+        return tr("文本")
+    first = ""
+    for line in raw.splitlines():
+        cand = sanitize_display_name(line)
+        if cand:
+            first = cand
+            break
+    if first:
+        if len(first) > 12:
+            first = first[:12] + "…"
+        return trf("文本：{v0}", v0=first)
+    # 全段文本均为 PUA 变体字符（清洗后无可见常规字符），回退到带字数的可读占位名
+    char_count = sum(1 for ch in raw if not ch.isspace())
+    return trf("文本（{v0} 字）", v0=char_count) if char_count > 0 else tr("文本")

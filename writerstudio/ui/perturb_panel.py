@@ -1,6 +1,11 @@
-"""手写扰动参数控件：三级扰动的滑杆组 + 预设 + 一键重摇。
+"""手写扰动参数控件：文字三级扰动 + 线条手绘独立档位 + 预设 + 一键重摇。
 
-可嵌入文本编辑对话框，也可独立用于矢量图/手绘对象。
+可嵌入文本编辑对话框、富内容对话框，也可作为主窗口全局面板或独立弹窗使用。
+通过 ``mode`` 按对象类型智能显隐：
+    * ``"text"``   — 纯文本：隐藏不适用的「线条手绘」分组。
+    * ``"vector"`` — 纯矢量：隐藏字符/行/基线分组，将「线条手绘」置顶并由顶部预设直接控制。
+    * ``"all"``    — 混合内容（Markdown 表格/公式/含文字 PDF/TikZ 等）：全部显示，
+                     并在「线条手绘」分组提供独立的「线条档位」，可不覆盖文字预设自由搭配。
 """
 
 from __future__ import annotations
@@ -29,12 +34,28 @@ from PySide6.QtWidgets import (
 
 
 from ..i18n import tr, trf
-from ..perturb.params import PRESETS, PerturbParams
+from ..perturb.params import LINE_PRESETS, PRESETS, PerturbParams
 from .icons import action_icon
 from .style import (fit_dialog_to_screen, localize_dialog_buttons, set_role,
                     unify_inputs)
 
-_PRESET_ORDER = ["关闭", "轻微", "自然", "强烈", "手绘线条", "自定义"]
+_PRESET_ORDER = ["关闭", "轻微", "自然", "强烈", "自定义"]
+_LINE_PRESET_ITEMS: tuple[tuple[str, str], ...] = (
+    ("关闭", "关闭（直尺）"),
+    ("轻微", "轻微"),
+    ("自然", "自然"),
+    ("强烈", "强烈"),
+    ("自定义", "自定义"),
+)
+_LINE_FIELDS = frozenset(("line_wobble", "line_wobble_wavelength", "line_tremor"))
+_TEXT_ONLY_FIELDS = frozenset((
+    "size_sigma", "char_x_sigma", "char_y_sigma", "char_rot_sigma",
+    "char_shear_sigma",
+    "line_y_sigma", "line_start_sigma", "line_tilt_sigma",
+    "char_spacing_sigma", "word_gap_em",
+    "sine_amplitude", "sine_wavelength",
+))
+_VALID_MODES = frozenset(("text", "vector", "strokes", "all"))
 
 
 class PerturbPanel(QWidget):
@@ -50,13 +71,18 @@ class PerturbPanel(QWidget):
     def __init__(self, params: Optional[PerturbParams] = None,
                  size_hint: float = 10.0, parent: Optional[QWidget] = None,
                  scrollable: bool = True, columns: int = 1,
-                 vector_only: bool = False) -> None:
+                 vector_only: bool = False,
+                 mode: Optional[str] = None) -> None:
         super().__init__(parent)
         self._params = (params or PerturbParams()).clone()
         self._size_hint = size_hint
         self._scrollable = bool(scrollable)
         self._columns = 2 if int(columns) >= 2 else 1
-        self._vector_only = bool(vector_only)
+        if mode is None:
+            self._mode = "vector" if vector_only else "all"
+        else:
+            self._mode = mode if mode in _VALID_MODES else "all"
+        self._vector_only = self._mode == "vector"
         self._loading = False
         self._build_ui()
         # 参数改动防抖：spinbox 按住连点/拖动时每个刻度都会触发一次
@@ -68,11 +94,21 @@ class PerturbPanel(QWidget):
         self._debounce.timeout.connect(self.paramsChanged.emit)
         self._load(self._params)
 
+    @property
+    def mode(self) -> str:
+        """当前面板展示模式：``'text'`` / ``'vector'`` / ``'all'``。"""
+        return self._mode
+
     def flush(self) -> None:
         """立即发出挂起的参数改动（关闭窗口/导出前调用，避免丢最后一次调整）。"""
         if self._debounce.isActive():
             self._debounce.stop()
             self.paramsChanged.emit()
+
+    def cancel_pending(self) -> None:
+        """取消尚未发出的防抖改动（撤销/重做同步面板时调用，防止延迟反写）。"""
+        if self._debounce.isActive():
+            self._debounce.stop()
 
     def refresh_icons(self) -> None:
         """按当前主题前景色重建按钮图标（深色白 / 浅色黑）。"""
@@ -140,11 +176,11 @@ class PerturbPanel(QWidget):
         outer.addLayout(inten_row)
 
         # 参数区（外层未自带滚动区时用无边框 QScrollArea，消除「框套框」）
-        body = QWidget()
+        self._body = QWidget()
         self._spin: dict[str, QDoubleSpinBox] = {}
 
-        g_char = QGroupBox(tr("字符级扰动"))
-        f1 = QFormLayout(g_char)
+        self._g_char = QGroupBox(tr("字符级扰动"))
+        f1 = QFormLayout(self._g_char)
         self._add(f1, "size_sigma", tr("字号抖动"), 0.0, 0.30, 0.005, tr(" 比例"), 3)
         self._add(f1, "char_x_sigma", tr("水平位移"), 0.0, 100.0, 0.1, " mm")
         self._add(f1, "char_y_sigma", tr("垂直位移"), 0.0, 100.0, 0.1, " mm")
@@ -154,8 +190,8 @@ class PerturbPanel(QWidget):
             tr("字符整体斜切（x 随 y 线性偏移），让同一字的体态/肩线各不相同；\n"
             "旋转保持正交，产生不了这种形态变化。"))
 
-        g_line = QGroupBox(tr("行级扰动"))
-        f2 = QFormLayout(g_line)
+        self._g_line = QGroupBox(tr("行级扰动"))
+        f2 = QFormLayout(self._g_line)
         self._add(f2, "line_y_sigma", tr("行基线抖动"), 0.0, 200.0, 0.1, " mm")
         self._add(f2, "line_start_sigma", tr("每行首字偏移"), 0.0, 200.0, 0.1, " mm")
         self._add(f2, "line_tilt_sigma", tr("行尾落差"), 0.0, 200.0, 0.1, " mm")
@@ -173,8 +209,8 @@ class PerturbPanel(QWidget):
 
         # 基线起伏：行尺度的随机缓弧 + 中尺度游走（每行形状都不同、
         # 行尾不回到行首高度）。旧的固定周期正弦波一眼就是机器画的。
-        g_sine = QGroupBox(tr("基线起伏"))
-        f3 = QFormLayout(g_sine)
+        self._g_sine = QGroupBox(tr("基线起伏"))
+        f3 = QFormLayout(self._g_sine)
         self._add(f3, "sine_amplitude", tr("游走振幅"), 0.0, 100.0, 0.1, " mm")
         self._spin["sine_amplitude"].setToolTip(
             tr("基线游走的幅度：行整体在垂直方向的漂移量。\n"
@@ -184,8 +220,8 @@ class PerturbPanel(QWidget):
             tr("行内起伏的空间尺度：越大越接近整行一道缓弧，\n"
             "越小则行内多几个缓和的起伏（仍非周期性波浪）。"))
 
-        g_stroke = QGroupBox(tr("笔画级扰动"))
-        f4 = QFormLayout(g_stroke)
+        self._g_stroke = QGroupBox(tr("笔画级扰动"))
+        f4 = QFormLayout(self._g_stroke)
         self._add(f4, "stroke_x_sigma", tr("笔画水平位移"), 0.0, 50.0, 0.01, " mm", 3)
         self._add(f4, "stroke_y_sigma", tr("笔画垂直位移"), 0.0, 50.0, 0.01, " mm", 3)
         self._add(f4, "stroke_theta_sigma", tr("笔画旋转"), 0.0, 30.0, 0.1, " °")
@@ -196,21 +232,36 @@ class PerturbPanel(QWidget):
         self._spin["stroke_trim_mm"].setToolTip(
             tr("每条笔画两端各随机剪掉 0~该值，起收笔长短参差、更接近手写。"))
 
-        # 线条起伏：只作用于图形线条（矢量图/表格线/边框/签名等），
-        # 不作用于文字笔画——弯折文字会让字形变形
-        g_wobble = QGroupBox(tr("线条起伏"))
-        g_wobble.setToolTip(tr("只作用于图形线条（矢量图/表格线/边框/签名等），"
-                            "不影响文字笔画。"))
-        f6 = QFormLayout(g_wobble)
-        self._add(f6, "line_wobble", tr("起伏振幅"), 0.0, 30.0, 0.01, " mm", 3)
-        self._add(f6, "line_wobble_wavelength", tr("起伏波长"), 0.5, 2000.0, 0.5, " mm")
-        self._add(f6, "line_tremor", tr("细微颤抖"), 0.0, 10.0, 0.01, " mm", 3)
+        # 线条手绘：只作用于图形线条（表格线/边框/矢量图/签名等），
+        # 不作用于文字笔画——在混合对象上提供独立档位，不覆盖文字预设。
+        self._g_wobble = QGroupBox(tr("线条手绘（表格 / 图形）"))
+        self._g_wobble.setToolTip(tr("只作用于图形线条（表格线/边框/矢量图/签名等），"
+                                     "不影响文字笔画。"))
+        self._wobble_form = QFormLayout(self._g_wobble)
+        self._wobble_form.setFieldGrowthPolicy(QFormLayout.ExpandingFieldsGrow)
+        self._wobble_form.setRowWrapPolicy(QFormLayout.WrapLongRows)
+        self._line_preset_label = QLabel(tr("线条档位"))
+        self.line_preset_combo = QComboBox()
+        self.line_preset_combo.setSizeAdjustPolicy(
+            QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.line_preset_combo.setMinimumContentsLength(5)
+        for key, label in _LINE_PRESET_ITEMS:
+            self.line_preset_combo.addItem(tr(label), key)
+        self.line_preset_combo.setToolTip(
+            tr("独立调整表格线、边框与图形线条的手绘程度，不改变文字扰动参数。\n"
+               "选「关闭（直尺）」可在保留文字手写感的同时保持表格线笔直。"))
+        self.line_preset_combo.currentIndexChanged.connect(
+            lambda _i: self._apply_line_preset(self.line_preset_combo.currentData()))
+        self._wobble_form.addRow(self._line_preset_label, self.line_preset_combo)
+        self._add(self._wobble_form, "line_wobble", tr("起伏振幅"), 0.0, 30.0, 0.01, " mm", 3)
+        self._add(self._wobble_form, "line_wobble_wavelength", tr("起伏波长"), 0.5, 2000.0, 0.5, " mm")
+        self._add(self._wobble_form, "line_tremor", tr("细微颤抖"), 0.0, 10.0, 0.01, " mm", 3)
         self._spin["line_wobble"].setToolTip(
             tr("整条线偏离理想位置的最大幅度：弓形（整条线微微弯向一侧）、\n"
             "分段换劲（长线一段一段地「瞄—画」）与多尺度噪声的合成；\n"
             "作用于 SVG/TikZ/表格线/边框等图形线条，不影响文字笔画。\n"
             "按绝对毫米给：手画 15mm 直线偏离弦线约 0.2~0.5mm，与字号无关，\n"
-            "预设已按这个量级填好（「手绘线条」预设则按对象尺寸缩放）。"))
+            "可在上方「线条档位」中独立切换，不会覆盖文字扰动预设。"))
         self._spin["line_wobble_wavelength"].setToolTip(
             tr("起伏的尺度：大值 = 长而缓的整体弯弧，小值 = 短而密的波纹；\n"
             "同时决定分段「换劲」的长度（约 0.55 倍）。"))
@@ -218,8 +269,8 @@ class PerturbPanel(QWidget):
             tr("快写时的手部不稳（2~4mm 尺度的小幅波动）：中段运笔快处明显、\n"
             "两端慢处收敛，且成段忽强忽弱；只作用于图形线条。"))
 
-        g_misc = QGroupBox(tr("笔锋与平滑"))
-        f5 = QFormLayout(g_misc)
+        self._g_misc = QGroupBox(tr("笔锋与平滑"))
+        f5 = QFormLayout(self._g_misc)
         self._add(f5, "flare_mm", tr("笔锋长度"), 0.0, 5.0, 0.1, " mm")
         self._add(f5, "smoothing", tr("笔画平滑"), 0.0, 1.0, 0.05, "", 2)
         self._spin["flare_mm"].setToolTip(
@@ -228,71 +279,110 @@ class PerturbPanel(QWidget):
         self._spin["smoothing"].setToolTip(
             tr("对扰动后的笔画做邻点平均的轻微平滑，削弱折线毛刺。"))
 
-        g_out = QGroupBox(tr("输出质量"))
-        f7 = QFormLayout(g_out)
+        self._g_out = QGroupBox(tr("输出质量"))
+        f7 = QFormLayout(self._g_out)
         self._add(f7, "simplify_mm", tr("抽稀容差"), 0.0, 2.0, 0.05, " mm")
         self._spin["simplify_mm"].setToolTip(
             tr("对扰动输出做 Douglas–Peucker 抽稀（与导出抽稀同类），\n"
             "减少微小线段让高速书写更顺滑；0=不抽稀。0.1~0.3 一般够用，\n"
             "过大会明显失真。"))
 
-        if self._vector_only:
-            # 矢量图形（SVG 等）不含字符/行概念：隐藏不适用的文本分组，
-            # 将真正生效的「线条起伏」提到最上方，但保留控件以维持数据往返一致。
-            for unused in (g_char, g_line, g_sine):
-                unused.setParent(body)
-                unused.setVisible(False)
-            if self._columns == 2:
-                cols = QHBoxLayout(body)
-                cols.setContentsMargins(0, 0, 0, 0)
-                cols.setSpacing(8)
-                left, right = QVBoxLayout(), QVBoxLayout()
-                left.addWidget(g_wobble)
-                left.addWidget(g_misc)
-                left.addStretch(1)
-                right.addWidget(g_stroke)
-                right.addWidget(g_out)
-                right.addStretch(1)
-                cols.addLayout(left, 1)
-                cols.addLayout(right, 1)
-            else:
-                vbox = QVBoxLayout(body)
-                vbox.setContentsMargins(0, 0, 0, 0)
-                for g in (g_wobble, g_stroke, g_misc, g_out):
-                    vbox.addWidget(g)
-                vbox.addStretch(1)
-        elif self._columns == 2:
-            # 宽屏对话框双栏布局：避免 600px+ 巨型空心输入框，且一屏浏览全组参数
-            cols = QHBoxLayout(body)
+        self._all_groups = (
+            self._g_char, self._g_line, self._g_sine, self._g_stroke,
+            self._g_wobble, self._g_misc, self._g_out,
+        )
+        if self._columns == 2:
+            cols = QHBoxLayout(self._body)
             cols.setContentsMargins(0, 0, 0, 0)
             cols.setSpacing(8)
-            left, right = QVBoxLayout(), QVBoxLayout()
-            for g in (g_char, g_stroke, g_misc):
-                left.addWidget(g)
-            left.addStretch(1)
-            for g in (g_line, g_sine, g_wobble, g_out):
-                right.addWidget(g)
-            right.addStretch(1)
-            cols.addLayout(left, 1)
-            cols.addLayout(right, 1)
+            self._left_col = QVBoxLayout()
+            self._right_col = QVBoxLayout()
+            cols.addLayout(self._left_col, 1)
+            cols.addLayout(self._right_col, 1)
+            self._single_col = None
         else:
-            vbox = QVBoxLayout(body)
-            vbox.setContentsMargins(0, 0, 0, 0)
-            for g in (g_char, g_line, g_sine, g_stroke, g_wobble, g_misc, g_out):
-                vbox.addWidget(g)
-            vbox.addStretch(1)
+            self._single_col = QVBoxLayout(self._body)
+            self._single_col.setContentsMargins(0, 0, 0, 0)
+            self._left_col = None
+            self._right_col = None
+
+        self._apply_mode_layout()
 
         if self._scrollable:
             scroll = QScrollArea()
             scroll.setWidgetResizable(True)
             scroll.setFrameShape(QFrame.NoFrame)
-            scroll.setWidget(body)
+            scroll.setWidget(self._body)
             outer.addWidget(scroll, 1)
         else:
-            outer.addWidget(body, 1)
+            outer.addWidget(self._body, 1)
         # 与机器控制面板同规格（用户要求各板块观感一致）：
         # 高度取全局 FIELD_HEIGHT、最小宽 80px、按钮最小高 30px
         unify_inputs(self, min_width=80, button_height=30)
+
+    def _clear_layout_items(self, lay: QVBoxLayout) -> None:
+        """从列布局中移除所有项（仅解除排布，不销毁子控件）。"""
+        while lay.count():
+            lay.takeAt(0)
+
+    def _apply_mode_layout(self) -> None:
+        """按当前 ``mode`` 动态排布与显隐分组，保留所有控件状态。"""
+        if self._mode == "text":
+            left_groups = (self._g_char, self._g_stroke, self._g_misc)
+            right_groups = (self._g_line, self._g_sine, self._g_out)
+            single_groups = (
+                self._g_char, self._g_line, self._g_sine,
+                self._g_stroke, self._g_misc, self._g_out,
+            )
+            visible = set(single_groups)
+            show_line_preset = False
+        elif self._mode in ("vector", "strokes"):
+            left_groups = (self._g_wobble, self._g_misc)
+            right_groups = (self._g_stroke, self._g_out)
+            single_groups = (
+                self._g_wobble, self._g_stroke, self._g_misc, self._g_out,
+            )
+            visible = set(single_groups)
+            # 纯矢量模式下顶部「预设」已直接控制线条，隐藏组内重复档位下拉；
+            # strokes 混合模式（含字 PDF/公式/TikZ）保留独立「线条档位」以便字线分离调节。
+            show_line_preset = self._mode == "strokes"
+        else:
+            left_groups = (self._g_char, self._g_wobble, self._g_stroke)
+            right_groups = (self._g_line, self._g_sine, self._g_misc, self._g_out)
+            single_groups = (
+                self._g_char, self._g_line, self._g_sine,
+                self._g_wobble, self._g_stroke, self._g_misc, self._g_out,
+            )
+            visible = set(self._all_groups)
+            show_line_preset = True
+
+        if self._columns == 2:
+            assert self._left_col is not None and self._right_col is not None
+            self._clear_layout_items(self._left_col)
+            self._clear_layout_items(self._right_col)
+            for g in left_groups:
+                self._left_col.addWidget(g)
+            self._left_col.addStretch(1)
+            for g in right_groups:
+                self._right_col.addWidget(g)
+            self._right_col.addStretch(1)
+        else:
+            assert self._single_col is not None
+            self._clear_layout_items(self._single_col)
+            for g in single_groups:
+                self._single_col.addWidget(g)
+            self._single_col.addStretch(1)
+
+        for g in self._all_groups:
+            if g not in visible:
+                g.setParent(self._body)
+            g.setVisible(g in visible)
+
+        if hasattr(self._wobble_form, "setRowVisible"):
+            self._wobble_form.setRowVisible(0, show_line_preset)
+        else:
+            self._line_preset_label.setVisible(show_line_preset)
+            self.line_preset_combo.setVisible(show_line_preset)
 
     def _add(self, form: QFormLayout, field: str, label: str,
              lo: float, hi: float, step: float, suffix: str, decimals: int = 2) -> None:
@@ -311,6 +401,16 @@ class PerturbPanel(QWidget):
         self._spin[field] = sp
 
     # ------------------------------------------------------------- 数据同步
+    def _sync_preset_combos(self, p: PerturbParams) -> None:
+        """按当前参数与模式刷新顶部预设与线条档位下拉框显示。"""
+        idx = self.preset_combo.findData(self._detect_preset(p))
+        if idx >= 0:
+            self.preset_combo.setCurrentIndex(idx)
+        line_key = p.detect_line_preset() if p.enabled else "关闭"
+        lidx = self.line_preset_combo.findData(line_key)
+        if lidx >= 0:
+            self.line_preset_combo.setCurrentIndex(lidx)
+
     def _load(self, p: PerturbParams) -> None:
         self._loading = True
         self.enable_check.setChecked(p.enabled)
@@ -318,9 +418,7 @@ class PerturbPanel(QWidget):
             sp.setValue(getattr(p, field))
         self.intensity_spin.setValue(p.intensity)
         self.intensity_slider.setValue(int(round(p.intensity * 100)))
-        idx = self.preset_combo.findData(self._detect_preset(p))
-        if idx >= 0:
-            self.preset_combo.setCurrentIndex(idx)
+        self._sync_preset_combos(p)
         self._loading = False
         self._update_seed_label()
         self._update_enabled_state()
@@ -342,17 +440,23 @@ class PerturbPanel(QWidget):
         self._on_changed()
 
     def _detect_preset(self, p: PerturbParams) -> str:
-        """根据当前参数值反查匹配的预设名，找不到则返回「自定义」。"""
+        """根据当前参数值与面板模式反查匹配的预设名，找不到则返回「自定义」。"""
         if not p.enabled:
             return "关闭"
         size = self._size_hint
-        for name in ("轻微", "自然", "强烈", "手绘线条"):
+        if self._mode == "text":
+            check_fields = [f for f in self._spin if f not in _LINE_FIELDS]
+        elif self._mode in ("vector", "strokes"):
+            check_fields = [f for f in self._spin if f not in _TEXT_ONLY_FIELDS]
+        else:
+            check_fields = list(self._spin)
+        for name in ("轻微", "自然", "强烈"):
             factory = PRESETS.get(name)
             if factory is None:
                 continue
             ref = factory(size)
             if all(abs(getattr(p, f) - getattr(ref, f)) < 1e-6
-                   for f in self._spin):
+                   for f in check_fields):
                 return name
         return "自定义"
 
@@ -368,13 +472,10 @@ class PerturbPanel(QWidget):
         if self._loading:
             return
         self._params = self._collect()
-        # 手动改动参数后切换到「自定义」
-        if self.preset_combo.currentData() != "自定义":
-            self._loading = True
-            idx = self.preset_combo.findData("自定义")
-            if idx >= 0:
-                self.preset_combo.setCurrentIndex(idx)
-            self._loading = False
+        # 手动改动参数后同步刷新顶部预设与线条档位显示
+        self._loading = True
+        self._sync_preset_combos(self._params)
+        self._loading = False
         self._update_enabled_state()
         self._debounce.start()      # 防抖：停顿后统一应用（flush 可立即落盘）
 
@@ -389,6 +490,18 @@ class PerturbPanel(QWidget):
         else:
             self._params = factory(self._size_hint)
             self._params.seed = old_seed   # 保留当前种子，避免预设切换后效果跳变
+        self._load(self._params)
+        self.paramsChanged.emit()
+
+    def _apply_line_preset(self, name: str) -> None:
+        """仅更新图形/表格线条手绘档位，不改动文字扰动参数。"""
+        if self._loading or name == "自定义" or name not in LINE_PRESETS:
+            return
+        self._params = self._collect()
+        self._params.apply_line_preset(name)
+        # 未启用扰动时直接选非关闭的线条档位：自动开启总开关，实现「仅线条手绘」
+        if name != "关闭" and not self._params.enabled:
+            self._params.enabled = True
         self._load(self._params)
         self.paramsChanged.emit()
 
@@ -417,6 +530,22 @@ class PerturbPanel(QWidget):
 
     def set_size_hint(self, size_mm: float) -> None:
         self._size_hint = size_mm
+        # 字号提示更新后重算预设反查显示，避免切换对象时错显为「自定义」
+        self._loading = True
+        self._sync_preset_combos(self._params)
+        self._loading = False
+
+    def set_mode(self, mode: str) -> None:
+        """动态切换面板展示模式（``'text'`` / ``'vector'`` / ``'all'``）。"""
+        target = mode if mode in _VALID_MODES else "all"
+        if target == self._mode:
+            return
+        self._mode = target
+        self._vector_only = target == "vector"
+        self._apply_mode_layout()
+        self._loading = True
+        self._sync_preset_combos(self._params)
+        self._loading = False
 
     def set_params(self, p: PerturbParams) -> None:
         self._params = p.clone()
@@ -424,16 +553,17 @@ class PerturbPanel(QWidget):
 
 
 class PerturbDialog(QDialog):
-    """独立的扰动参数对话框（用于矢量/静态对象，非文本）。"""
+    """独立的扰动参数对话框（用于矢量/富内容/静态对象，非纯文本）。"""
 
     def __init__(self, params: PerturbParams, title: str | None = None,
                  size_hint: float = 10.0, parent: Optional[QWidget] = None,
-                 vector_only: bool = False) -> None:
+                 vector_only: bool = False,
+                 mode: Optional[str] = None) -> None:
         super().__init__(parent)
         self.setWindowTitle(tr(title) if title else tr("手写扰动"))
         root = QVBoxLayout(self)
         self.panel = PerturbPanel(params=params, size_hint=size_hint,
-                                  columns=2, vector_only=vector_only)
+                                  columns=2, vector_only=vector_only, mode=mode)
         root.addWidget(self.panel, 1)
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         buttons.accepted.connect(self.accept)

@@ -39,7 +39,7 @@ def pixel_size(page, dpi: float) -> tuple[int, int]:
 
 
 class ExportOptionsDialog(QDialog):
-    """导出选项：PNG 选分辨率，两种格式都可选透明背景。"""
+    """导出选项：PNG 选分辨率，PNG/SVG/PDF 可选透明背景，DXF 显示尺寸确认。"""
 
     def __init__(self, page, dpi: int = 300, fmt: str = "png",
                  transparent: bool = False, parent=None) -> None:
@@ -47,7 +47,13 @@ class ExportOptionsDialog(QDialog):
         self._page = page
         self._fmt = fmt
         is_png = fmt == "png"
-        self.setWindowTitle(tr('导出为 PNG') if is_png else tr('导出为 SVG'))
+        titles = {
+            "png": tr("导出为 PNG"),
+            "svg": tr("导出为 SVG"),
+            "pdf": tr("导出为 PDF"),
+            "dxf": tr("导出为 DXF"),
+        }
+        self.setWindowTitle(titles.get(fmt, tr("导出为 SVG")))
         self.setMinimumWidth(460)
 
         root = QVBoxLayout(self)
@@ -80,7 +86,9 @@ class ExportOptionsDialog(QDialog):
         root.addWidget(self._size_label)
 
         self.transparent_check = QCheckBox(tr("透明背景（不输出白色底色）"), self)
-        self.transparent_check.setChecked(bool(transparent))
+        self.transparent_check.setChecked(bool(transparent) if fmt != "dxf" else False)
+        if fmt == "dxf":
+            self.transparent_check.setVisible(False)
         root.addWidget(self.transparent_check)
 
         buttons = QDialogButtonBox(
@@ -111,8 +119,15 @@ class ExportOptionsDialog(QDialog):
     def _refresh(self) -> None:
         if self._fmt != "png":
             set_role(self._size_label, "muted")
-            self._size_label.setText(
-                trf('输出尺寸：{v0:g} × {v1:g} mm（矢量图，1 单位 = 1 mm）', v0=self._page.width, v1=self._page.height))
+            if self._fmt == "pdf":
+                self._size_label.setText(
+                    trf('输出尺寸：{v0:g} × {v1:g} mm（PDF 矢量文档，1:1 物理尺寸）', v0=self._page.width, v1=self._page.height))
+            elif self._fmt == "dxf":
+                self._size_label.setText(
+                    trf('输出尺寸：{v0:g} × {v1:g} mm（CAD DXF，1 单位 = 1 mm）', v0=self._page.width, v1=self._page.height))
+            else:
+                self._size_label.setText(
+                    trf('输出尺寸：{v0:g} × {v1:g} mm（矢量图，1 单位 = 1 mm）', v0=self._page.width, v1=self._page.height))
             return
         cur = self.dpi()
         for v, btn in self._dpi_buttons.items():

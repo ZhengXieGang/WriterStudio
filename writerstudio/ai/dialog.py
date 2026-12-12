@@ -33,11 +33,8 @@ _CONFIG_TEMPLATE = """\
 """
 
 _CONFIG_NOTE = (
-    "配置加入 AI 应用的 MCP 设置（如 Claude Desktop 的 claude_desktop_config.json）"
-    "后重启该应用即可连接。command 因安装方式而异：Windows 发行版用 "
-    "WriterStudioMCP.exe；Linux AppImage 用其文件路径（args 前加 \"--mcp\"）；"
-    "macOS 用 app 包内的 WriterStudioMCP；源码运行用 "
-    "python -m writerstudio.ai.bridge。服务仅监听本机，AI 改动可在软件里撤销。"
+    "粘贴到 AI 客户端的 MCP 配置并重启生效；按安装方式将 command 改为对应的桥接可执行文件。"
+    "仅监听本机，改动可撤销。"
 )
 
 
@@ -82,7 +79,7 @@ class AiServiceDialog(QDialog):
         row.addWidget(apply_btn)
         layout.addLayout(row)
 
-        layout.addWidget(QLabel(tr("AI 客户端配置（复制到 Claude Desktop 等）："), self))
+        layout.addWidget(QLabel(tr("MCP 客户端配置："), self))
         self._config = QTextEdit(self)
         self._config.setReadOnly(True)
         self._config.setMinimumHeight(170)

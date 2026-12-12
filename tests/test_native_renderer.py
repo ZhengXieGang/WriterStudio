@@ -67,7 +67,7 @@ def _view(doc: Document, w: int = 800, h: int = 600) -> CanvasView:
 
 def test_native_library_loaded_and_abi():
     assert native_mod.is_available() is True
-    assert native_mod.abi_version() == 3
+    assert native_mod.abi_version() == 4
 
 
 def test_canvas_renders_strokes_without_thumbnail_cache(qapp):

@@ -14,7 +14,7 @@ if TYPE_CHECKING:
     from PySide6.QtCore import QRectF
     from PySide6.QtGui import QImage
 
-_EXPECTED_ABI = 3
+_EXPECTED_ABI = 4
 
 
 def _platform_lib_names() -> tuple[str, ...]:
@@ -265,6 +265,72 @@ def _load_library():
 
             lib.ws_stroke_json_free.argtypes = (ctypes.c_void_p,)
             lib.ws_stroke_json_free.restype = None
+
+            lib.ws_vec_out_view.argtypes = (
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_void_p),
+                ctypes.POINTER(ctypes.c_size_t),
+                ctypes.POINTER(ctypes.c_void_p),
+                ctypes.POINTER(ctypes.c_size_t),
+                ctypes.POINTER(ctypes.c_void_p),
+                ctypes.POINTER(ctypes.c_void_p),
+                ctypes.POINTER(ctypes.c_void_p),
+                ctypes.POINTER(ctypes.c_size_t),
+            )
+            lib.ws_vec_out_view.restype = ctypes.c_int32
+
+            lib.ws_vec_out_free.argtypes = (ctypes.c_void_p,)
+            lib.ws_vec_out_free.restype = None
+
+            lib.ws_pdf_optimize_strokes.argtypes = (
+                ctypes.c_void_p,
+                ctypes.c_size_t,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_size_t,
+                ctypes.c_double,
+                ctypes.c_double,
+            )
+            lib.ws_pdf_optimize_strokes.restype = ctypes.c_void_p
+
+            lib.ws_pdf_interpret_stream.argtypes = (
+                ctypes.c_void_p,
+                ctypes.c_size_t,
+                ctypes.c_void_p,
+                ctypes.c_size_t,
+                ctypes.c_int32,
+                ctypes.c_double,
+                ctypes.c_double,
+                ctypes.c_uint8,
+                ctypes.c_void_p,
+                ctypes.c_uint8,
+                ctypes.c_double,
+                ctypes.c_double,
+            )
+            lib.ws_pdf_interpret_stream.restype = ctypes.c_void_p
+
+            lib.ws_svg_parse.argtypes = (
+                ctypes.c_void_p,
+                ctypes.c_size_t,
+                ctypes.c_double,
+            )
+            lib.ws_svg_parse.restype = ctypes.c_void_p
+
+            lib.ws_dxf_parse.argtypes = (
+                ctypes.c_void_p,
+                ctypes.c_size_t,
+                ctypes.c_double,
+                ctypes.c_double,
+                ctypes.c_void_p,
+                ctypes.c_size_t,
+                ctypes.c_void_p,
+                ctypes.c_size_t,
+            )
+            lib.ws_dxf_parse.restype = ctypes.c_void_p
+
+            lib.ws_dxf_inspect.argtypes = (ctypes.c_void_p, ctypes.c_size_t)
+            lib.ws_dxf_inspect.restype = ctypes.c_void_p
             return lib
         except OSError:
             continue
@@ -1031,3 +1097,219 @@ def parse_stroke_json_native(
         return chars, glyph_start, stroke_start, pts, float(asc.value), float(desc.value)
     finally:
         _LIB.ws_stroke_json_free(handle)
+
+
+def _unpack_vec_out(handle: int) -> Optional[tuple[list, dict]]:
+    """将 Rust `VecStrokeOut` 句柄解包为 `(Stroke 列表, 元信息字典)` 并自动释放句柄。"""
+    from ..core.strokes import ROLE_GLYPH, ROLE_STRUCTURE, Stroke
+
+    try:
+        pts_ptr = ctypes.c_void_p()
+        n_pts_len = ctypes.c_size_t()
+        lens_ptr = ctypes.c_void_p()
+        n_strokes = ctypes.c_size_t()
+        closed_ptr = ctypes.c_void_p()
+        roles_ptr = ctypes.c_void_p()
+        meta_ptr = ctypes.c_void_p()
+        meta_len = ctypes.c_size_t()
+        rc = int(
+            _LIB.ws_vec_out_view(
+                handle,
+                ctypes.byref(pts_ptr),
+                ctypes.byref(n_pts_len),
+                ctypes.byref(lens_ptr),
+                ctypes.byref(n_strokes),
+                ctypes.byref(closed_ptr),
+                ctypes.byref(roles_ptr),
+                ctypes.byref(meta_ptr),
+                ctypes.byref(meta_len),
+            )
+        )
+        if rc != 0:
+            return None
+
+        meta_bytes = (
+            ctypes.string_at(meta_ptr.value, int(meta_len.value))
+            if meta_len.value
+            else b"{}"
+        )
+        meta = json.loads(meta_bytes.decode("utf-8"))
+
+        ns = int(n_strokes.value)
+        npts = int(n_pts_len.value)
+        if ns == 0 or npts == 0:
+            return [], meta
+
+        pts_arr = array.array("d")
+        pts_arr.frombytes(ctypes.string_at(pts_ptr.value, npts * 8))
+        pairs = list(zip(pts_arr[0::2], pts_arr[1::2]))
+
+        lens_arr = array.array("I")
+        lens_arr.frombytes(ctypes.string_at(lens_ptr.value, ns * 4))
+        closed_raw = ctypes.string_at(closed_ptr.value, ns)
+        roles_raw = ctypes.string_at(roles_ptr.value, ns)
+
+        strokes: list[Stroke] = []
+        append = strokes.append
+        cursor = 0
+        for i in range(ns):
+            ln = lens_arr[i]
+            end = cursor + ln
+            role = ROLE_GLYPH if roles_raw[i] == 1 else ROLE_STRUCTURE
+            append(Stroke(pairs[cursor:end], bool(closed_raw[i]), role))
+            cursor = end
+        return strokes, meta
+    finally:
+        _LIB.ws_vec_out_free(handle)
+
+
+def optimize_pdf_strokes_native(
+    strokes: Sequence,
+    tol_mm: float = 0.02,
+    simplify_eps_mm: float = 0.03,
+) -> Optional[list]:
+    """使用 Rust 原生执行 PDF 矢量合理化（三角网格消边、共线去重与端点拼接）。"""
+    if not is_available():
+        return None
+    from ..core.strokes import ROLE_GLYPH
+
+    if not strokes:
+        return []
+
+    lens = array.array("I")
+    closed = bytearray()
+    roles = bytearray()
+    pts_iter = []
+    total_pts = 0
+    for s in strokes:
+        pts = s.points
+        n = len(pts)
+        if n == 0:
+            continue
+        lens.append(n)
+        closed.append(1 if s.closed else 0)
+        roles.append(1 if s.role == ROLE_GLYPH else 0)
+        pts_iter.append(pts)
+        total_pts += n
+
+    ns = len(lens)
+    if ns == 0 or total_pts == 0:
+        return []
+
+    flat = array.array(
+        "d", itertools.chain.from_iterable(itertools.chain.from_iterable(pts_iter))
+    )
+    closed_buf = (ctypes.c_uint8 * ns).from_buffer(closed)
+    roles_buf = (ctypes.c_uint8 * ns).from_buffer(roles)
+    handle = _LIB.ws_pdf_optimize_strokes(
+        _array_addr(flat),
+        total_pts,
+        _array_addr(lens),
+        ctypes.addressof(closed_buf),
+        ctypes.addressof(roles_buf),
+        ns,
+        float(tol_mm),
+        float(simplify_eps_mm),
+    )
+    if not handle:
+        return None
+    res = _unpack_vec_out(handle)
+    return res[0] if res is not None else None
+
+
+def interpret_pdf_stream_native(
+    stream: bytes,
+    xobj_blob: bytes = b"",
+    *,
+    rotate_deg: int = 0,
+    tolerance_pt: float = 0.3,
+    target_width_mm: Optional[float] = None,
+    extra_bbox: Optional[tuple[float, float, float, float]] = None,
+    optimize: bool = True,
+    opt_tol_mm: float = 0.02,
+    opt_simplify_eps_mm: float = 0.03,
+) -> Optional[tuple[list, dict]]:
+    """使用 Rust 原生解释 PDF 内容流并同步完成缩放与矢量优化。"""
+    if not is_available():
+        return None
+    s_buf = ctypes.create_string_buffer(stream, len(stream)) if stream else None
+    x_buf = ctypes.create_string_buffer(xobj_blob, len(xobj_blob)) if xobj_blob else None
+    has_eb = 1 if extra_bbox is not None else 0
+    eb_arr = (ctypes.c_double * 4)(*(extra_bbox if extra_bbox is not None else (0.0, 0.0, 0.0, 0.0)))
+    handle = _LIB.ws_pdf_interpret_stream(
+        ctypes.addressof(s_buf) if s_buf is not None else 0,
+        len(stream),
+        ctypes.addressof(x_buf) if x_buf is not None else 0,
+        len(xobj_blob),
+        int(rotate_deg),
+        float(tolerance_pt),
+        float(target_width_mm or 0.0),
+        has_eb,
+        ctypes.addressof(eb_arr),
+        1 if optimize else 0,
+        float(opt_tol_mm),
+        float(opt_simplify_eps_mm),
+    )
+    if not handle:
+        return None
+    return _unpack_vec_out(handle)
+
+
+def parse_svg_native(raw_bytes: bytes, tolerance: float = 0.1) -> Optional[tuple[list, list[str]]]:
+    """使用 Rust 原生解析 SVG 字节流，返回 `(原始笔画, warnings)`；不支持复杂 CSS 时返回 None。"""
+    if not is_available() or not raw_bytes:
+        return None
+    buf = ctypes.create_string_buffer(raw_bytes, len(raw_bytes))
+    handle = _LIB.ws_svg_parse(ctypes.addressof(buf), len(raw_bytes), float(tolerance))
+    if not handle:
+        return None
+    res = _unpack_vec_out(handle)
+    if res is None:
+        return None
+    strokes, meta = res
+    return strokes, list(meta.get("warnings") or [])
+
+
+def inspect_dxf_native(utf8_bytes: bytes) -> Optional[dict]:
+    """使用 Rust 原生探测 ASCII DXF 图层与单位信息。"""
+    if not is_available() or not utf8_bytes:
+        return None
+    buf = ctypes.create_string_buffer(utf8_bytes, len(utf8_bytes))
+    handle = _LIB.ws_dxf_inspect(ctypes.addressof(buf), len(utf8_bytes))
+    if not handle:
+        return None
+    res = _unpack_vec_out(handle)
+    if res is None:
+        return None
+    return res[1]
+
+
+def parse_dxf_native(
+    utf8_bytes: bytes,
+    target_width_mm: Optional[float] = None,
+    tolerance: float = 0.1,
+    unit_override: Optional[str] = None,
+    layers: Optional[Sequence[str]] = None,
+) -> Optional[tuple[list, dict]]:
+    """使用 Rust 原生解析 ASCII DXF 并归一化到 mm。"""
+    if not is_available() or not utf8_bytes:
+        return None
+    buf = ctypes.create_string_buffer(utf8_bytes, len(utf8_bytes))
+    u_bytes = (unit_override or "").encode("utf-8")
+    u_buf = ctypes.create_string_buffer(u_bytes, len(u_bytes)) if u_bytes else None
+    l_str = "\n".join(str(x).strip() for x in (layers or ()) if str(x).strip())
+    l_bytes = l_str.encode("utf-8")
+    l_buf = ctypes.create_string_buffer(l_bytes, len(l_bytes)) if l_bytes else None
+    handle = _LIB.ws_dxf_parse(
+        ctypes.addressof(buf),
+        len(utf8_bytes),
+        float(target_width_mm or 0.0),
+        float(tolerance),
+        ctypes.addressof(u_buf) if u_buf is not None else 0,
+        len(u_bytes),
+        ctypes.addressof(l_buf) if l_buf is not None else 0,
+        len(l_bytes),
+    )
+    if not handle:
+        return None
+    return _unpack_vec_out(handle)

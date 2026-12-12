@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 from typing import Optional
 
-from PySide6.QtCore import QSettings, QTimer, Signal
+from PySide6.QtCore import QSettings, QSize, QTimer, Signal
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import (
     QButtonGroup,
@@ -28,6 +28,7 @@ from PySide6.QtWidgets import (
     QScrollArea,
     QSizePolicy,
     QSpinBox,
+    QStackedWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -58,6 +59,27 @@ from .style import FIELD_HEIGHT, MarqueeLabel, set_role, spin, unify_inputs
 _BAUD_RATES = [115200, 250000, 57600, 38400, 19200, 9600]
 
 
+class _AdaptiveStackedWidget(QStackedWidget):
+    """按当前激活页计算高度的堆叠容器。
+
+    标准 ``QStackedWidget`` 的 ``sizeHint`` 取所有子页的最大高度，导致切到矮卡片
+    （如「坐标轴」）时滚动区下方仍拖出最高卡片（「抬落笔」）的空白区域。
+    这里仅以当前可见页的尺寸为准，并在切页时刷新布局几何。
+    """
+
+    def sizeHint(self) -> QSize:
+        cur = self.currentWidget()
+        return cur.sizeHint() if cur is not None else super().sizeHint()
+
+    def minimumSizeHint(self) -> QSize:
+        cur = self.currentWidget()
+        return cur.minimumSizeHint() if cur is not None else super().minimumSizeHint()
+
+    def setCurrentIndex(self, index: int) -> None:
+        super().setCurrentIndex(index)
+        self.updateGeometry()
+
+
 class MachinePanel(QWidget):
     """GRBL 机器控制面板。"""
 
@@ -76,13 +98,18 @@ class MachinePanel(QWidget):
     removeStartMarkerRequested = Signal()  # 移除已设置的手动起点标记
     movePenRequested = Signal()            # 把笔头移动到标记起点
     startPointChanged = Signal()           # 写字起点（标记/校准）发生变化
+    startPointEdited = Signal()            # 用户手动输入写字起点
     axisOptionsChanged = Signal()          # 坐标轴对调/反转发生变化
     # 串口读线程 → GUI 线程的事件桥：link 回调发生在后台线程，
     # Qt 控件只能在本信号（自动排队连接）的槽里安全操作
     linkEventReceived = Signal(object)
 
-    #: 单次「落笔测试」默认下压保持时长（毫秒），到期后自动抬回
-    PEN_TEST_HOLD_MS = 1500
+    #: 「落笔停留」安全超时上限（毫秒）：下压保持至手动点「抬笔」，超限自动抬回防忘抬
+    PEN_DWELL_SAFETY_MS = 60_000
+    #: 激光预览模式下的安全出光上限（毫秒）：防止定点持续出光造成灼痕或安全风险
+    PEN_LASER_SAFETY_MS = 5_000
+    #: 向后兼容别名（单测与外部调用可通过覆写此属性缩短默认超时）
+    PEN_TEST_HOLD_MS = PEN_DWELL_SAFETY_MS
 
     def __init__(self, link: Optional[GrblLink] = None,
                  parent: Optional[QWidget] = None,
@@ -98,6 +125,9 @@ class MachinePanel(QWidget):
         self._pause_started: Optional[float] = None
         self._paused_total: float = 0.0
         self._pen_test_cfg: Optional[GCodeConfig] = None
+        self._pen_dwell_active: bool = False
+        self._last_pen_mode: str = self.config.pen_mode
+        self._applying_config: bool = False
         self._checkpoint_path: Optional[Path] = checkpoint_path
         self._persist_checkpoint: bool = bool(persist_checkpoint)
         self._saved_checkpoint: Optional[JobCheckpoint] = None
@@ -140,6 +170,41 @@ class MachinePanel(QWidget):
         self._tab_group.idClicked.connect(self._switch_tab)
         outer.addWidget(seg_wrap)
 
+        # ---- 顶部固定二级卡片标签栏（位于 QScrollArea 外，切换卡片不随内容滚走） ----
+        def _make_card_bar(labels: list[str], on_click):
+            bar = QWidget()
+            lay = QHBoxLayout(bar)
+            lay.setContentsMargins(4, 0, 4, 2)
+            lay.setSpacing(3)
+            grp = QButtonGroup(self)
+            grp.setExclusive(True)
+            btns: list[QPushButton] = []
+            for idx, txt in enumerate(labels):
+                b = QPushButton(txt)
+                b.setCheckable(True)
+                b.setProperty("wsSegment", True)
+                grp.addButton(b, idx)
+                lay.addWidget(b, 1)
+                btns.append(b)
+            btns[0].setChecked(True)
+            grp.idClicked.connect(on_click)
+            return bar, grp, btns
+
+        self._ctrl_card_bar, self._ctrl_card_group, self._ctrl_card_btns = (
+            _make_card_bar(
+                [tr("连接 / 状态"), tr("手动移动"), tr("起点校准")],
+                self.switch_control_card,
+            )
+        )
+        self._cfg_card_bar, self._cfg_card_group, self._cfg_card_btns = (
+            _make_card_bar(
+                [tr("抬落笔"), tr("坐标轴"), tr("书写"), tr("读取"), tr("笔寿命")],
+                self.switch_config_card,
+            )
+        )
+        outer.addWidget(self._ctrl_card_bar)
+        outer.addWidget(self._cfg_card_bar)
+
         # ---- 中间单滚动区 ----
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
@@ -153,11 +218,15 @@ class MachinePanel(QWidget):
         ctrl_root = QVBoxLayout(self._page_control)
         ctrl_root.setContentsMargins(0, 0, 0, 0)
         ctrl_root.setSpacing(6)
+        self._ctrl_stack = _AdaptiveStackedWidget()
+        ctrl_root.addWidget(self._ctrl_stack)
 
         self._page_config = QWidget()
         cfg_root = QVBoxLayout(self._page_config)
         cfg_root.setContentsMargins(0, 0, 0, 0)
         cfg_root.setSpacing(6)
+        self._cfg_stack = _AdaptiveStackedWidget()
+        cfg_root.addWidget(self._cfg_stack)
 
         body_lay.addWidget(self._page_control)
         body_lay.addWidget(self._page_config)
@@ -165,7 +234,13 @@ class MachinePanel(QWidget):
         scroll.setWidget(body)
         outer.addWidget(scroll, 1)
 
-        # ======================== 控制页（高频操作） ========================
+        # ======================== 控制页（高频操作：3 张分页卡片） ========================
+        # 卡片 0：连接 + 状态合并一页，方便连接后直接看实时位置与固件参数
+        ctrl_card_conn = QWidget()
+        ctrl_conn_lay = QVBoxLayout(ctrl_card_conn)
+        ctrl_conn_lay.setContentsMargins(0, 0, 0, 0)
+        ctrl_conn_lay.setSpacing(6)
+
         # ---- 连接 ----
         conn = QGroupBox(tr("连接"))
         cf = QFormLayout(conn)
@@ -212,13 +287,13 @@ class MachinePanel(QWidget):
         cf.addRow(self.connect_btn)
         btns = QHBoxLayout()
         self.home_btn = QPushButton(tr("回零"))
-        self.home_btn.clicked.connect(lambda: self._guarded(self.link.home))
+        self.home_btn.clicked.connect(self._home)
         self.unlock_btn = QPushButton(tr("解锁"))
         self.unlock_btn.clicked.connect(lambda: self._guarded(self.link.unlock))
         btns.addWidget(self.home_btn)
         btns.addWidget(self.unlock_btn)
         cf.addRow(btns)
-        ctrl_root.addWidget(conn)
+        ctrl_conn_lay.addWidget(conn)
 
         # ---- 状态 ----
         st = QGroupBox(tr("状态"))
@@ -241,13 +316,15 @@ class MachinePanel(QWidget):
             lbl = QLabel(title)
             field.attach_buddy(lbl)
             sf.addRow(lbl, field)
-        ctrl_root.addWidget(st)
+        ctrl_conn_lay.addWidget(st)
+        self._ctrl_stack.addWidget(ctrl_card_conn)
 
-        # ---- Jog ----
+        # ---- 卡片 1：Jog（手动移动 + 落笔停留/抬笔） ----
         jog = QGroupBox(tr("手动控制 (Jog)"))
         jogv = QVBoxLayout(jog)
         # 步长/速度各占一行（竖排），避免和方向键挤在一行而撑宽整个面板
         jf = QFormLayout()
+        jf.setContentsMargins(0, 0, 0, 0)
         self.jog_step = QDoubleSpinBox()
         self.jog_step.setRange(0.1, 100.0)
         self.jog_step.setValue(10.0)
@@ -259,7 +336,11 @@ class MachinePanel(QWidget):
         self.jog_feed.setToolTip(tr("点动速度（mm/min）"))
         jf.addRow(tr("步长"), self.jog_step)
         jf.addRow(tr("速度"), self.jog_feed)
-        jogv.addLayout(jf)
+        jog_fields = QWidget(jog)
+        jog_fields.setLayout(jf)
+        jog_fields.setSizePolicy(QSizePolicy.Policy.Preferred,
+                                 QSizePolicy.Policy.Fixed)
+        jogv.addWidget(jog_fields)
 
         pad = QGridLayout()
         pad.setContentsMargins(0, 0, 0, 0)
@@ -267,6 +348,8 @@ class MachinePanel(QWidget):
 
         def mk(label, dx, dy):
             b = QPushButton(label)
+            b.setSizePolicy(QSizePolicy.Policy.Expanding,
+                            QSizePolicy.Policy.Fixed)
             b.clicked.connect(lambda: self._jog(dx, dy))
             self._jog_buttons.append(b)
             return b
@@ -277,33 +360,56 @@ class MachinePanel(QWidget):
         pad.addWidget(mk("Y−", 0, -1), 2, 1)
         for c in range(3):
             pad.setColumnStretch(c, 1)
-        jogv.addLayout(pad)
-        # 单次抬/落笔测试按钮：归入手动控制区，标定落笔深度时直接验证，不必发整页作业
+        jog_pad = QWidget(jog)
+        jog_pad.setLayout(pad)
+        jog_pad.setSizePolicy(QSizePolicy.Policy.Expanding,
+                              QSizePolicy.Policy.Fixed)
+        jog_pad.setFixedHeight(138)
+        jogv.addWidget(jog_pad)
+        # 落笔停留 / 抬笔按钮：归入手动控制区，下压保持以便标定笔尖高度与墨迹，
+        # 手动点「抬笔」结束；内置安全上限防忘抬（点动/回零/断连前也会自动先抬笔）。
         pen_test_row = QHBoxLayout()
-        self.pen_test_btn = QPushButton(tr("落笔测试"))
+        self.pen_test_btn = QPushButton(tr("落笔停留"))
         self.pen_test_btn.setToolTip(
-            tr("按当前参数落笔并停留约 1.5 秒后自动抬回（用于标定落笔深度；\n"
-            "激光模式仅以预览功率短时出光）。"))
+            tr("按当前参数下压笔头并保持停留，方便调整笔夹高度与观察落笔位置；\n"
+            "完成后请手动点「抬笔」（60 秒无操作自动抬回；激光预览最长 5 秒）。"))
         self.pen_test_btn.clicked.connect(lambda: self.pen_test())
         self.pen_up_btn = QPushButton(tr("抬笔"))
         self.pen_up_btn.setToolTip(
-            tr("按当前抬笔参数立即抬起笔头（并取消未完成的落笔测试）。"))
+            tr("按当前抬笔参数立即抬起笔头（并结束落笔停留）。"))
         self.pen_up_btn.clicked.connect(lambda: self.pen_up_now())
         pen_test_row.addWidget(self.pen_test_btn)
         pen_test_row.addWidget(self.pen_up_btn)
         jogv.addLayout(pen_test_row)
-        ctrl_root.addWidget(jog)
+        jogv.addStretch(1)
+        self._ctrl_stack.addWidget(jog)
 
-        # ---- 写字起点 ----
+        # ---- 卡片 2：写字起点 ----
         sp = QGroupBox(tr("写字起点"))
         spv = QVBoxLayout(sp)
 
-        # 置顶单行状态摘要：一眼看清「未设置 / 已标记 / 已校准」与 X/Y 坐标
+        # 状态与坐标分开显示，坐标可直接修改。
         self.start_summary = MarqueeLabel(tr("未设置"))
         spv.addWidget(self.start_summary)
 
+        start_coords = QHBoxLayout()
+        start_coords.setContentsMargins(0, 0, 0, 0)
+        start_coords.setSpacing(4)
+        self.start_x_spin = QDoubleSpinBox()
+        self.start_y_spin = QDoubleSpinBox()
+        for label, field in (("X", self.start_x_spin), ("Y", self.start_y_spin)):
+            field.setRange(-100000.0, 100000.0)
+            field.setDecimals(2)
+            field.setSingleStep(1.0)
+            field.setSuffix(" mm")
+            field.setToolTip(tr("机器坐标（mm）"))
+            field.valueChanged.connect(self._on_start_coordinate_changed)
+            start_coords.addWidget(QLabel(label))
+            start_coords.addWidget(field, 1)
+        spv.addLayout(start_coords)
+
         self.read_pos_start_btn = QPushButton(tr("读取当前笔位作为起点"))
-        self.read_pos_start_btn.setMinimumHeight(30)
+        self.read_pos_start_btn.setMinimumHeight(26)
         self.read_pos_start_btn.setToolTip(
             tr("读取机器笔头当前坐标作为写字起点（需已连接）。\n"
             "会把红色标记移到笔位，并将「内容包围盒左下角」直接对齐到此处；\n"
@@ -312,7 +418,7 @@ class MachinePanel(QWidget):
         spv.addWidget(self.read_pos_start_btn)
 
         self.register_pen_btn = QPushButton(tr("以当前笔位校准标记"))
-        self.register_pen_btn.setMinimumHeight(30)
+        self.register_pen_btn.setMinimumHeight(26)
         self.register_pen_btn.setToolTip(
             tr("标记不动，用笔来标定：先用「手动标记起点」把红色标记放到画布上\n"
             "任意参考点（如表格框角），再把笔移到纸上同一点并点此按钮。\n"
@@ -321,7 +427,7 @@ class MachinePanel(QWidget):
         spv.addWidget(self.register_pen_btn)
 
         self.mark_start_btn = QPushButton(tr("手动标记起点"))
-        self.mark_start_btn.setMinimumHeight(30)
+        self.mark_start_btn.setMinimumHeight(26)
         self.mark_start_btn.setToolTip(
             tr("在画布上单击一点作为写字起点；之后也可直接拖动画布上的标记微调。\n"
             "已设置标记后，此按钮变为「移除手动标记点」。"))
@@ -334,9 +440,9 @@ class MachinePanel(QWidget):
         self.move_pen_btn.setToolTip(tr("抬笔后把笔头移动到标记的起点位置"))
         self.move_pen_btn.clicked.connect(self.movePenRequested.emit)
         spv.addWidget(self.move_pen_btn)
-        ctrl_root.addWidget(sp)
+        self._ctrl_stack.addWidget(sp)
 
-        # ======================== 参数页（低频配置） ========================
+        # ======================== 参数页（低频配置：5 张分页卡片） ========================
         # ---- 参数读取模式 ----
         param_box = QGroupBox(tr("参数读取"))
         param_lay = QVBoxLayout(param_box)
@@ -362,7 +468,6 @@ class MachinePanel(QWidget):
         self.load_file_params_btn.clicked.connect(
             self.loadFileParamsRequested.emit)
         param_lay.addWidget(self.load_file_params_btn)
-        cfg_root.addWidget(param_box)
 
         # ---- 抬落笔设置 ----
         pen = QGroupBox(tr("抬落笔"))
@@ -448,7 +553,6 @@ class MachinePanel(QWidget):
         self.custom_end_edit.setPlaceholderText(tr("如：M5"))
         pf.addRow(tr("开始前代码"), self.custom_start_edit)
         pf.addRow(tr("结束后代码"), self.custom_end_edit)
-        cfg_root.addWidget(pen)
 
         # ---- 坐标轴（对调/反转：适配机器原点朝向与导轨方向不同的机型）----
         ax = QGroupBox(tr("坐标轴"))
@@ -468,7 +572,6 @@ class MachinePanel(QWidget):
         self.invert_y_check.toggled.connect(self._on_axis_changed)
         axv.addWidget(self.invert_x_check)
         axv.addWidget(self.invert_y_check)
-        cfg_root.addWidget(ax)
 
         # ---- 书写选项 ----
         job_opts = QGroupBox(tr("书写选项"))
@@ -509,7 +612,6 @@ class MachinePanel(QWidget):
             "书写速度快时线条发抖可试 0.1~0.3；0.5 以上会明显失真。"))
         job_form.addRow(tr("笔画抽稀"), self.simplify_spin)
         jof.addLayout(job_form)
-        cfg_root.addWidget(job_opts)
 
         # ---- 笔寿命 ----
         life_box = QGroupBox(tr("笔寿命"))
@@ -526,7 +628,10 @@ class MachinePanel(QWidget):
         lf.addRow(self.penlife_label)
         lf.addRow(tr("提醒阈值"), self.pen_limit)
         lf.addRow(self.pen_reset_btn)
-        cfg_root.addWidget(life_box)
+
+        # 参数页 5 张卡片按二级卡栏顺序入栈：抬落笔 / 坐标轴 / 书写 / 读取 / 笔寿命
+        for card in (pen, ax, job_opts, param_box, life_box):
+            self._cfg_stack.addWidget(card)
 
         # ======================== 底部常驻作业栏 ========================
         footer_sep = QFrame()
@@ -608,12 +713,32 @@ class MachinePanel(QWidget):
             form.setRowWrapPolicy(QFormLayout.WrapLongRows)
 
     def _switch_tab(self, idx: int) -> None:
-        """在「控制」与「参数」两页之间切换，滚动区高度紧贴当前页内容。"""
+        """在「控制」与「参数」两页之间切换，并同步显隐对应二级卡片栏。"""
         is_ctrl = (idx == 0)
         self._page_control.setVisible(is_ctrl)
         self._page_config.setVisible(not is_ctrl)
+        self._ctrl_card_bar.setVisible(is_ctrl)
+        self._cfg_card_bar.setVisible(not is_ctrl)
         self._tab_control_btn.setChecked(is_ctrl)
         self._tab_config_btn.setChecked(not is_ctrl)
+
+    def switch_control_card(self, idx: int) -> None:
+        """切换「控制」页下的二级卡片（0=连接/状态，1=手动移动，2=起点校准）。"""
+        n = self._ctrl_stack.count()
+        if n <= 0:
+            return
+        idx = max(0, min(int(idx), n - 1))
+        self._ctrl_stack.setCurrentIndex(idx)
+        self._ctrl_card_btns[idx].setChecked(True)
+
+    def switch_config_card(self, idx: int) -> None:
+        """切换「参数」页下的二级卡片（0=抬落笔，1=坐标轴，2=书写，3=读取，4=笔寿命）。"""
+        n = self._cfg_stack.count()
+        if n <= 0:
+            return
+        idx = max(0, min(int(idx), n - 1))
+        self._cfg_stack.setCurrentIndex(idx)
+        self._cfg_card_btns[idx].setChecked(True)
 
     def _style_refresh_button(self) -> None:
         """串口刷新按钮：优先用 30×30 紧凑图标，无图标库时回退紧凑固定宽文字。
@@ -646,7 +771,7 @@ class MachinePanel(QWidget):
         高度取全局 :data:`writerstudio.ui.style.FIELD_HEIGHT`；宽度最小
         88px 并允许横向扩展——表单行里的字段撑满同一列，视觉上等宽对齐。
         """
-        unify_inputs(self, min_width=88, button_height=30)
+        unify_inputs(self, min_width=88, button_height=26)
         # 保持刷新按钮的紧凑固定尺寸，不被 unify_inputs 改宽
         self._style_refresh_button()
         # 同行均分并排按钮：macOS Aqua / Windows / Linux 原生样式默认给每个 QPushButton
@@ -657,6 +782,8 @@ class MachinePanel(QWidget):
         compact: list[tuple[QPushButton, tuple[str, ...]]] = [
             (self._tab_control_btn, (self._tab_control_btn.text(),)),
             (self._tab_config_btn, (self._tab_config_btn.text(),)),
+            *((b, (b.text(),)) for b in self._ctrl_card_btns),
+            *((b, (b.text(),)) for b in self._cfg_card_btns),
             (self.home_btn, (self.home_btn.text(),)),
             (self.unlock_btn, (self.unlock_btn.text(),)),
             (self.pen_test_btn, (self.pen_test_btn.text(),)),
@@ -670,10 +797,16 @@ class MachinePanel(QWidget):
             *((b, (b.text(),)) for b in self._jog_buttons),
         ]
         for btn, labels in compact:
+            vertical = (QSizePolicy.Policy.Expanding
+                        if btn in self._jog_buttons
+                        else QSizePolicy.Policy.Fixed)
             btn.setSizePolicy(QSizePolicy.Policy.Ignored,
-                              QSizePolicy.Policy.Fixed)
-            min_w = max(fm.horizontalAdvance(t) for t in labels) + 12
+                              vertical)
+            pad = 8 if (btn in self._ctrl_card_btns or btn in self._cfg_card_btns) else 12
+            min_w = max(fm.horizontalAdvance(t) for t in labels) + pad
             btn.setMinimumWidth(min_w)
+        for btn in self._jog_buttons:
+            btn.setFixedHeight(42)
         # 断点续写条的清除按钮保持紧凑正方形（不被 unify_inputs 改宽）
         self._clear_cp_btn.setSizePolicy(
             QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
@@ -695,6 +828,8 @@ class MachinePanel(QWidget):
     # --------------------------------------------------------------- 连接
     def _toggle_connect(self) -> None:
         if self.link.connected:
+            # 落笔停留期间断开串口前先自动抬笔，防止物理笔尖压死在纸上或激光常亮
+            self.ensure_pen_up_if_dwelling()
             self.link.disconnect()
         else:
             port = self.port_combo.currentData()
@@ -749,8 +884,10 @@ class MachinePanel(QWidget):
                 self._job_started = None
                 self._pause_started = None
                 self._paused_total = 0.0
-        if st is not State.IDLE:
-            # 离开空闲态（断开/运行/报警等）立即取消自动抬回定时器，避免滞后抬笔
+        # 仅在断开/报警、或确实有作业在运行时才取消落笔停留；
+        # 无作业时真机执行手动 G1 Z 落笔动作期间会短暂回报 <Run>，不得误杀安全定时器与防拖笔保护。
+        if st in (State.DISCONNECTED, State.ALARM) or (
+                st is State.RUNNING and self.link.job_active):
             self.cancel_pen_test()
         if st is State.DISCONNECTED:
             # 断开后旧坐标不再代表笔头位置，留着会让「读取当前笔位」
@@ -968,6 +1105,7 @@ class MachinePanel(QWidget):
             return False
         if self.link.state in (State.RUNNING, State.PAUSED, State.ALARM):
             return False
+        self.ensure_pen_up_if_dwelling()
         self.cancel_pen_test()
         try:
             self.link.resume_from_checkpoint(cp, pen_cfg=self.current_config())
@@ -1002,7 +1140,14 @@ class MachinePanel(QWidget):
         self.profileDetected.emit(prof)
 
     # --------------------------------------------------------------- Jog
+    def _home(self) -> None:
+        """回零前若笔处于落笔停留态，先自动抬笔防止拖断笔尖。"""
+        self.ensure_pen_up_if_dwelling()
+        self._guarded(self.link.home)
+
     def _jog(self, dx: float, dy: float) -> None:
+        """点动前若笔处于落笔停留态，先自动抬笔防止压纸拖痕。"""
+        self.ensure_pen_up_if_dwelling()
         step = self.jog_step.value()
         feed = float(self.jog_feed.value())
         self._guarded(self.link.jog, dx * step, dy * step, feed)
@@ -1010,6 +1155,22 @@ class MachinePanel(QWidget):
     # --------------------------------------------------------------- 抬落笔
     def _on_pen_mode(self) -> None:
         mode = self.pen_mode.currentData()
+        if not getattr(self, "_applying_config", False):
+            prev = getattr(self, "_last_pen_mode", None)
+            if prev is not None and prev != mode:
+                if prev == PEN_M3M5:
+                    self.config.pen_down_s = self.pen_s.value()
+                elif prev == PEN_SERVO_ANGLE:
+                    self.config.pen_down_angle = self.pen_s.value()
+                if mode == PEN_M3M5:
+                    self.pen_s.blockSignals(True)
+                    self.pen_s.setValue(int(self.config.pen_down_s))
+                    self.pen_s.blockSignals(False)
+                elif mode == PEN_SERVO_ANGLE:
+                    self.pen_s.blockSignals(True)
+                    self.pen_s.setValue(int(self.config.pen_down_angle))
+                    self.pen_s.blockSignals(False)
+        self._last_pen_mode = mode
         is_z = mode == PEN_Z
         # 只显示当前方式真正可调的项（隐藏而不是标灰）：表单里看不到的
         # 控件不会占位，面板也不会被挤出一排无意义的灰框。
@@ -1022,11 +1183,41 @@ class MachinePanel(QWidget):
         self._set_pen_row_visible(self.laser_power, mode == PEN_LASER)
         self._set_pen_row_visible(self.laser_preview, mode == PEN_LASER)
 
+    def _set_pen_dwell_visual(self, active: bool) -> None:
+        """落笔停留期间高亮「抬笔」按钮，提醒用户笔当前压在纸上。"""
+        if hasattr(self, "pen_up_btn"):
+            set_role(self.pen_up_btn, "primary" if active else "")
+
     def cancel_pen_test(self) -> None:
-        """取消未到期的落笔测试自动抬回定时器。"""
+        """取消未到期的落笔停留安全定时器并清除停留状态。"""
         if self._pen_test_timer.isActive():
             self._pen_test_timer.stop()
         self._pen_test_cfg = None
+        self._pen_dwell_active = False
+        self._set_pen_dwell_visual(False)
+
+    def ensure_pen_up_if_dwelling(self) -> list[str]:
+        """若当前处于落笔停留态且串口空闲/软件暂停，立即先发抬笔指令。
+
+        用于点动、回零、发送作业、断开连接、关闭窗口前的安全保护，避免笔尖压纸
+        拖行或激光持续点亮。返回实际发出的抬笔指令行（未处于停留态时返回空列表）。
+        """
+        if not self._pen_dwell_active:
+            return []
+        cfg = self._pen_test_cfg or self.current_config()
+        self.cancel_pen_test()
+        if not self.link.connected:
+            return []
+        if self.link.state not in (State.IDLE, State.PAUSED):
+            return []
+        if self.link.state is State.PAUSED and self.link.status is not None:
+            st_name = (self.link.status.state or "").strip().lower().split(":")[0]
+            if st_name in ("hold", "door"):
+                return []
+        try:
+            return self.link.pen_up(cfg)
+        except Exception:
+            return []
 
     def _can_manual_pen(self) -> bool:
         """检查当前是否允许执行手动抬/落笔测试，不允许则给出界面提示。"""
@@ -1052,9 +1243,11 @@ class MachinePanel(QWidget):
 
     def pen_test(self, *, to_z: Optional[float] = None,
                  hold_ms: Optional[int] = None) -> list[str]:
-        """单次落笔测试：按当前配置下压，停顿 ``hold_ms`` 毫秒后自动抬回。
+        """落笔停留：按当前配置下压并保持停留，直到手动点「抬笔」或超过安全上限。
 
-        ``hold_ms=0`` 时保持落笔不自动抬回（用于外部工具或手动配对抬笔）。
+        * ``hold_ms=None``：默认启用安全上限（机械笔 60s，激光预览模式 5s）；
+        * ``hold_ms=0``：保持落笔不启定时器（供外部工具或手动配对抬笔）；
+        * ``hold_ms>0``：按指定毫秒数自动抬回。
         返回实际发出的 G-code 指令行；被拦截或失败时返回空列表。
         """
         if not self._can_manual_pen():
@@ -1066,17 +1259,30 @@ class MachinePanel(QWidget):
         except Exception as exc:
             self.progress_label.setText(trf('命令失败：{v0}', v0=exc))
             return []
-        ms = self.PEN_TEST_HOLD_MS if hold_ms is None else int(hold_ms)
+        if hold_ms is None:
+            if cfg.pen_mode == PEN_LASER:
+                ms = min(int(self.PEN_TEST_HOLD_MS), int(self.PEN_LASER_SAFETY_MS))
+            else:
+                ms = int(self.PEN_TEST_HOLD_MS)
+        else:
+            ms = int(hold_ms)
+        self._pen_dwell_active = True
+        self._pen_test_cfg = cfg
+        self._set_pen_dwell_visual(True)
         if ms > 0:
-            self._pen_test_cfg = cfg
             self._pen_test_timer.start(ms)
-            self.progress_label.setText(tr("落笔测试中，稍后自动抬笔…"))
+            if cfg.pen_mode == PEN_LASER:
+                self.progress_label.setText(
+                    tr("激光预览出光中，请手动点「抬笔」关闭（5 秒后自动关闭）"))
+            else:
+                self.progress_label.setText(
+                    tr("笔已落笔停留，请手动点「抬笔」结束（60 秒后自动抬笔）"))
         else:
             self.progress_label.setText(tr("已发送落笔指令"))
         return cmds
 
     def pen_up_now(self) -> list[str]:
-        """立即执行单次抬笔（同时取消任何未到期的落笔测试自动抬回）。"""
+        """立即执行单次抬笔（同时结束落笔停留并取消安全定时器）。"""
         self.cancel_pen_test()
         if not self._can_manual_pen():
             return []
@@ -1090,9 +1296,11 @@ class MachinePanel(QWidget):
         return cmds
 
     def _on_pen_test_timeout(self) -> None:
-        """落笔测试保压结束：若仍处于连接空闲/软件暂停态则自动抬笔。"""
+        """落笔停留安全上限到期：若仍处于连接空闲/软件暂停态则自动抬笔。"""
         cfg = self._pen_test_cfg
         self._pen_test_cfg = None
+        self._pen_dwell_active = False
+        self._set_pen_dwell_visual(False)
         if not self.link.connected:
             return
         if self.link.state not in (State.IDLE, State.PAUSED):
@@ -1103,7 +1311,7 @@ class MachinePanel(QWidget):
                 return
         try:
             self.link.pen_up(cfg or self.current_config())
-            self.progress_label.setText(tr("落笔测试完成，已自动抬笔"))
+            self.progress_label.setText(tr("停留超时，已自动抬笔"))
         except Exception as exc:
             self.progress_label.setText(trf('命令失败：{v0}', v0=exc))
 
@@ -1197,24 +1405,42 @@ class MachinePanel(QWidget):
         self._update_marker_button()
         self._update_start_summary()
 
-    def _update_start_summary(self) -> None:
-        """简明单行展示当前起点状态与坐标，详细说明放进悬停提示。"""
+    def _update_start_summary(self, *, sync_coordinates: bool = True) -> None:
+        """刷新起点状态和可编辑坐标。"""
+        if sync_coordinates:
+            self._sync_start_coordinate_fields()
         marker = self.start_point.pen_marker
         if marker is None:
             self.start_summary.setText(tr("未设置"))
             self.start_summary.setToolTip(tr("尚未设置写字起点"))
         elif self.start_point.mode == MODE_REGISTERED:
-            x, y = self.start_point.point
-            self.start_summary.setText(
-                trf('已校准 · X {v0:.1f}, Y {v1:.1f} mm', v0=x, v1=y))
+            self.start_summary.setText(tr("已校准"))
             self.start_summary.setToolTip(
                 tr("画布红点标记已对准该机器笔位，整页内容相对标记原样落位"))
         else:
-            self.start_summary.setText(
-                trf('已标记 · X {v0:.1f}, Y {v1:.1f} mm', v0=marker[0], v1=marker[1]))
+            self.start_summary.setText(tr("已标记"))
             self.start_summary.setToolTip(
                 tr("内容左下角将对齐到该机器坐标起笔"))
         set_role(self.start_summary, "")
+
+    def _sync_start_coordinate_fields(self) -> None:
+        """把起点坐标更新到输入框，不触发编辑信号。"""
+        for field, value in zip(
+                (self.start_x_spin, self.start_y_spin), self.start_point.point):
+            previous = field.blockSignals(True)
+            field.setValue(value)
+            field.blockSignals(previous)
+
+    def _on_start_coordinate_changed(self) -> None:
+        """输入框变化后立即更新写字起点。"""
+        mode = (self.start_point.mode
+                if self.start_point.pen_marker is not None
+                and self.start_point.mode == MODE_REGISTERED
+                else MODE_CANVAS)
+        self.set_start_point(
+            mode, self.start_x_spin.value(), self.start_y_spin.value(),
+            sync_coordinates=False)
+        self.startPointEdited.emit()
 
     def _toggle_pause(self) -> None:
         if not self.link.connected:
@@ -1248,11 +1474,12 @@ class MachinePanel(QWidget):
         c.pen_up_z = self.pen_up_z.value()
         c.pen_down_z = self.pen_down_z.value()
         c.pen_z_feed = self.pen_z_feed.value()
-        c.pen_down_s = self.pen_s.value()
-        # 舵机角度模式的落笔角度与「落笔 S 值」共用同一控件（都是 M3 S 值）：
-        # 此前 pen_down_angle 没有任何赋值路径，舵机模式落笔恒为 M3 S0，
-        # 笔根本压不到纸上
-        c.pen_down_angle = self.pen_s.value()
+        # 舵机角度模式的落笔角度与 M3/M5 的落笔 S 值共用同一控件 self.pen_s：
+        # 仅在对应模式下写回该字段，避免切模式时原 M3 S 值污染 pen_down_angle（或反之）
+        if c.pen_mode == PEN_SERVO_ANGLE:
+            c.pen_down_angle = self.pen_s.value()
+        elif c.pen_mode == PEN_M3M5:
+            c.pen_down_s = self.pen_s.value()
         c.pen_up_s = self.pen_up_s.value()
         c.laser_power = self.laser_power.value()
         c.laser_preview_power = self.laser_preview.value()
@@ -1281,11 +1508,13 @@ class MachinePanel(QWidget):
         """当前写字起点（内部 StartPoint 即真相，不再经模式/坐标控件）。"""
         return self.start_point.clone()
 
-    def set_start_point(self, mode: str, x: float, y: float) -> None:
+    def set_start_point(self, mode: str, x: float, y: float, *,
+                        sync_coordinates: bool = True) -> None:
         """程序化设置写字起点（模式 + 机器坐标）。
 
         画布模式：坐标即起点标记（尚未落标记时补落到该坐标）。最后统一发
-        一次 startPointChanged，避免拖动标记时以中间状态连续刷新。
+        一次 startPointChanged，避免拖动标记时以中间状态连续刷新。正在编辑坐标
+        时传入 ``sync_coordinates=False``，避免重置当前输入框的光标位置。
         """
         self.start_point.mode = mode
         self.start_point.point = (float(x), float(y))
@@ -1293,47 +1522,52 @@ class MachinePanel(QWidget):
             # 画布模式下起点即标记：坐标与标记始终一致
             self.start_point.pen_marker = (float(x), float(y))
         self._update_marker_button()
-        self._update_start_summary()
+        self._update_start_summary(sync_coordinates=sync_coordinates)
         self.startPointChanged.emit()
 
     def _apply_config_to_ui(self) -> None:
         """把 ``self.config`` / ``self.start_point`` 的值同步到界面控件。"""
         c = self.config
-        idx = self.pen_mode.findData(c.pen_mode)
-        if idx >= 0:
-            self.pen_mode.setCurrentIndex(idx)
-        self.pen_up_z.setValue(c.pen_up_z)
-        self.pen_down_z.setValue(c.pen_down_z)
-        self.pen_z_feed.setValue(c.pen_z_feed)
-        # 舵机角度模式下该控件即「落笔角度」
-        self.pen_s.setValue(int(c.pen_down_angle if c.pen_mode == PEN_SERVO_ANGLE
-                                else c.pen_down_s))
-        self.pen_up_s.setValue(int(c.pen_up_s))
-        self.laser_power.setValue(int(c.laser_power))
-        self.laser_preview.setValue(int(c.laser_preview_power))
-        self.pen_on_delay.setValue(c.pen_on_delay)
-        self.pen_off_delay.setValue(c.pen_off_delay)
-        self.draw_feed.setValue(c.draw_feed)
-        self.travel_feed.setValue(c.travel_feed)
-        self.custom_start_edit.setText(c.custom_start_gcode)
-        self.custom_end_edit.setText(c.custom_end_gcode)
-        self.return_start_check.setChecked(c.return_to_start)
-        self.simplify_spin.setValue(float(getattr(c, "simplify_mm", 0.0) or 0.0))
-        self.stroke_taper.setValue(float(getattr(c, "stroke_taper_mm", 0.0) or 0.0))
-        self.entry_taper.setValue(float(getattr(c, "entry_taper_mm", 0.0) or 0.0))
-        idx = self.order_combo.findData(getattr(c, "order_mode", "reading"))
-        self.order_combo.setCurrentIndex(max(0, idx))
-        self.single_step_check.setChecked(bool(getattr(self.link, "single_step", False)))
-        # 坐标轴对调/反转（赋值期间屏蔽信号，避免把「回填」当用户改动）
-        for chk, val in ((self.swap_xy_check, c.swap_xy),
-                         (self.invert_x_check, c.invert_x),
-                         (self.invert_y_check, c.invert_y)):
-            chk.blockSignals(True)
-            chk.setChecked(bool(val))
-            chk.blockSignals(False)
-        # 起点设置已无模式/坐标控件：只刷新按钮形态与摘要
-        self._update_marker_button()
-        self._update_start_summary()
+        self._applying_config = True
+        try:
+            idx = self.pen_mode.findData(c.pen_mode)
+            if idx >= 0:
+                self.pen_mode.setCurrentIndex(idx)
+            self.pen_up_z.setValue(c.pen_up_z)
+            self.pen_down_z.setValue(c.pen_down_z)
+            self.pen_z_feed.setValue(c.pen_z_feed)
+            # 舵机角度模式下该控件即「落笔角度」
+            self.pen_s.setValue(int(c.pen_down_angle if c.pen_mode == PEN_SERVO_ANGLE
+                                    else c.pen_down_s))
+            self.pen_up_s.setValue(int(c.pen_up_s))
+            self.laser_power.setValue(int(c.laser_power))
+            self.laser_preview.setValue(int(c.laser_preview_power))
+            self.pen_on_delay.setValue(c.pen_on_delay)
+            self.pen_off_delay.setValue(c.pen_off_delay)
+            self.draw_feed.setValue(c.draw_feed)
+            self.travel_feed.setValue(c.travel_feed)
+            self.custom_start_edit.setText(c.custom_start_gcode)
+            self.custom_end_edit.setText(c.custom_end_gcode)
+            self.return_start_check.setChecked(c.return_to_start)
+            self.simplify_spin.setValue(float(getattr(c, "simplify_mm", 0.0) or 0.0))
+            self.stroke_taper.setValue(float(getattr(c, "stroke_taper_mm", 0.0) or 0.0))
+            self.entry_taper.setValue(float(getattr(c, "entry_taper_mm", 0.0) or 0.0))
+            idx = self.order_combo.findData(getattr(c, "order_mode", "reading"))
+            self.order_combo.setCurrentIndex(max(0, idx))
+            self.single_step_check.setChecked(bool(getattr(self.link, "single_step", False)))
+            # 坐标轴对调/反转（赋值期间屏蔽信号，避免把「回填」当用户改动）
+            for chk, val in ((self.swap_xy_check, c.swap_xy),
+                             (self.invert_x_check, c.invert_x),
+                             (self.invert_y_check, c.invert_y)):
+                chk.blockSignals(True)
+                chk.setChecked(bool(val))
+                chk.blockSignals(False)
+            # 刷新起点按钮、状态和坐标输入框。
+            self._update_marker_button()
+            self._update_start_summary()
+        finally:
+            self._applying_config = False
+            self._last_pen_mode = c.pen_mode
 
     def set_baud(self, baud: int) -> None:
         i = self.baud_combo.findText(str(baud))
@@ -1373,6 +1607,18 @@ class MachinePanel(QWidget):
             chk.blockSignals(True)
             chk.setChecked(bool(state.get(key, True)))
             chk.blockSignals(False)
+
+    def card_indices(self) -> tuple[int, int]:
+        """返回「控制页 / 参数页」当前激活卡片下标（供 Settings 独立持久化）。"""
+        return (
+            int(self._ctrl_stack.currentIndex()),
+            int(self._cfg_stack.currentIndex()),
+        )
+
+    def set_card_indices(self, control_card: int, config_card: int) -> None:
+        """恢复「控制页 / 参数页」的当前激活卡片下标。"""
+        self.switch_control_card(control_card)
+        self.switch_config_card(config_card)
 
     def machine_pos(self) -> Optional[tuple[float, float, float]]:
         return self._machine_pos

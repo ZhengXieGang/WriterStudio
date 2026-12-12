@@ -1074,3 +1074,155 @@ def test_wobble_peak_respects_amplitude_plus_tremor():
                       line_wobble_wavelength=30.0, line_tremor=tremor)
     ys = [y for _, y in perturb_strokes([line], p)[0].points]
     assert max(abs(v) for v in ys) <= (amp + tremor) * 1.06
+
+
+def test_presets_drop_hand_drawn_and_line_presets_independent():
+    """总预设不再包含互斥的「手绘线条」；线条档位独立调节不覆盖文字扰动。"""
+    from writerstudio.perturb.params import LINE_PRESETS
+
+    assert "手绘线条" not in PRESETS
+    assert list(PRESETS.keys()) == ["关闭", "轻微", "自然", "强烈"]
+
+    for name in ("轻微", "自然", "强烈"):
+        p = PRESETS[name](6.0)
+        assert p.detect_line_preset() == name
+        assert (p.line_wobble, p.line_wobble_wavelength, p.line_tremor) == LINE_PRESETS[name]
+
+    # 独立关闭线条起伏：仅清零线条参数，文字参数完整保留
+    p = PerturbParams.natural(5.0)
+    orig_size = p.size_sigma
+    orig_rot = p.char_rot_sigma
+    orig_x = p.char_x_sigma
+    p.apply_line_preset("关闭")
+    assert p.line_wobble == 0.0 and p.line_tremor == 0.0
+    assert p.detect_line_preset() == "关闭"
+    assert p.size_sigma == orig_size
+    assert p.char_rot_sigma == orig_rot
+    assert p.char_x_sigma == orig_x
+
+
+def test_object_perturb_size_hint_and_mode_for_markdown_table():
+    """Markdown 表格按真实字号估算扰动尺寸（绝不取整张表包围盒），并识别为混合模式。"""
+    from writerstudio.content.builder import make_markdown_object
+    from writerstudio.content.markdown import MarkdownStyle
+    from writerstudio.perturb.apply import (
+        object_perturb_size_hint,
+        object_reference_size,
+        perturb_mode_for_object,
+    )
+
+    m = FontManager(user_font_dir="/nonexistent-xyz")
+    md = "\n".join([
+        "| ColA | ColB | ColC |",
+        "| --- | --- | --- |",
+        "| 101 | 202 | 303 |",
+        "| 404 | 505 | 606 |",
+        "| 707 | 808 | 909 |",
+        "| 111 | 222 | 333 |",
+    ])
+    table_obj = make_markdown_object(
+        md, m, font_names=["futural"], style=MarkdownStyle(size=4.0))
+    # 表格自身高度远超字号，但 size_hint 必须锚定在正文字号 4.0mm
+    assert object_reference_size(table_obj) > 20.0
+    assert object_perturb_size_hint(table_obj) == pytest.approx(4.0)
+    assert perturb_mode_for_object(table_obj) == "all"
+
+    text_obj = make_text_object(
+        TextSpec(text="Hello", font_names=["futural"], size=7.5), m)
+    assert object_perturb_size_hint(text_obj) == pytest.approx(7.5)
+    assert perturb_mode_for_object(text_obj) == "text"
+
+    rect = _rect_obj()
+    assert object_perturb_size_hint(rect) == pytest.approx(10.0)
+    assert perturb_mode_for_object(rect) == "vector"
+
+
+def test_markdown_table_char_perturb_and_line_wobble_orthogonal():
+    """Markdown 表格中文字真正走字符级扰动，且与表格线手绘起伏完全正交。"""
+    from writerstudio.content.builder import make_markdown_object
+    from writerstudio.content.markdown import MarkdownStyle
+    from writerstudio.core.strokes import ROLE_GLYPH, ROLE_STRUCTURE
+    from writerstudio.perturb.apply import apply_perturb
+
+    m = FontManager(user_font_dir="/nonexistent-xyz")
+    md = "| Item | Value |\n| --- | --- |\n| Alpha | 1234 |\n| Beta | 5678 |\n"
+    st = MarkdownStyle(size=4.0, table_end_jitter=0.0, table_overshoot=0.0)
+    obj = make_markdown_object(md, m, font_names=["futural"], style=st)
+    base_count = len(obj.local_strokes)
+    base_glyphs = [s.points for s in obj.local_strokes if s.role == ROLE_GLYPH]
+    assert base_glyphs
+    assert any(s.role == ROLE_STRUCTURE for s in obj.local_strokes)
+
+    # 1) 仅开启字符级扰动（所有 stroke_* 与 line_wobble 均为 0）：
+    #    表格内文字必须发生变化，表格线保持笔直
+    p_char_only = PerturbParams(
+        enabled=True, seed=11, size_sigma=0.08, char_rot_sigma=6.0,
+        char_x_sigma=0.3, char_y_sigma=0.2,
+    )
+    assert apply_perturb(obj, p_char_only, m)
+    assert len(obj.local_strokes) == base_count
+    glyphs_after = [s.points for s in obj.local_strokes if s.role == ROLE_GLYPH]
+    rules_after = [s for s in obj.local_strokes if s.role == ROLE_STRUCTURE]
+    assert glyphs_after != base_glyphs
+    assert all(_bend(s) < 1e-6 for s in rules_after)
+
+    # 2) 自然文字 + 直尺表格线：文字手写、表格线笔直
+    p_mix = PerturbParams.natural(4.0, seed=22)
+    p_mix.apply_line_preset("关闭")
+    assert apply_perturb(obj, p_mix, m)
+    rules_ruled = [s for s in obj.local_strokes if s.role == ROLE_STRUCTURE]
+    assert all(_bend(s) < 1e-6 for s in rules_ruled)
+    assert [s.points for s in obj.local_strokes if s.role == ROLE_GLYPH] != base_glyphs
+
+    # 3) 独立开启线条自然档位：表格线出现可见弯曲，笔画数仍守恒
+    p_mix.apply_line_preset("自然")
+    assert apply_perturb(obj, p_mix, m)
+    assert len(obj.local_strokes) == base_count
+    rules_wobbled = [s for s in obj.local_strokes if s.role == ROLE_STRUCTURE]
+    assert max(_bend(s) for s in rules_wobbled) >= 0.12
+
+    # 4) 关闭扰动可精确还原原始笔画
+    assert apply_perturb(obj, PerturbParams(enabled=False), m)
+    assert [s.points for s in obj.local_strokes if s.role == ROLE_GLYPH] == base_glyphs
+
+
+def test_simplify_mm_preserves_stroke_role_and_group_and_mode():
+    """开启抽稀容差时不得清空 Stroke.role/group，且含字 PDF/TikZ 模式不退化。"""
+    from writerstudio.content.builder import make_equation_object, make_markdown_object
+    from writerstudio.content.markdown import MarkdownStyle
+    from writerstudio.core.document import DocumentObject, SourceSpec
+    from writerstudio.core.strokes import ROLE_GLYPH, ROLE_STRUCTURE
+    from writerstudio.perturb.apply import apply_perturb, perturb_mode_for_object
+
+    raw = [
+        Stroke([(0.0, 0.0), (5.0, 0.01), (10.0, 0.0)], False, ROLE_GLYPH, 7),
+        Stroke([(0.0, 10.0), (10.0, 10.01), (20.0, 10.0)], False, ROLE_STRUCTURE, 9),
+    ]
+    p_simp = PerturbParams(enabled=True, seed=3, line_wobble=0.3, simplify_mm=0.1)
+    out = perturb_strokes(raw, p_simp)
+    assert [(s.role, s.group) for s in out] == [(ROLE_GLYPH, 7), (ROLE_STRUCTURE, 9)]
+
+    pdf_obj = DocumentObject(
+        name="含字PDF",
+        source=SourceSpec("pdf", {"path": "/tmp/mock.pdf", "text_mode": "font"}),
+        local_strokes=out,
+    )
+    assert perturb_mode_for_object(pdf_obj) == "strokes"
+
+    # 公式对象同样属于 strokes 模式（不暴露无效字符/行级参数）
+    eq_obj = make_equation_object(r"a^2 + b^2 = c^2", 6.0)
+    assert perturb_mode_for_object(eq_obj) == "strokes"
+
+    # Markdown 表格在 simplify_mm > 0（含 Rust/Python 路径）后仍保留 glyph/structure 标记
+    m = FontManager(user_font_dir="/nonexistent-xyz")
+    md_obj = make_markdown_object(
+        "| A | B |\n| --- | --- |\n| 1 | 2 |\n",
+        m, font_names=["futural"], style=MarkdownStyle(size=4.0),
+    )
+    assert apply_perturb(
+        md_obj,
+        PerturbParams(enabled=True, seed=5, size_sigma=0.05, line_wobble=0.3, simplify_mm=0.1),
+        m,
+    )
+    roles = {s.role for s in md_obj.local_strokes}
+    assert ROLE_GLYPH in roles and ROLE_STRUCTURE in roles

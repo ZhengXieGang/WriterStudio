@@ -40,6 +40,9 @@ RX_BUFFER_SIZE = 128          # GRBL 默认接收缓冲字节数
 STATUS_POLL_INTERVAL = 0.2    # 状态轮询间隔（秒）
 ACTIVE_STATUS_POLL_INTERVAL = 0.10  # 运行中/暂停排空期的高频轮询间隔（秒）
 PROBE_MIN_SETTINGS = 4        # 收到这么多条 $N=… 才认定是一份 $$ 应答
+SERIAL_FLUSH_TIMEOUT = 0.5    # 断开时最多等待串口发送队列排空（秒）
+SERIAL_CLOSE_TIMEOUT = 0.5
+SERIAL_READER_JOIN_TIMEOUT = 1.0
 
 # 注入队列来源标签：区分清偏移、暂停抬笔、继续恢复与手动保序操作，支持自由反复暂停/继续
 _INJ_OFFSET = "offset"
@@ -416,9 +419,11 @@ class GrblLink:
             self._set_state(State.DISCONNECTED)
             raise
         self._serial = backend
-        self._stop.clear()
+        stop_event = threading.Event()
+        self._stop = stop_event
         self._reset_flow()
-        self._thread = threading.Thread(target=self._reader_loop, daemon=True,
+        self._thread = threading.Thread(target=self._reader_loop,
+                                        args=(backend, stop_event), daemon=True,
                                         name="grbl-reader")
         self._thread.start()
         self._set_state(State.IDLE)
@@ -492,34 +497,68 @@ class GrblLink:
         if self._thread is not None:
             # 可能从读线程自身调用（如 pump 写失败）：join 自己会抛 RuntimeError
             if self._thread is not threading.current_thread():
-                self._thread.join(timeout=1.0)
+                self._thread.join(timeout=SERIAL_READER_JOIN_TIMEOUT)
             self._thread = None
         ser, self._serial = self._serial, None
         if ser is not None:
             try:
-                ser.close()
+                flush = getattr(ser, "flush", None)
+                if callable(flush):
+                    def flush_serial() -> None:
+                        try:
+                            flush()
+                        except Exception:
+                            pass
+
+                    flush_thread = threading.Thread(
+                        target=flush_serial, daemon=True,
+                        name="grbl-serial-flush",
+                    )
+                    flush_thread.start()
+                    flush_thread.join(timeout=SERIAL_FLUSH_TIMEOUT)
+            except Exception:
+                pass
+            try:
+                def close_serial() -> None:
+                    try:
+                        ser.close()
+                    except Exception:
+                        pass
+
+                close_thread = threading.Thread(
+                    target=close_serial, daemon=True,
+                    name="grbl-serial-close",
+                )
+                close_thread.start()
+                close_thread.join(timeout=SERIAL_CLOSE_TIMEOUT)
             except Exception:
                 pass
         self._set_state(State.DISCONNECTED)
 
     # ------------------------------------------------------------ 读线程
-    def _reader_loop(self) -> None:
-        while not self._stop.is_set():
+    def _reader_loop(self, ser: SerialBackend,
+                     stop_event: threading.Event) -> None:
+        while not stop_event.is_set():
             try:
-                ser = self._serial
-                if ser is None:
+                if self._serial is not ser:
                     break
                 n = ser.in_waiting
+                if stop_event.is_set() or self._serial is not ser:
+                    break
                 if n:
                     data = ser.read(n)
+                    if stop_event.is_set() or self._serial is not ser:
+                        break
                     if data:
                         self._on_bytes(data)
                 else:
                     time.sleep(0.002)
+                if stop_event.is_set() or self._serial is not ser:
+                    break
                 self._maybe_poll()
                 self._pump()
             except Exception as exc:
-                if not self._stop.is_set():
+                if not stop_event.is_set() and self._serial is ser:
                     self._emit("line", trf("串口错误：{v0}", v0=exc))
                     # 读线程死亡后必须完整收尾（关串口、复位状态），
                     # 否则 connected 仍为 True 而链接已不可用

@@ -79,11 +79,11 @@ WriterStudio 写字机排版服务：通过工具直接在用户打开的 Writer
    * 坐标系图/函数曲线/几何图/电路示意图 → add_tikz（写 TikZ 代码，
      给 width_mm 控制成图宽度；节点文字会自动用用户手写字体重排）
    * 数学公式 → add_equation
+   * PDF / CAD DXF 矢量导入 → add_pdf（支持页码 page）/ add_dxf（支持单位 unit 与图层 layers）
 3. 每步用返回的 bbox 决定下一块的位置（如 y + h + 8mm）。
 4. check_layout 检查出界/越边距/重叠并修到无 error；
 5. render_preview 看整页渲染图自查（图像返回），不满意就 adjust 再看；
-6. save_project 存盘；需要 G-code 时 export_gcode（发送打印仍由用户在
-   软件里操作）。
+6. save_project 存盘；需要 G-code 时 export_gcode，需要矢量文档时 export_pdf / export_dxf。
 
 ## 注意
 * add_* 返回 missing 字段 = 该字体链画不出的字符（已留空），需换字体；
@@ -96,8 +96,10 @@ WriterStudio 写字机排版服务：通过工具直接在用户打开的 Writer
 * 套打/对齐扫描件：add_reference_image 加底图（不参与输出），再用
   render_preview(include_references=true) 目视核对；参考图管理见
   list_references / update_reference / remove_reference。
-* 真机标定辅助（需软件已连接串口）：pen_test 单次落笔/抬笔标定深度，
-  set_start_origin 将当前笔位设为写字起点或按页面参考点（如表格框角）校准。
+* 机器配置与真机标定：get_machine_settings / set_machine_settings 远程读写
+  机器控制面板参数（抬落笔、速度、坐标轴、串口与书写选项）；pen_test 单次
+  落笔/抬笔标定深度（需已连接串口）；set_start_origin 将当前笔位设为写字起点
+  或按页面参考点（如表格框角）校准。
 * TikZ 报错先跑 check_tex：它会指出缺哪个宏包或哪个 texmf 路径没找到
   （隔离 HOME/TEXMFHOME 的常见坑）。
 * 对象 id（形如 obj-0042）在 list_objects 的返回里，update/move/remove 都用它。
@@ -309,7 +311,8 @@ def _build_server(port: int):
                  perturb: Optional[dict] = None,
                  seed: Optional[int] = None,
                  direction: str = "h",
-                 anchor: str = "top-left") -> str:
+                 anchor: str = "top-left",
+                 name: Optional[str] = None) -> str:
         """添加文本对象（手写字迹）。
 
         text: 内容，\\n 换行；frame_width>0 时按该宽度自动换行(0=不换行)；
@@ -320,16 +323,20 @@ def _build_server(port: int):
         "baseline_amplitude": 0.4}；seed: 扰动种子(同 seed 同结果)；
         direction: h=横排 / v-rl=竖排右→左(传统中文) / v-lr=竖排左→右；
         anchor: 包围盒的哪一点落到 (x,y)——往格子里写字（下沿贴线）用
-        bottom-left 或 baseline-left（首行基线），居中用 center。
+        bottom-left 或 baseline-left（首行基线），居中用 center；
+        name: 可选自定义对象名（适合正文含 PUA 变体字符时指定可读名称）。
         返回 id、实际 bbox、缺字列表。
         """
-        return json.dumps(rpc("add_text", {
+        payload = {
             "text": text, "x": x, "y": y, "font_names": font_names,
             "size": size, "line_spacing": line_spacing,
             "char_spacing": char_spacing, "align": align,
             "frame_width": frame_width, "perturb": perturb, "seed": seed,
             "direction": direction, "anchor": anchor,
-        }, ), ensure_ascii=False)
+        }
+        if name is not None:
+            payload["name"] = name
+        return json.dumps(rpc("add_text", payload), ensure_ascii=False)
 
     @mcp.tool()
     def add_markdown(markdown: str, x: Optional[float] = None,
@@ -395,6 +402,48 @@ def _build_server(port: int):
             "anchor": anchor,
         }), ensure_ascii=False)
 
+    @mcp.tool()
+    def add_pdf(path: str, page: int = 1, x: Optional[float] = None,
+                y: Optional[float] = None, width_mm: Optional[float] = None,
+                text_mode: str = "auto",
+                font_names: Optional[list[str]] = None,
+                text_scale: float = 1.0,
+                optimize: bool = True,
+                wobble_amplitude: float = 0.0, wobble_wavelength: float = 20.0,
+                name: Optional[str] = None, perturb: Optional[dict] = None,
+                seed: Optional[int] = None, anchor: str = "top-left") -> str:
+        """导入 PDF 指定页（1-based）的矢量图形与文档文字为可绘制对象。
+        text_mode: auto（默认自动用软件单线字体重排文字并保持排版）/ font /
+        outline（保留原轮廓）/ none（仅图形）；font_names/text_scale 控制重排文字；
+        optimize: 清理退化网格、合并共线重叠线段并拼接折线（默认 true）。"""
+        return json.dumps(rpc("add_pdf", {
+            "path": path, "page": page, "x": x, "y": y, "width_mm": width_mm,
+            "text_mode": text_mode, "font_names": font_names,
+            "text_scale": text_scale, "optimize": optimize,
+            "wobble_amplitude": wobble_amplitude,
+            "wobble_wavelength": wobble_wavelength,
+            "name": name, "perturb": perturb, "seed": seed, "anchor": anchor,
+        }), ensure_ascii=False)
+
+    @mcp.tool()
+    def add_dxf(path: str, x: Optional[float] = None, y: Optional[float] = None,
+                width_mm: Optional[float] = None, unit: Optional[str] = None,
+                layers: Optional[list[str]] = None,
+                wobble_amplitude: float = 0.0, wobble_wavelength: float = 20.0,
+                name: Optional[str] = None, perturb: Optional[dict] = None,
+                seed: Optional[int] = None, anchor: str = "top-left") -> str:
+        """导入 CAD DXF 图纸的几何线条为可绘制对象。
+        unit: 可选覆写图纸单位（auto/mm/cm/m/in/ft/pt）；
+        layers: 可选只导入指定图层列表（省略则导入全部开启图层）；
+        width_mm/wobble_amplitude/anchor 同 add_pdf。返回 id、bbox、unit 与图层列表。"""
+        return json.dumps(rpc("add_dxf", {
+            "path": path, "x": x, "y": y, "width_mm": width_mm,
+            "unit": unit, "layers": layers,
+            "wobble_amplitude": wobble_amplitude,
+            "wobble_wavelength": wobble_wavelength,
+            "name": name, "perturb": perturb, "seed": seed, "anchor": anchor,
+        }), ensure_ascii=False)
+
     # -------------------------------------------------------------- 编辑
     @mcp.tool()
     def update_text(object_id: str, text: Optional[str] = None,
@@ -404,15 +453,20 @@ def _build_server(port: int):
                     char_spacing: Optional[float] = None,
                     align: Optional[str] = None,
                     frame_width: Optional[float] = None,
-                    perturb: Optional[dict] = None) -> str:
-        """修改文本对象内容/字体/字号等（只给要改的字段），重新排版。
+                    perturb: Optional[dict] = None,
+                    name: Optional[str] = None) -> str:
+        """修改文本对象内容/字体/字号/对象名等（只给要改的字段），重新排版。
+        name 传空字符串 "" 可清除自定义名称并恢复按正文自动生成。
         返回新的 bbox 与缺字列表。"""
-        return json.dumps(rpc("update_text", {
+        payload = {
             "object_id": object_id, "text": text, "font_names": font_names,
             "size": size, "line_spacing": line_spacing,
             "char_spacing": char_spacing, "align": align,
             "frame_width": frame_width, "perturb": perturb,
-        }), ensure_ascii=False)
+        }
+        if name is not None:
+            payload["name"] = name
+        return json.dumps(rpc("update_text", payload), ensure_ascii=False)
 
     @mcp.tool()
     def move_object(object_id: str, x: Optional[float] = None,
@@ -466,6 +520,19 @@ def _build_server(port: int):
         return json.dumps(rpc("export_gcode", {"path": path}),
                           ensure_ascii=False)
 
+    @mcp.tool()
+    def export_pdf(path: str, transparent: bool = False) -> str:
+        """把当前页面导出为 1:1 物理尺寸的矢量 PDF 文档（.pdf 绝对路径）。"""
+        return json.dumps(rpc("export_pdf", {
+            "path": path, "transparent": transparent,
+        }), ensure_ascii=False)
+
+    @mcp.tool()
+    def export_dxf(path: str) -> str:
+        """把当前页面导出为 CAD DXF 图纸（.dxf 绝对路径，单位 mm，按对象分图层）。"""
+        return json.dumps(rpc("export_dxf", {"path": path}),
+                          ensure_ascii=False)
+
     # ---------------------------------------------------------- 机器标定
     @mcp.tool()
     def pen_test(action: str = "tap",
@@ -498,6 +565,92 @@ def _build_server(port: int):
             "mode": mode, "page_x": page_x, "page_y": page_y, "clear": clear,
         }), ensure_ascii=False)
 
+    @mcp.tool()
+    def get_machine_settings() -> str:
+        """读取当前机器控制面板的完整参数（抬落笔、速度、坐标轴、书写选项、
+        串口波特率、点动步长/速度、参数读取模式、连接状态与起点摘要）。"""
+        return json.dumps(rpc("get_machine_settings", {}), ensure_ascii=False)
+
+    @mcp.tool()
+    def set_machine_settings(
+        pen_mode: Optional[str] = None,
+        pen_up_z: Optional[float] = None,
+        pen_down_z: Optional[float] = None,
+        pen_z_feed: Optional[float] = None,
+        stroke_taper_mm: Optional[float] = None,
+        entry_taper_mm: Optional[float] = None,
+        pen_down_s: Optional[int] = None,
+        pen_down_angle: Optional[int] = None,
+        pen_up_s: Optional[int] = None,
+        laser_power: Optional[int] = None,
+        laser_preview_power: Optional[int] = None,
+        pen_on_delay: Optional[float] = None,
+        pen_off_delay: Optional[float] = None,
+        draw_feed: Optional[float] = None,
+        travel_feed: Optional[float] = None,
+        swap_xy: Optional[bool] = None,
+        invert_x: Optional[bool] = None,
+        invert_y: Optional[bool] = None,
+        order_mode: Optional[str] = None,
+        simplify_mm: Optional[float] = None,
+        return_to_start: Optional[bool] = None,
+        custom_start_gcode: Optional[str] = None,
+        custom_end_gcode: Optional[str] = None,
+        baud: Optional[int] = None,
+        jog_step: Optional[float] = None,
+        jog_feed: Optional[int] = None,
+        single_step: Optional[bool] = None,
+        sleep_after: Optional[bool] = None,
+        dtr: Optional[bool] = None,
+        rts: Optional[bool] = None,
+        param_load_mode: Optional[str] = None,
+        persist: bool = True,
+    ) -> str:
+        """远程修改机器控制面板参数（仅传需要修改的字段，自动同步 UI 与轴基线）。
+
+        pen_mode: z / servo-angle / laser / custom / m3m5 / m7m9；
+        pen_up_z / pen_down_z: 兼容正向弹簧笔架（down > up）与传统负向 CNC（down < up），仅禁止相等；
+        swap_xy / invert_x / invert_y: 变更后自动重算画布机械原点与校准基线；
+        persist: true（默认）立即落盘持久化，false 仅本次会话生效（关窗不覆写磁盘配置）。"""
+        payload = {
+            k: v for k, v in {
+                "pen_mode": pen_mode,
+                "pen_up_z": pen_up_z,
+                "pen_down_z": pen_down_z,
+                "pen_z_feed": pen_z_feed,
+                "stroke_taper_mm": stroke_taper_mm,
+                "entry_taper_mm": entry_taper_mm,
+                "pen_down_s": pen_down_s,
+                "pen_down_angle": pen_down_angle,
+                "pen_up_s": pen_up_s,
+                "laser_power": laser_power,
+                "laser_preview_power": laser_preview_power,
+                "pen_on_delay": pen_on_delay,
+                "pen_off_delay": pen_off_delay,
+                "draw_feed": draw_feed,
+                "travel_feed": travel_feed,
+                "swap_xy": swap_xy,
+                "invert_x": invert_x,
+                "invert_y": invert_y,
+                "order_mode": order_mode,
+                "simplify_mm": simplify_mm,
+                "return_to_start": return_to_start,
+                "custom_start_gcode": custom_start_gcode,
+                "custom_end_gcode": custom_end_gcode,
+                "baud": baud,
+                "jog_step": jog_step,
+                "jog_feed": jog_feed,
+                "single_step": single_step,
+                "sleep_after": sleep_after,
+                "dtr": dtr,
+                "rts": rts,
+                "param_load_mode": param_load_mode,
+                "persist": persist,
+            }.items() if v is not None
+        }
+        return json.dumps(rpc("set_machine_settings", payload),
+                          ensure_ascii=False)
+
     # ---------------------------------------------------------- 参考图层
     @mcp.tool()
     def list_references() -> str:
@@ -512,18 +665,19 @@ def _build_server(port: int):
                             width_mm: Optional[float] = None,
                             height_mm: Optional[float] = None,
                             opacity: Optional[float] = None,
-                            kind: Optional[str] = None) -> str:
-        """添加参考图（底图）：图片或 SVG，用于套打/对齐。
+                            kind: Optional[str] = None,
+                            page: int = 1) -> str:
+        """添加参考图（底图）：图片、SVG 或 PDF，用于套打/对齐。
 
-        path: 文件绝对路径；省略 x/y 时按页边距内等比适配并居中；
-        x/y + anchor 指定落点（默认 center）；width_mm/height_mm 指定显示
-        尺寸（只给一个按原比例）；opacity 0~1（默认 0.45）。
+        path: 文件绝对路径；page: PDF 时的 1-based 页码（默认 1）；
+        省略 x/y 时按页边距内等比适配并居中；x/y + anchor 指定落点（默认 center）；
+        width_mm/height_mm 指定显示尺寸（只给一个按原比例）；opacity 0~1（默认 0.45）。
         返回 id 与 bbox。加完用 render_preview(include_references=true)
         目视核对内容与底图是否对齐。"""
         return json.dumps(rpc("add_reference_image", {
             "path": path, "x": x, "y": y, "anchor": anchor,
             "width_mm": width_mm, "height_mm": height_mm,
-            "opacity": opacity, "kind": kind,
+            "opacity": opacity, "kind": kind, "page": page,
         }), ensure_ascii=False)
 
     @mcp.tool()

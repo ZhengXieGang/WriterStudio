@@ -59,23 +59,23 @@ GRBL 写字机上位机软件。文字、表格、LaTeX公式、TikZ、SVG矢量
 
 ## AI 智能排版（MCP）
 
-让 AI Agent（Claude Desktop、Cline 等支持 MCP 的应用）直接在软件里完成
-整页排版：手写文字、数据表格、坐标系图、公式，排版结果可直接发送打印。
-所有修改都在软件里可撤销。
+MCP 客户端（例如 Claude Desktop 和 Cline）可以通过本地桥接进程控制正在运行的 WriterStudio 窗口。客户端负责排版文字、Markdown 表格、TikZ 图形和数学公式，所有修改都会进入软件的撤销历史。
 
-**工作方式**：软件内嵌一个仅监听本机（127.0.0.1:8765）的服务，MCP 客户端
-再通过一个「桥」进程接入。桥只是一个无界面的翻译器，必须配合**打开着的
-WriterStudio** 使用；它随软件一同分发，各平台的获取方式：
+WriterStudio 内嵌一个仅监听 `127.0.0.1` 的本地 TCP 服务，默认端口为 `8765`。桥接进程没有界面，必须配合已打开的 WriterStudio 运行。
 
-| 平台 | 桥在哪 | MCP 配置写法 |
-|------|--------|--------------|
-| Windows | Release 页单独下载 `WriterStudioMCP.exe`，放到固定目录 | `"command": "C:\\Tools\\WriterStudioMCP.exe"` |
-| Linux AppImage | 已内置，无需额外下载 | `"command": "/你的路径/WriterStudio-x86_64.AppImage"`，`args` 前加 `"--mcp"` |
-| macOS | app 包内：`/Applications/WriterStudio.app/Contents/MacOS/WriterStudioMCP` | `"command"` 填该完整路径 |
-| 源码运行 | `pip install '.[ai]'` 后得到 `writerstudio-mcp` 命令 | 或 `"python -m writerstudio.ai.bridge"` |
+### 配置步骤
 
-以 Windows 为例，加入 AI 应用的 MCP 配置（端口以软件「AI 排版 →
-AI 服务设置…」对话框显示为准，默认 8765）：
+1. 打开 WriterStudio。在 **AI 排版** 菜单打开 **AI 服务设置…**，确认服务已开启并记下端口号。
+2. 按当前平台获取桥接进程路径：
+
+| 平台 | 桥接程序位置 | `command` 写法 | `args` 写法 |
+|------|--------------|----------------|-------------|
+| Windows | Releases 页面单独下载 `WriterStudioMCP.exe` 并放入固定目录 | `"C:\\Tools\\WriterStudioMCP.exe"` | `["--port", "8765"]` |
+| Linux AppImage | 已内置在 AppImage 内 | `"/你的路径/WriterStudio-x86_64.AppImage"` | `["--mcp", "--port", "8765"]` |
+| macOS | `/Applications/WriterStudio.app/Contents/MacOS/WriterStudioMCP` | 填写该完整路径 | `["--port", "8765"]` |
+| 源码运行 | 执行 `pip install '.[ai]'` 后获得 `writerstudio-mcp` | `"writerstudio-mcp"` 或 `"python"` | `["--port", "8765"]` 或 `["-m", "writerstudio.ai.bridge", "--port", "8765"]` |
+
+3. 将配置写入 MCP 客户端的配置文件并重启客户端。以下为 Windows 示例：
 
 ```json
 {
@@ -88,25 +88,44 @@ AI 服务设置…」对话框显示为准，默认 8765）：
 }
 ```
 
-Linux AppImage 的 `args` 则是 `["--mcp", "--port", "8765"]`。配置好后
-Agent 可用 27 个工具：
+也可以通过环境变量 `WRITERSTUDIO_MCP_PORT` 指定端口。
 
-* **查询与字库热重载**：页面/字体（`list_fonts` 可按名称或类型过滤，`rescan_fonts`
-  支持外部脚本写入/覆盖字库后热重载并可选重排已有对象）/对象/参考图层；
-* **内容**：文本、Markdown（表格/多段落）、TikZ 图形、数学公式——
-  都支持 `anchor`（`top-left`/`center`/`bottom-left`/`baseline-left` 等）
-  直接贴到行格线上，`measure_text` 可在不动文档的情况下先量尺寸；
-* **底图对齐与真机标定**：`add_reference_image` 等四个工具管理参考图层（不参与
-  输出），`render_preview(include_references=true)` 把底图按透明度画进
-  预览图，套打表单时用来核对是否对齐；`pen_test` / `set_start_origin` 支持串口连接后落笔深度测试与笔位起点校准；
-* **检查与产出**：`check_layout`（越界/越边距/重叠，附相交矩形）、
-  `check_tex`（TeX/TikZ 环境自检）、`render_preview`、`export_gcode`、
-  打开/保存项目。
+<details>
+<summary><b>可用工具列表（27 个）</b></summary>
 
-**连不上时怎么办**：桥会自己诊断并给出可读错误——「没有程序在监听」（软件
-没开或服务关闭）、「端口被别的程序占用」（连得上但不回话，会 3 秒内报出），
-并在 MCP 配置的端口不通时自动改试软件配置里的端口。软件菜单
-「AI 排版 → AI 服务设置…」可查看服务状态与实际端口。
+| 类别 | 工具名 | 说明 |
+|------|--------|------|
+| 页面与字库 | `get_page_info`, `set_page`, `list_fonts`, `rescan_fonts`, `list_objects` | 读取或修改页面尺寸，按名称或类型过滤字体，热重载外部字库并可选重排对象，列出当前页对象 |
+| 内容添加 | `add_text`, `add_markdown`, `add_tikz`, `add_equation` | 添加手写文本、Markdown 表格与段落、TikZ 图形和数学公式，支持 `anchor` 对齐格线 |
+| 对象编辑 | `update_text`, `move_object`, `transform_object`, `remove_object`, `clear_page` | 修改文本内容与样式，移动、缩放、旋转、删除对象或清空当前页 |
+| 参考底图 | `list_references`, `add_reference_image`, `update_reference`, `remove_reference` | 管理不参与输出的参考图层，用于表单套打对齐 |
+| 标定、检查与输出 | `measure_text`, `check_layout`, `check_tex`, `render_preview`, `pen_test`, `set_start_origin`, `open_project`, `save_project`, `export_gcode` | 无副作用测量文本尺寸，检查越界与重叠，检测 TeX 环境，渲染预览图，执行串口落笔测试与起点校准，读写项目并导出 G-code |
+
+补充说明：
+
+* 传入 `render_preview(include_references=true)` 可按设定透明度叠画参考底图，便于核对套打位置。
+* `pen_test` 和 `set_start_origin` 需要先在软件中连接写字机串口。
+
+</details>
+
+<details>
+<summary><b>连接排查与自检</b></summary>
+
+桥接进程首次调用工具前会发送 3 秒探针（`__ping`）验证端口，正式调用超时时间为 25 秒。如果配置的端口不可达，桥接进程会自动读取软件配置文件中的端口再尝试一次。
+
+常见报错与处理方式：
+
+* 提示没有程序在监听：确认 WriterStudio 已打开，并在 **AI 排版** 菜单的 **AI 服务设置…** 中勾选开启服务。
+* 提示端口被其他程序占用：3 秒内连上但无协议应答，说明该端口被其他进程占用。在 **AI 服务设置…** 更换端口，并同步更新 MCP 配置。
+* 提示回话超时：调用可能已在软件内执行完成。先调用 `list_objects` 核对当前文档，不要盲目重试以免重复添加内容。
+
+源码或打包环境下可运行离线自检，验证 MCP 依赖与 27 个工具注册状态：
+
+```bash
+python -m writerstudio.ai.bridge --self-check
+```
+
+</details>
 
 ## 许可
 

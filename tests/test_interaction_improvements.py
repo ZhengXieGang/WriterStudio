@@ -855,7 +855,8 @@ def test_use_pen_pos_as_start_sets_canvas_mode(qapp):
 def test_start_point_summary_updates(qapp):
     w = _win(qapp)
     w.machine_panel.set_start_point(MODE_CANVAS, 12.0, 34.0)
-    assert "12.0" in w.machine_panel.start_summary.text()
+    assert w.machine_panel.start_x_spin.value() == pytest.approx(12.0)
+    assert w.machine_panel.start_y_spin.value() == pytest.approx(34.0)
     w.close()
 
 

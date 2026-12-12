@@ -41,17 +41,22 @@ from ..core.document import (
 from ..core.geometry import BBox
 from ..core.reference import (
     KIND_IMAGE,
+    KIND_PDF as REF_KIND_PDF,
     KIND_SVG as REF_KIND_SVG,
     fit_reference_to_box,
 )
 from ..content.builder import (
+    SOURCE_DXF,
     SOURCE_EQUATION,
     SOURCE_LATEX,
     SOURCE_MARKDOWN,
+    SOURCE_PDF,
     SOURCE_SVG,
     SOURCE_TIKZ,
+    make_dxf_object,
     make_equation_object,
     make_markdown_object,
+    make_pdf_object,
     make_svg_object,
     regenerate_content_object,
 )
@@ -80,7 +85,8 @@ from ..perturb.apply import (
     BASE_STROKES_KEY,
     _strokes_to_data,
     apply_perturb,
-    object_reference_size,
+    object_perturb_size_hint,
+    perturb_mode_for_object,
     resolve_perturb,
     supports_perturb,
 )
@@ -105,9 +111,11 @@ from .style import (
 from .theme import THEMES, apply_theme, stroke_bar_qss
 from .theme import available as theme_available
 from .content_dialog import (
+    KIND_DXF,
     KIND_EQUATION,
     KIND_LATEX,
     KIND_MARKDOWN,
+    KIND_PDF,
     KIND_SVG,
     KIND_TIKZ,
     ContentDialog,
@@ -263,6 +271,7 @@ class MainWindow(QMainWindow):
         self.controller.selectionChanged.connect(self._refresh_selection)
         self.controller.selectionChanged.connect(self._sync_global_perturb_to_selection)
         self.controller.selectionChanged.connect(self._sync_text_props)
+        self.controller.undo_stack.indexChanged.connect(self._sync_global_perturb_on_history)
         self.controller.undo_stack.cleanChanged.connect(self._on_clean_changed)
 
         self._refresh_object_panel()
@@ -315,16 +324,16 @@ class MainWindow(QMainWindow):
         # -- 旋转纸张（连同内容一起转，避免内容转出纸外） --
         self.act_rotate_cw = QAction(tr("顺时针旋转 90°"), self)
         self.act_rotate_cw.setShortcut("Ctrl+R")
-        self.act_rotate_cw.setToolTip(tr("把纸张连同其上内容一起顺时针旋转 90°"))
+        self.act_rotate_cw.setToolTip(tr("顺时针旋转纸张 90°"))
         self.act_rotate_cw.triggered.connect(lambda: self._rotate_page(ROTATE_CW))
 
         self.act_rotate_ccw = QAction(tr("逆时针旋转 90°"), self)
         self.act_rotate_ccw.setShortcut("Ctrl+Shift+R")
-        self.act_rotate_ccw.setToolTip(tr("把纸张连同其上内容一起逆时针旋转 90°"))
+        self.act_rotate_ccw.setToolTip(tr("逆时针旋转纸张 90°"))
         self.act_rotate_ccw.triggered.connect(lambda: self._rotate_page(ROTATE_CCW))
 
         self.act_rotate_180 = QAction(tr("旋转 180°"), self)
-        self.act_rotate_180.setToolTip(tr("把纸张连同其上内容一起旋转 180°"))
+        self.act_rotate_180.setToolTip(tr("旋转纸张 180°"))
         self.act_rotate_180.triggered.connect(lambda: self._rotate_page(ROTATE_180))
 
         self.act_undo = st.createUndoAction(self, tr("撤销"))
@@ -345,8 +354,7 @@ class MainWindow(QMainWindow):
         self.act_stroke_edit.setCheckable(True)
         self.act_stroke_edit.setShortcut("E")
         self.act_stroke_edit.setToolTip(
-            tr("进入笔画编辑：鼠标下的笔画自动高亮，点击确认选中；可移动/缩放/"
-            "旋转/弯折，Delete 删除选中笔画（E 或 Esc 退出）"))
+            tr("编辑单条笔画（E 进入，Esc 退出）"))
         self.act_stroke_edit.toggled.connect(self._toggle_stroke_edit)
 
         self.act_select_all = QAction(tr("全选"), self)
@@ -444,31 +452,40 @@ class MainWindow(QMainWindow):
         self.act_show_perturb_panel.triggered.connect(self._toggle_perturb_panel)
 
         # -- 富内容 --
-        self.act_insert_md = QAction(tr("插入 Markdown / 表格…"), self)
+        self.act_insert_md = QAction(tr("插入 Markdown / 表格"), self)
         self.act_insert_md.setShortcut("Ctrl+M")
         self.act_insert_md.triggered.connect(lambda: self._insert_content(KIND_MARKDOWN))
 
-        self.act_insert_eq = QAction(tr("插入公式…"), self)
+        self.act_insert_eq = QAction(tr("插入公式"), self)
         self.act_insert_eq.setShortcut("Ctrl+E")
         self.act_insert_eq.triggered.connect(lambda: self._insert_content(KIND_EQUATION))
 
-        self.act_insert_tex = QAction(tr("插入 LaTeX 文档…"), self)
+        self.act_insert_tex = QAction(tr("插入 LaTeX 文档"), self)
         self.act_insert_tex.triggered.connect(lambda: self._insert_content(KIND_LATEX))
 
-        self.act_insert_tikz = QAction(tr("插入 TikZ 图形…"), self)
+        self.act_insert_tikz = QAction(tr("插入 TikZ 图形"), self)
         self.act_insert_tikz.setToolTip(tr("用 TikZ 画几何图形/流程图/坐标图（需 TeX 工具链）"))
         self.act_insert_tikz.triggered.connect(lambda: self._insert_content(KIND_TIKZ))
 
-        self.act_import_svg = QAction(tr("导入 SVG 矢量图…"), self)
+        self.act_import_svg = QAction(tr("导入 SVG 矢量图"), self)
         self.act_import_svg.setShortcut("Ctrl+Shift+I")
         self.act_import_svg.triggered.connect(lambda: self._insert_content(KIND_SVG))
 
+        self.act_import_pdf = QAction(tr("导入 PDF 矢量图"), self)
+        self.act_import_pdf.triggered.connect(lambda: self._insert_content(KIND_PDF))
+
+        self.act_import_dxf = QAction(tr("导入 CAD DXF"), self)
+        self.act_import_dxf.triggered.connect(lambda: self._insert_content(KIND_DXF))
+
         # -- 参考层（只对齐，不书写） --
-        self.act_add_ref_image = QAction(tr("添加参考图片…"), self)
+        self.act_add_ref_image = QAction(tr("添加参考图片"), self)
         self.act_add_ref_image.triggered.connect(self._add_reference_image)
 
-        self.act_add_ref_svg = QAction(tr("添加参考 SVG…"), self)
+        self.act_add_ref_svg = QAction(tr("添加参考 SVG"), self)
         self.act_add_ref_svg.triggered.connect(self._add_reference_svg)
+
+        self.act_add_ref_pdf = QAction(tr("添加参考 PDF"), self)
+        self.act_add_ref_pdf.triggered.connect(self._add_reference_pdf)
 
         self.act_show_reference = QAction(tr("显示参考层面板"), self)
         self.act_show_reference.setCheckable(True)
@@ -488,6 +505,12 @@ class MainWindow(QMainWindow):
 
         self.act_export_svg = QAction(tr("导出为 SVG…"), self)
         self.act_export_svg.triggered.connect(lambda: self._export_image("svg"))
+
+        self.act_export_pdf = QAction(tr("导出为 PDF…"), self)
+        self.act_export_pdf.triggered.connect(lambda: self._export_image("pdf"))
+
+        self.act_export_dxf = QAction(tr("导出为 DXF…"), self)
+        self.act_export_dxf.triggered.connect(lambda: self._export_image("dxf"))
 
         self.act_send_job = QAction(tr("发送到机器"), self)
         self.act_send_job.triggered.connect(self._send_job)
@@ -574,9 +597,18 @@ class MainWindow(QMainWindow):
             (self.act_undo, "undo"), (self.act_redo, "redo"),
             (self.act_new, "new"), (self.act_open, "open"),
             (self.act_save, "save"), (self.act_new_text, "new_text"),
-            (self.act_edit_text, "edit_text"), (self.act_insert_md, "insert_md"),
+            (self.act_edit_text, "edit_text"),
+            (self.act_import_font, "import_font"),
+            (self.act_insert_md, "insert_md"),
             (self.act_insert_eq, "insert_eq"),
+            (self.act_insert_tex, "insert_tex"),
+            (self.act_insert_tikz, "insert_tikz"),
+            (self.act_import_svg, "import_svg"),
+            (self.act_import_pdf, "import_pdf"),
+            (self.act_import_dxf, "import_dxf"),
             (self.act_add_ref_image, "add_ref_image"),
+            (self.act_add_ref_svg, "add_ref_svg"),
+            (self.act_add_ref_pdf, "add_ref_pdf"),
             (self.act_duplicate, "duplicate"), (self.act_delete, "delete"),
             (self.act_stroke_edit, "stroke_edit"),
             (self.act_raise, "raise"), (self.act_lower, "lower"),
@@ -613,6 +645,8 @@ class MainWindow(QMainWindow):
         m_file.addAction(self.act_export_gcode)
         m_file.addAction(self.act_export_png)
         m_file.addAction(self.act_export_svg)
+        m_file.addAction(self.act_export_pdf)
+        m_file.addAction(self.act_export_dxf)
         m_file.addSeparator()
         m_file.addAction(self.act_quit)
 
@@ -637,9 +671,12 @@ class MainWindow(QMainWindow):
         m_insert.addAction(self.act_insert_tex)
         m_insert.addAction(self.act_insert_tikz)
         m_insert.addAction(self.act_import_svg)
+        m_insert.addAction(self.act_import_pdf)
+        m_insert.addAction(self.act_import_dxf)
         m_insert.addSeparator()
         m_insert.addAction(self.act_add_ref_image)
         m_insert.addAction(self.act_add_ref_svg)
+        m_insert.addAction(self.act_add_ref_pdf)
 
         m_obj = mb.addMenu(tr("对象(&O)"))
         m_obj.addAction(self.act_raise)
@@ -950,6 +987,7 @@ class MainWindow(QMainWindow):
         # 起点模式/坐标/轴映射变化会改变「机器→页面」映射，
         # 需重画画布上的起点标记与机械原点
         self.machine_panel.startPointChanged.connect(self._on_machine_config_changed)
+        self.machine_panel.startPointEdited.connect(self._mark_dirty)
         # MachinePanel 内部已自带三段式单滚动区（顶部分段+中间滚动+底部常驻作业栏），
         # 外层不再重复包 QScrollArea，彻底消除双层嵌套滚动。
         self.machine_dock.setWidget(self.machine_panel)
@@ -964,6 +1002,7 @@ class MainWindow(QMainWindow):
         self.reference_dock = self.reference_panel
         self.reference_panel.addImageRequested.connect(self._add_reference_image)
         self.reference_panel.addSvgRequested.connect(self._add_reference_svg)
+        self.reference_panel.addPdfRequested.connect(self._add_reference_pdf)
         self.addDockWidget(Qt.LeftDockWidgetArea, self.reference_dock)
         self.tabifyDockWidget(self.font_panel, self.reference_dock)
         self.controller.documentChanged.connect(self.reference_panel.refresh_if_changed)
@@ -1051,14 +1090,34 @@ class MainWindow(QMainWindow):
             apply_perturb(o, params, self.font_manager)
             entries.append((o, old, snapshot_object(o)))
         key = "global-perturb:" + ",".join(sorted(o.id for o in objs))
-        self.controller.replace_objects(entries, tr("调整手写扰动"), merge_key=key)
+        self._applying_global_perturb = True
+        try:
+            self.controller.replace_objects(entries, tr("调整手写扰动"), merge_key=key)
+        finally:
+            self._applying_global_perturb = False
         self.canvas.sync_scene()
 
+    def _sync_global_perturb_on_history(self, _idx: int) -> None:
+        """撤销/重做或外部命令改动对象后同步全局面板，防止陈旧面板状态反写对象。"""
+        if getattr(self, "_applying_global_perturb", False):
+            return
+        self.global_perturb.cancel_pending()
+        self._sync_global_perturb_to_selection()
+
     def _sync_global_perturb_to_selection(self) -> None:
-        """选择变化时，把选中对象的扰动参数回填到全局面板。"""
+        """选择变化时，把选中对象的扰动参数与展示模式同步到全局面板。"""
         objs = self._perturbable_objects()
-        if objs:
-            self._load_global_perturb_from(objs[0])
+        if not objs:
+            self.global_perturb.set_mode("all")
+            return
+        modes = {perturb_mode_for_object(o) for o in objs}
+        if len(modes) == 1:
+            mode = next(iter(modes))
+        elif modes <= {"vector", "strokes"}:
+            mode = "strokes"
+        else:
+            mode = "all"
+        self._load_global_perturb_from(objs[0], mode=mode)
 
     # ----------------------------------------------------------------- slots
     def _on_mouse_moved(self, p) -> None:
@@ -1122,13 +1181,18 @@ class MainWindow(QMainWindow):
 
     @staticmethod
     def _object_item_label(obj) -> str:
+        from ..fonts.builder import sanitize_display_name
         flags = []
         if not obj.visible:
             flags.append(tr("隐藏"))
         if obj.locked:
             flags.append(tr("锁定"))
         suffix = ("  [" + "/".join(flags) + "]") if flags else ""
-        return trf('{v0}  ({v1} 笔){v2}', v0=obj.name, v1=len(obj.local_strokes), v2=suffix)
+        # 兼容旧版项目文件中已经写入的含 PUA 乱码对象名，展示前统一清洗兜底
+        disp_name = sanitize_display_name(obj.name or "")
+        if disp_name in ("", "文本：", "文本:", "Text:", "Text："):
+            disp_name = tr("文本")
+        return trf('{v0}  ({v1} 笔){v2}', v0=disp_name, v1=len(obj.local_strokes), v2=suffix)
 
     def _on_object_item_changed(self, item) -> None:
         obj = self.controller.doc.find(item.data(Qt.UserRole))
@@ -1462,7 +1526,7 @@ class MainWindow(QMainWindow):
             self.canvas.sync_scene()
             self._report_missing(obj)
         elif kind in (SOURCE_MARKDOWN, SOURCE_EQUATION, SOURCE_SVG,
-                      SOURCE_LATEX, SOURCE_TIKZ):
+                      SOURCE_LATEX, SOURCE_TIKZ, SOURCE_PDF, SOURCE_DXF):
             self._edit_content(obj)
         elif supports_perturb(obj):
             # 静态/矢量图形：直接打开扰动面板（手绘线条效果）
@@ -1473,11 +1537,12 @@ class MainWindow(QMainWindow):
                 trf('「{v0}」是静态图形，无可编辑的源内容。\n可拖动/缩放/旋转，或使用扰动菜单。', v0=obj.name))
 
     def _edit_content(self, obj) -> None:
-        """重新打开富内容对话框编辑（Markdown/公式/SVG）。"""
+        """重新打开富内容对话框编辑（Markdown/公式/SVG/PDF/DXF）。"""
         kind = obj.source.kind
         ui_kind = {SOURCE_MARKDOWN: KIND_MARKDOWN, SOURCE_EQUATION: KIND_EQUATION,
                    SOURCE_SVG: KIND_SVG, SOURCE_LATEX: KIND_LATEX,
-                   SOURCE_TIKZ: KIND_TIKZ}.get(kind, KIND_MARKDOWN)
+                   SOURCE_TIKZ: KIND_TIKZ, SOURCE_PDF: KIND_PDF,
+                   SOURCE_DXF: KIND_DXF}.get(kind, KIND_MARKDOWN)
         dlg = ContentDialog(self.font_manager, initial_kind=ui_kind, parent=self)
         dlg.load_from_object(obj)
         if dlg.exec() != ContentDialog.Accepted:
@@ -1485,7 +1550,9 @@ class MainWindow(QMainWindow):
         payload = dlg.payload()
         if kind == SOURCE_MARKDOWN:
             self._remember_font_chain(payload.data.get("font_names"))
-        new_obj = self._build_content_object(payload)
+        new_obj = self._build_content_object(
+            payload, imported=self._dialog_cached_import(dlg, payload),
+        )
         if new_obj is None or not new_obj.local_strokes:
             return
         before = snapshot_object(obj)
@@ -1703,7 +1770,7 @@ class MainWindow(QMainWindow):
 
     # 这些来源的笔画由源内容重新生成（调扰动/换种子/打开项目都会重渲染），
     # 手工编辑必须记进编辑层，否则会被重生成冲刷掉
-    _REGENERATED_KINDS = ("text", "markdown", "equation", "latex", "svg", "tikz")
+    _REGENERATED_KINDS = ("text", "markdown", "equation", "latex", "svg", "tikz", "pdf", "dxf")
 
     def _record_stroke_edit(self, obj, index, *, local_stroke=None,
                             delete: bool = False, display_len: int = 0) -> None:
@@ -1847,7 +1914,9 @@ class MainWindow(QMainWindow):
         if kind == KIND_MARKDOWN:
             self._remember_font_chain(payload.data.get("font_names"))
         try:
-            obj = self._build_content_object(payload)
+            obj = self._build_content_object(
+                payload, imported=self._dialog_cached_import(dlg, payload),
+            )
         except Exception as exc:
             QMessageBox.critical(self, tr("插入失败"), str(exc))
             return
@@ -1860,7 +1929,12 @@ class MainWindow(QMainWindow):
         self.canvas.select_object(obj)
         self._report_missing(obj)
 
-    def _build_content_object(self, payload):
+    @staticmethod
+    def _dialog_cached_import(dlg, payload):
+        fn = getattr(dlg, "cached_import", None)
+        return fn(payload) if callable(fn) else None
+
+    def _build_content_object(self, payload, imported=None):
         d = payload.data
         if payload.kind == KIND_MARKDOWN:
             style = MarkdownStyle(size=float(d.get("size", 4.0)),
@@ -1912,6 +1986,38 @@ class MainWindow(QMainWindow):
                 wobble_amplitude=float(d.get("wobble_amplitude", 0.0)),
                 wobble_wavelength=float(d.get("wobble_wavelength", 20.0)),
                 perturb=PerturbParams.from_data(d.get("perturb")),
+                imported=imported,
+            )
+        if payload.kind == KIND_PDF:
+            path = d.get("path", "")
+            if not path:
+                raise ValueError(tr("未选择 PDF 文件"))
+            return make_pdf_object(
+                path,
+                page_index=int(d.get("page_index", 0) or 0),
+                target_width_mm=d.get("target_width"),
+                wobble_amplitude=float(d.get("wobble_amplitude", 0.0)),
+                wobble_wavelength=float(d.get("wobble_wavelength", 20.0)),
+                perturb=PerturbParams.from_data(d.get("perturb")),
+                text_mode=str(d.get("text_mode", "auto") or "auto"),
+                font_names=d.get("font_names") or None,
+                manager=self.font_manager,
+                text_scale=float(d.get("text_scale", 1.0) or 1.0),
+                imported=imported,
+            )
+        if payload.kind == KIND_DXF:
+            path = d.get("path", "")
+            if not path:
+                raise ValueError(tr("未选择 CAD DXF 文件"))
+            return make_dxf_object(
+                path,
+                target_width_mm=d.get("target_width"),
+                unit_override=d.get("unit_override"),
+                layers=d.get("layers"),
+                wobble_amplitude=float(d.get("wobble_amplitude", 0.0)),
+                wobble_wavelength=float(d.get("wobble_wavelength", 20.0)),
+                perturb=PerturbParams.from_data(d.get("perturb")),
+                imported=imported,
             )
         return None
 
@@ -1983,10 +2089,10 @@ class MainWindow(QMainWindow):
         else:
             params = resolve_perturb(obj) or PerturbParams()
             from .perturb_panel import PerturbDialog
-            hint = object_reference_size(obj)
-            is_vec = obj.source.kind in ("svg", "static", "tikz")
+            hint = object_perturb_size_hint(obj)
+            mode = perturb_mode_for_object(obj)
             dlg = PerturbDialog(params, title=trf('手写扰动 — {v0}', v0=obj.name),
-                                size_hint=hint, parent=self, vector_only=is_vec)
+                                size_hint=hint, parent=self, mode=mode)
             if dlg.exec() != PerturbDialog.Accepted:
                 return
             apply_perturb(obj, dlg.result_params(), self.font_manager)
@@ -2006,7 +2112,7 @@ class MainWindow(QMainWindow):
             if p is None:
                 continue
             if not p.enabled:
-                p = PerturbParams.natural(object_reference_size(o), seed=p.seed)
+                p = PerturbParams.natural(object_perturb_size_hint(o), seed=p.seed)
             p.seed = (p.seed * 1103515245 + 12345) % (2 ** 31)
             before = snapshot_object(o)
             apply_perturb(o, p, self.font_manager)
@@ -2033,21 +2139,18 @@ class MainWindow(QMainWindow):
 
     # --------------------------------------------------- 全局面板 ↔ 选中对象
     def _perturb_size_hint(self, obj) -> float:
-        """扰动「尺寸提示」：文本用字号，矢量用内容特征尺寸。"""
-        if obj.source.kind == "text":
-            try:
-                return TextSpec.from_data(obj.source.data).size
-            except Exception:
-                return 10.0
-        return object_reference_size(obj)
+        """扰动「尺寸提示」：文本/Markdown/公式取真实字号，矢量取稳健参考尺度。"""
+        return object_perturb_size_hint(obj)
 
-    def _load_global_perturb_from(self, obj) -> None:
+    def _load_global_perturb_from(self, obj, *, mode: str | None = None) -> None:
         """把对象当前的扰动参数回填到全局面板（切换选择时调用）。"""
         p = resolve_perturb(obj)
         if p is None:
             return
-        self.global_perturb.set_params(p)
+        target_mode = mode if mode is not None else perturb_mode_for_object(obj)
+        self.global_perturb.set_mode(target_mode)
         self.global_perturb.set_size_hint(self._perturb_size_hint(obj))
+        self.global_perturb.set_params(p)
 
     # ------------------------------------------------------------ 文件命令
     def _window_title(self) -> str:
@@ -2489,7 +2592,7 @@ class MainWindow(QMainWindow):
         self._on_machine_config_changed()
         self.settings.set_page_size(new_w, new_h)
         self.statusBar().showMessage(
-            trf('已{v0}旋转纸张：{v1:.0f}×{v2:.0f} mm（{v3} 个对象、{v4} 个参考图随之旋转；机械原点保持在左上角）', v0=label, v1=new_w, v2=new_h, v3=len(objs), v4=len(refs)), 5000)
+            trf('已{v0}旋转纸张（{v1:.0f}×{v2:.0f} mm）', v0=label, v1=new_w, v2=new_h), 5000)
 
     # ------------------------------------------------------------ 参考层
     def _add_reference_image(self) -> None:
@@ -2508,9 +2611,35 @@ class MainWindow(QMainWindow):
             return
         self._add_reference(path, REF_KIND_SVG)
 
-    def _add_reference(self, path: str, kind: str) -> None:
+    def _add_reference_pdf(self) -> None:
+        from PySide6.QtWidgets import QInputDialog
+        path, _ = QFileDialog.getOpenFileName(
+            self, tr("添加参考 PDF"), filedialog.start_dir(),
+            tr("PDF 文档 (*.pdf);;所有文件 (*)"))
+        if not path:
+            return
+        page_idx = 0
         try:
-            ref = make_reference_from_file(path, kind=kind)
+            from ..content.pdf_import import pdf_page_count
+            total = pdf_page_count(path)
+            if total > 1:
+                num, ok = QInputDialog.getInt(
+                    self, tr("选择 PDF 页码"),
+                    trf("该 PDF 共 {v0} 页，请输入要作为参考底图的页码：", v0=total),
+                    1, 1, total,
+                )
+                if not ok:
+                    return
+                page_idx = num - 1
+        except Exception:
+            pass
+        self._add_reference(path, REF_KIND_PDF, page_index=page_idx)
+
+    def _add_reference(self, path: str, kind: str,
+                       page_index: int = 0) -> None:
+        try:
+            ref = make_reference_from_file(path, kind=kind,
+                                           page_index=page_index)
         except Exception as exc:
             QMessageBox.critical(self, tr("添加参考图失败"), str(exc))
             return
@@ -2849,7 +2978,8 @@ class MainWindow(QMainWindow):
         cfg = self.machine_panel.current_config()
         mx, my = marker[0], marker[1]
         try:
-            # 抬笔后再移动，避免划伤纸张
+            # 先取消落笔停留定时器，再显式抬笔后移动，避免划伤纸张或滞后抬笔
+            self.machine_panel.cancel_pen_test()
             for line in cfg.pen_up_lines():
                 link.send_line(line)
             link.goto(mx, my, feed=cfg.travel_feed)
@@ -2928,9 +3058,10 @@ class MainWindow(QMainWindow):
                                            self.machine_panel.current_start_point())
         except Exception:
             logging.getLogger(__name__).exception("恢复机器配置失败，使用默认值")
-        # 面板散项（点动步长/速度、连接选项、单步/休眠、波特率、参数读取模式）
+        # 面板散项（点动步长/速度、连接选项、单步/休眠、波特率、参数读取模式、分页卡片）
         try:
             self.machine_panel.apply_panel_state(self.settings.panel_state())
+            self.machine_panel.set_card_indices(*self.settings.machine_cards())
             self.machine_panel.set_baud(self.settings.baud())
             self.machine_panel.set_param_load_mode(self.settings.param_load_mode())
         except Exception:
@@ -2960,17 +3091,47 @@ class MainWindow(QMainWindow):
         self.settings.set_font_search_dirs(dirs)
         self.settings.set_font_pinned(self.font_manager.pinned_names())
         self.settings.set_font_hidden(self.font_manager.hidden_names())
+        # 若 AI 工具曾以 persist=False 临时覆写过部分字段，仅对用户未再手动改动的
+        # 临时覆写字段还原为磁盘原值；用户后续手动调整的起点、步长与其它参数照常持久化。
+        cfg = self.machine_panel.current_config()
+        sp = self.machine_panel.current_start_point()
+        pstate = self.machine_panel.panel_state()
+        baud = self.machine_panel.baud()
+        load_mode = self.machine_panel.param_load_mode()
+        overrides = getattr(self, "_session_only_overrides", None)
+        if isinstance(overrides, dict) and overrides:
+            def _same_val(a, b) -> bool:
+                if isinstance(a, float) or isinstance(b, float):
+                    try:
+                        return abs(float(a) - float(b)) < 1e-9
+                    except (TypeError, ValueError):
+                        return False
+                return a == b
+
+            for okey, (disk_val, over_val) in overrides.items():
+                if okey.startswith("cfg:"):
+                    attr = okey[4:]
+                    if hasattr(cfg, attr) and _same_val(getattr(cfg, attr), over_val):
+                        setattr(cfg, attr, disk_val)
+                elif okey.startswith("panel:"):
+                    pkey = okey[6:]
+                    if pkey in pstate and _same_val(pstate[pkey], over_val):
+                        pstate[pkey] = disk_val
+                elif okey == "baud" and _same_val(baud, over_val):
+                    baud = disk_val
+                elif okey == "param_load_mode" and _same_val(load_mode, over_val):
+                    load_mode = disk_val
         try:
-            self.settings.save_machine(self.machine_panel.current_config(),
-                                       self.machine_panel.current_start_point())
+            self.settings.save_machine(cfg, sp)
         except Exception:
             pass
-        # 面板散项（点动步长/速度、连接选项、单步/休眠）——不属于
+        # 面板散项（点动步长/速度、连接选项、单步/休眠、分页卡片）——不属于
         # GCodeConfig，单独持久化，避免用户每次重开都要重设
         try:
-            self.settings.set_panel_state(**self.machine_panel.panel_state())
-            self.settings.set_baud(self.machine_panel.baud())
-            self.settings.set_param_load_mode(self.machine_panel.param_load_mode())
+            self.settings.set_panel_state(**pstate)
+            self.settings.set_machine_cards(*self.machine_panel.card_indices())
+            self.settings.set_baud(baud)
+            self.settings.set_param_load_mode(load_mode)
         except Exception:
             pass
         try:
@@ -3026,6 +3187,7 @@ class MainWindow(QMainWindow):
         # 断开串口：不主动断的话读线程是 daemon、串口不会关闭，
         # 作业还在控制器缓冲里就会继续写
         try:
+            self.machine_panel.ensure_pen_up_if_dwelling()
             self.machine_panel.cancel_pen_test()
             self.machine_panel.link.disconnect()
         except Exception:
@@ -3181,9 +3343,9 @@ class MainWindow(QMainWindow):
             trf('已导出 {v0} 行到\n{v1}\n绘制 {v2:.1f} mm，空程 {v3:.1f} mm', v0=len(result.lines), v1=path, v2=result.draw_length, v3=result.travel_length))
 
     def _export_image(self, fmt: str) -> None:
-        """导出整页为 PNG（位图，分辨率可选）或 SVG（矢量）。
+        """导出整页为 PNG（位图，分辨率可选）或 SVG / PDF / CAD DXF（矢量）。
 
-        两种格式都先在选项对话框里确认（PNG 选分辨率，都可选透明背景）。
+        四种格式都先在选项对话框里确认（PNG 选分辨率，PNG/SVG/PDF 可选透明背景）。
         与 G-code 导出的取源一致：先提交挂起的扰动编辑，确保导出内容
         与画布上所见相同。
         """
@@ -3192,13 +3354,24 @@ class MainWindow(QMainWindow):
             return
         from PySide6.QtWidgets import QFileDialog, QMessageBox
 
-        from ..export import save_page_png, save_page_svg
+        from ..export import (
+            save_page_dxf,
+            save_page_pdf,
+            save_page_png,
+            save_page_svg,
+        )
         from .export_dialog import ExportOptionsDialog
 
         doc = self.controller.doc
         if fmt == "png":
             title, filt, default = (tr("导出为 PNG"), tr("PNG 图片 (*.png)"),
                                     "output.png")
+        elif fmt == "pdf":
+            title, filt, default = (tr("导出为 PDF"), tr("PDF 文档 (*.pdf)"),
+                                    "output.pdf")
+        elif fmt == "dxf":
+            title, filt, default = (tr("导出为 DXF"), tr("CAD DXF (*.dxf)"),
+                                    "output.dxf")
         else:
             title, filt, default = (tr("导出为 SVG"), tr("SVG 矢量图 (*.svg)"),
                                     "output.svg")
@@ -3210,7 +3383,8 @@ class MainWindow(QMainWindow):
         dpi, transparent = choice
         if fmt == "png":
             self.settings.set_png_export_dpi(dpi)   # 记住本次选择
-        self.settings.set_export_transparent(transparent)
+        if fmt != "dxf":
+            self.settings.set_export_transparent(transparent)
 
         path, _ = QFileDialog.getSaveFileName(
             self, title, filedialog.path_for(default), filt)
@@ -3225,11 +3399,17 @@ class MainWindow(QMainWindow):
                 w, h = save_page_png(doc, path, float(dpi),
                                      transparent=transparent)
                 detail = trf('{v0}×{v1} 像素（{v2} DPI）', v0=w, v1=h, v2=dpi)
+            elif fmt == "pdf":
+                n = save_page_pdf(doc, path, transparent=transparent)
+                detail = trf('{v0} 个对象，1:1 物理尺寸', v0=n)
+            elif fmt == "dxf":
+                n = save_page_dxf(doc, path)
+                detail = trf('{v0} 个对象，1 单位 = 1 mm', v0=n)
             else:
                 n = save_page_svg(doc, path, transparent=transparent)
                 detail = trf('{v0} 个对象，1 单位 = 1 mm', v0=n)
-            if transparent:
-                detail += "\n透明背景"
+            if transparent and fmt != "dxf":
+                detail += "\n" + tr("透明背景")
         except Exception as exc:
             QMessageBox.critical(self, tr("导出失败"), str(exc))
             return
@@ -3275,6 +3455,7 @@ class MainWindow(QMainWindow):
             return
         if not self._warn_bounds():
             return
+        self.machine_panel.ensure_pen_up_if_dwelling()
         self.machine_panel.cancel_pen_test()
         self.global_perturb.flush()
         if self._start_machine_xy() is None:
@@ -3310,6 +3491,7 @@ class MainWindow(QMainWindow):
         if link.state.value in ("running", "paused"):
             QMessageBox.information(self, tr("正在发送"), tr("已有作业在发送中。"))
             return False
+        self.machine_panel.ensure_pen_up_if_dwelling()
         self.machine_panel.cancel_pen_test()
         try:
             link.load_job(

@@ -19,12 +19,12 @@ from __future__ import annotations
 from typing import Any, Optional
 
 from ..core.document import DocumentObject
-from ..core.strokes import Stroke
+from ..core.strokes import ROLE_GLYPH, Stroke
 from .engine import perturb_strokes
 from .params import PerturbParams
 
 # 这些来源的扰动直接由各自的构建器（按 source 重建）负责
-_CONTENT_KINDS = {"markdown", "equation", "latex", "svg", "tikz"}
+_CONTENT_KINDS = {"markdown", "equation", "latex", "svg", "tikz", "pdf", "dxf"}
 _TEXT_KIND = "text"
 # 原始笔画缓存的键名（仅静态/矢量对象使用）
 BASE_STROKES_KEY = "base_strokes"
@@ -72,11 +72,83 @@ def resolve_perturb(obj: DocumentObject) -> Optional[PerturbParams]:
 
 
 def object_reference_size(obj: DocumentObject) -> float:
-    """对象特征尺寸(mm)，用于把「手绘线条」预设换算成合适的振幅。"""
+    """对象几何特征尺寸(mm)（包围盒较短边，用于兼容外部尺寸估算）。"""
     box = obj.local_bbox()
     if box.is_empty:
         return 10.0
     return max(1.0, min(box.width, box.height) or max(box.width, box.height))
+
+
+def object_perturb_size_hint(obj: DocumentObject) -> float:
+    """返回换算扰动预设所用的字号/尺度提示(mm)。
+
+    * 纯文本 / Markdown / 公式：取真实正文字号，绝不拿整张表格或整页的
+      包围盒短边充当字号（否则 80mm 高表格会把 4mm 表格字笔画抖散）。
+    * LaTeX / TikZ / PDF：取内容参考字号（6mm），避免大画幅把字符/笔画
+      扰动放大到失真。
+    * 纯矢量图形（SVG / DXF / static / freehand）：取稳定参考尺度 10mm；
+      图形线条起伏本身是物理绝对毫米量，不随画幅盲目放大。
+    """
+    kind = obj.source.kind
+    data = obj.source.data or {}
+    if kind == _TEXT_KIND:
+        try:
+            from ..fonts.builder import TextSpec
+            return max(1.0, float(TextSpec.from_data(data).size))
+        except Exception:
+            return 10.0
+    if kind == "markdown":
+        try:
+            st = data.get("style") or {}
+            return max(1.0, float(st.get("size", 4.0) or 4.0))
+        except Exception:
+            return 4.0
+    if kind == "equation":
+        try:
+            return max(1.0, float(data.get("size", 5.0) or 5.0))
+        except Exception:
+            return 5.0
+    if kind in ("latex", "tikz", "pdf"):
+        return 6.0
+    return 10.0
+
+
+def _has_glyph_strokes(obj: DocumentObject) -> bool:
+    """检查对象是否包含字形笔画（优先读未抽稀渲染缓存，避免旧存档丢失 role）。"""
+    cached = obj.meta.get("render_cache") if isinstance(obj.meta, dict) else None
+    if isinstance(cached, dict) and isinstance(cached.get("strokes"), list):
+        return any(s.role == ROLE_GLYPH for s in cached["strokes"])
+    return any(s.role == ROLE_GLYPH for s in obj.local_strokes)
+
+
+def perturb_mode_for_object(obj: DocumentObject) -> str:
+    """判断对象适用的扰动面板展示模式：``'text'`` / ``'vector'`` / ``'strokes'`` / ``'all'``。
+
+    * ``text``：纯文本对象（走 ``perturb_layout``，无图形结构线，隐藏「线条手绘」分组）。
+    * ``vector``：纯矢量图形（无字形笔画，隐藏字符/行/基线分组并将线条置顶，
+      由顶部预设直接控制）。
+    * ``strokes``：含文字的笔画级混合对象（公式、LaTeX、含重排文字的 PDF/TikZ；
+      当前走 ``perturb_strokes``，不读取字符/行级参数，故隐藏无效的字符/行/基线分组，
+      但保留「线条手绘」独立档位以便文字笔画与图形线条分开调）。
+    * ``all``：完整混合排版对象（Markdown 正文与表格；文字走 ``perturb_layout``，
+      表格线走 ``perturb_strokes``，全部参数生效并带独立线条档位）。
+    """
+    kind = obj.source.kind
+    if kind == _TEXT_KIND:
+        return "text"
+    if kind == "markdown":
+        return "all"
+    if kind in ("svg", "dxf", "static", "freehand"):
+        return "vector"
+    if kind in ("equation", "latex"):
+        return "strokes"
+    if kind == "pdf":
+        if (obj.source.data or {}).get("text_mode") == "none":
+            return "vector"
+        return "strokes" if _has_glyph_strokes(obj) else "vector"
+    if kind == "tikz":
+        return "strokes" if _has_glyph_strokes(obj) else "vector"
+    return "all"
 
 
 # ---------------------------------------------------------------------------
