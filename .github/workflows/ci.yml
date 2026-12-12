@@ -39,6 +39,8 @@ jobs:
         run: python -m pyflakes writerstudio/ scripts/ tests/ tools/ main.py
       - name: 核对 pyproject.toml 与 __version__ 一致性
         run: python scripts/check_version.py
+      - name: 运行 Rust 原生库单元测试
+        run: cargo test --manifest-path native/Cargo.toml
 
   test:
     name: 测试（${{ matrix.os }} / Python ${{ matrix.python-version }}）

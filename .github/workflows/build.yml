@@ -27,7 +27,7 @@ concurrency:
 
 jobs:
   preflight:
-    # 极速前置门禁（~10s）：静态检查 + 版本号一致性校验（tag 触发时不一致直接阻断）
+    # 极速前置门禁（~15s）：静态检查 + 版本号一致性校验 + Rust 单元测试
     name: 静态检查与版本核对
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -47,10 +47,13 @@ jobs:
           else
             python scripts/check_version.py
           fi
+      - name: 运行 Rust 原生库单元测试
+        run: cargo test --manifest-path native/Cargo.toml
 
   test:
-    # 发布门禁：标签/手动构建前先跑全量测试（与 ci.yml 共用同一环境定义，含 MCP 桥端到端测试）
+    # 发布门禁：与三平台构建并行执行，release 任务严格等待门禁测试全部通过
     name: 门禁测试
+    needs: preflight
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -65,7 +68,7 @@ jobs:
 
   build-linux:
     name: 构建（Linux x86_64）
-    needs: [preflight, test]
+    needs: preflight
     runs-on: ubuntu-latest
     container: "ubuntu:22.04"
     timeout-minutes: 45
@@ -170,13 +173,14 @@ jobs:
         with:
           name: WriterStudio-linux64
           retention-days: 14
+          compression-level: 0   # tar.gz 与 AppImage 均已压缩，跳过二次压缩提速上传
           path: |
             WriterStudio-linux64.tar.gz
             dist/WriterStudio-x86_64.AppImage
           if-no-files-found: error
 
   smoke-linux:
-    # 干净容器里把 AppImage（GUI + MCP）与目录版 MCP 桥真正跑起来。
+    # 干净容器里把 AppImage（GUI + Rust 原生库 + QtPdf + MCP）与目录版 MCP 桥真正跑起来。
     # 仅依赖 build-linux，不必等最慢的 Windows 构建完成才启动。
     name: 冒烟自检（干净 Linux 容器）
     needs: build-linux
@@ -187,14 +191,14 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           name: WriterStudio-linux64
-      - name: AppImage 无桌面启动自检（GUI + MCP 桥）
+      - name: AppImage 无桌面启动自检（GUI + 原生库 + QtPdf + MCP 桥）
         run: |
           APP=$(find . -name 'WriterStudio-*.AppImage' | head -n 1)
           test -n "$APP"
           chmod +x "$APP"
-          echo "Testing AppImage GUI: $APP"
+          echo "Testing AppImage GUI + native + QtPdf: $APP"
           APPIMAGE_EXTRACT_AND_RUN=1 QT_QPA_PLATFORM=offscreen \
-            timeout 120 "$APP" --self-check
+            timeout 120 "$APP" --self-check --require-native
           echo "Testing AppImage MCP bridge: $APP --mcp"
           APPIMAGE_EXTRACT_AND_RUN=1 \
             timeout 60 "$APP" --mcp --self-check
@@ -207,7 +211,7 @@ jobs:
 
   build-windows:
     name: 构建与冒烟（Windows x64）
-    needs: [preflight, test]
+    needs: preflight
     runs-on: windows-latest
     timeout-minutes: 45
     steps:
@@ -221,22 +225,21 @@ jobs:
       - name: 编译 Rust 原生库
         run: python scripts/build_native.py
       - name: 安装项目、AI（MCP）与 PyInstaller
-        run: |
-          python -m pip install -U pip setuptools wheel
-          python -m pip install ".[ai]" "pyinstaller>=6.10"
+        run: python -m pip install ".[ai]" "pyinstaller>=6.10"
       - name: PyInstaller 打包
         run: python -m PyInstaller writerstudio.spec
-      - name: Windows 产物冒烟自检（GUI + MCP 桥）
+      - name: Windows 产物冒烟自检（GUI + 原生库 + QtPdf + MCP 桥）
         env:
           QT_QPA_PLATFORM: offscreen
         run: |
-          python -c "import subprocess; subprocess.run(['dist/WriterStudio.exe', '--self-check'], timeout=120, check=True)"
+          python -c "import subprocess; subprocess.run(['dist/WriterStudio.exe', '--self-check', '--require-native'], timeout=120, check=True)"
           python -c "import subprocess; subprocess.run(['dist/WriterStudioMCP.exe', '--self-check'], timeout=60, check=True)"
       - name: 上传构建产物
         uses: actions/upload-artifact@v7
         with:
           name: WriterStudio-win64-portable
           retention-days: 14
+          compression-level: 0   # PyInstaller 单文件 exe 已内置 zlib 压缩
           path: |
             dist/WriterStudio.exe
             dist/WriterStudioMCP.exe
@@ -244,7 +247,7 @@ jobs:
 
   build-macos:
     name: 构建与冒烟（macOS）
-    needs: [preflight, test]
+    needs: preflight
     runs-on: macos-latest
     timeout-minutes: 45
     steps:
@@ -258,20 +261,18 @@ jobs:
       - name: 编译 Rust 原生库
         run: python3 scripts/build_native.py
       - name: 安装项目、AI（MCP）与 PyInstaller
-        run: |
-          python3 -m pip install -U pip setuptools wheel
-          python3 -m pip install ".[ai]" "pyinstaller>=6.10"
+        run: python3 -m pip install ".[ai]" "pyinstaller>=6.10"
       - name: PyInstaller 打包
         run: python3 -m PyInstaller writerstudio.spec
       - name: Ad-hoc 签名并校验（macOS 未经签名无法启动）
         run: |
           codesign --deep --force -s - dist/WriterStudio.app
           codesign --verify --deep --verbose=2 dist/WriterStudio.app
-      - name: macOS 产物冒烟自检（GUI + MCP 桥）
+      - name: macOS 产物冒烟自检（GUI + 原生库 + QtPdf + MCP 桥）
         env:
           QT_QPA_PLATFORM: offscreen
         run: |
-          python3 -c "import subprocess; subprocess.run(['dist/WriterStudio.app/Contents/MacOS/WriterStudio', '--self-check'], timeout=120, check=True)"
+          python3 -c "import subprocess; subprocess.run(['dist/WriterStudio.app/Contents/MacOS/WriterStudio', '--self-check', '--require-native'], timeout=120, check=True)"
           python3 -c "import subprocess; subprocess.run(['dist/WriterStudio.app/Contents/MacOS/WriterStudioMCP', '--self-check'], timeout=60, check=True)"
       - name: 打包 macOS 压缩包（zip）
         run: cd dist && ditto -c -k --keepParent WriterStudio.app ../WriterStudio-macos.zip
@@ -280,6 +281,7 @@ jobs:
         with:
           name: WriterStudio-macos
           retention-days: 14
+          compression-level: 0   # zip 已压缩，跳过二次压缩
           path: WriterStudio-macos.zip
           if-no-files-found: error
 
@@ -287,7 +289,7 @@ jobs:
     # 仅标签触发：汇总产物、核验齐全、生成校验和并创建/幂等更新 GitHub Release
     name: 发布 GitHub Release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build-linux, smoke-linux, build-windows, build-macos]
+    needs: [preflight, test, build-linux, smoke-linux, build-windows, build-macos]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

@@ -62,12 +62,14 @@ def _apply_desktop_identity(app) -> None:
         pass
 
 
-def _self_check() -> int:
+def _self_check(require_native: bool = False) -> int:
     """无桌面环境的最小启动自检（打包产物冒烟用）。
 
     用 offscreen 平台插件完整构造一次主窗口再关闭，覆盖 Qt 库、平台插件、
     bundled 资源与各面板的构造链。返回 0 即通过。CI 在**干净**容器里对
     AppImage 跑这一步，能抓住「没打 Qt 插件/系统库」这类漏打包问题。
+    传入 ``require_native=True``（``--require-native``）时，额外强制要求
+    Rust 原生动态库与 ``PySide6.QtPdf`` 均成功加载，防止打包产物静默降级。
     """
     import os
     import sys
@@ -77,6 +79,7 @@ def _self_check() -> int:
     try:
         from PySide6.QtWidgets import QApplication
 
+        from . import _native
         from .i18n import update as _i18n_update
         from .settings import Settings
 
@@ -95,10 +98,24 @@ def _self_check() -> int:
         ok = win.isVisible()
         win.close()
         app.processEvents()
+        native_ok = _native.is_available()
+        try:
+            from PySide6.QtPdf import QPdfDocument
+            qtpdf_ok = QPdfDocument is not None
+        except Exception:
+            qtpdf_ok = False
         from .i18n import current_language
         print(f"self-check: {'ok' if ok else 'window not visible'} "
-              f"(language={current_language()})")
-        return 0 if ok else 1
+              f"(language={current_language()}, "
+              f"native={'ok' if native_ok else 'off'}, "
+              f"qtpdf={'ok' if qtpdf_ok else 'off'})")
+        if not ok:
+            return 1
+        if require_native and (not native_ok or not qtpdf_ok):
+            print("self-check failed: --require-native requires native lib "
+                  "and PySide6.QtPdf", file=sys.stderr)
+            return 1
+        return 0
     except Exception:
         traceback.print_exc()
         return 1
@@ -111,7 +128,7 @@ def main() -> int:
 
     # 打包冒烟（CI 用）：不进入事件循环，构造完窗口即退出
     if "--self-check" in sys.argv:
-        return _self_check()
+        return _self_check(require_native="--require-native" in sys.argv)
 
     from PySide6.QtWidgets import QApplication
 
