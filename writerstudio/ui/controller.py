@@ -14,7 +14,14 @@ from PySide6.QtCore import QObject, Signal
 from PySide6.QtGui import QUndoCommand, QUndoStack
 
 from ..i18n import tr, trf
-from ..core.document import Document, DocumentObject, PageSpec
+from ..core.document import (
+    DUPLEX_NONE,
+    Document,
+    DocumentObject,
+    PageData,
+    PageSpec,
+    VALID_DUPLEX_MODES,
+)
 from ..core.geometry import AffineTransform
 from ..core.reference import ReferenceItem
 from ..project import (
@@ -56,11 +63,20 @@ def restore_object(obj: DocumentObject, st: _ObjectState) -> None:
 
 
 class _DocCommand(QUndoCommand):
-    """所有文档命令的基类，持有控制器引用以便在 redo/undo 后发通知。"""
+    """所有文档命令的基类，持有控制器与构造时页面引用，防止跨页撤销/重做错页。"""
 
     def __init__(self, controller: "DocumentController", text: str) -> None:
         super().__init__(text)
         self._ctrl = controller
+        self._page_ref = controller.doc.active_page
+
+    def _ensure_page(self) -> None:
+        """若当前活跃页已切走而命令所属页仍在文档中，自动切回目标页。"""
+        doc = self._ctrl.doc
+        if doc.active_page is not self._page_ref and self._page_ref in doc.pages:
+            idx = doc.pages.index(self._page_ref)
+            doc.switch_page(idx)
+            self._ctrl.pageChanged.emit(idx)
 
     def _notify(self) -> None:
         self._ctrl.notify()
@@ -97,10 +113,12 @@ class AddReferenceCommand(_DocCommand):
         self._index = index
 
     def redo(self) -> None:
+        self._ensure_page()
         self._ctrl.doc.add_reference(self._ref, self._index)
         self._notify()
 
     def undo(self) -> None:
+        self._ensure_page()
         self._index = self._ctrl.doc.remove_reference(self._ref)
         self._notify()
 
@@ -112,10 +130,12 @@ class RemoveReferenceCommand(_DocCommand):
         self._index = controller.doc.references.index(ref)
 
     def redo(self) -> None:
+        self._ensure_page()
         self._index = self._ctrl.doc.remove_reference(self._ref)
         self._notify()
 
     def undo(self) -> None:
+        self._ensure_page()
         self._ctrl.doc.add_reference(self._ref, self._index)
         self._notify()
 
@@ -210,20 +230,22 @@ class ObjectFlagCommand(_DocCommand):
 
 
 class PageCommand(_DocCommand):
-    """整页参数（尺寸/边距/预设名）替换。"""
+    """整页参数（尺寸/边距/预设名/笔记本横线）替换。"""
 
     def __init__(self, controller: "DocumentController",
                  old: PageSpec, new: PageSpec, text: str = "页面设置") -> None:
         super().__init__(controller, tr(text))
-        self._old = old
-        self._new = new
+        self._old = old.clone()
+        self._new = new.clone()
 
     def _apply(self, p: PageSpec) -> None:
+        self._ensure_page()
         page = self._ctrl.doc.page
         page.width = p.width
         page.height = p.height
         page.margin = p.margin
         page.preset_name = p.preset_name
+        page.guide = dict(p.guide) if isinstance(p.guide, dict) else None
         self._notify()
 
     def redo(self) -> None:
@@ -231,6 +253,144 @@ class PageCommand(_DocCommand):
 
     def undo(self) -> None:
         self._apply(self._old)
+
+
+class AddPageCommand(_DocCommand):
+    """插入新页面（或复制页面）到文档。"""
+
+    def __init__(self, controller: "DocumentController", page_data: PageData,
+                 index: int, prev_index: int, text: str = "新建页面") -> None:
+        super().__init__(controller, tr(text))
+        self._pg = page_data
+        self._index = index
+        self._prev_index = prev_index
+
+    def redo(self) -> None:
+        doc = self._ctrl.doc
+        pos = max(0, min(self._index, len(doc.pages)))
+        doc.pages.insert(pos, self._pg)
+        doc.switch_page(pos)
+        self._ctrl.pageChanged.emit(doc.current_page_index)
+        self._notify()
+
+    def undo(self) -> None:
+        doc = self._ctrl.doc
+        if self._pg in doc.pages and len(doc.pages) > 1:
+            doc.pages.remove(self._pg)
+        doc.switch_page(self._prev_index)
+        self._ctrl.pageChanged.emit(doc.current_page_index)
+        self._notify()
+
+
+class RemovePageCommand(_DocCommand):
+    """删除文档中的一页。"""
+
+    def __init__(self, controller: "DocumentController", index: int) -> None:
+        doc = controller.doc
+        label = doc.page_label(index)
+        super().__init__(controller, trf('删除页面：{v0}', v0=label))
+        self._index = int(index)
+        self._pg = doc.pages[self._index]
+        self._prev_active = doc.current_page_index
+
+    def redo(self) -> None:
+        doc = self._ctrl.doc
+        if len(doc.pages) <= 1 or self._pg not in doc.pages:
+            return
+        idx = doc.pages.index(self._pg)
+        doc.remove_page(idx)
+        self._ctrl.pageChanged.emit(doc.current_page_index)
+        self._notify()
+
+    def undo(self) -> None:
+        doc = self._ctrl.doc
+        pos = max(0, min(self._index, len(doc.pages)))
+        if self._pg not in doc.pages:
+            doc.pages.insert(pos, self._pg)
+        doc.switch_page(self._prev_active)
+        self._ctrl.pageChanged.emit(doc.current_page_index)
+        self._notify()
+
+
+class RenamePageCommand(_DocCommand):
+    """修改页面显示名称。"""
+
+    def __init__(self, controller: "DocumentController", index: int, new_name: str) -> None:
+        super().__init__(controller, tr("重命名页面"))
+        self._index = int(index)
+        self._old_name = controller.doc.pages[self._index].name
+        self._new_name = str(new_name or "")
+
+    def redo(self) -> None:
+        doc = self._ctrl.doc
+        if 0 <= self._index < len(doc.pages):
+            doc.pages[self._index].name = self._new_name
+            self._ctrl.pageChanged.emit(doc.current_page_index)
+            self._notify()
+
+    def undo(self) -> None:
+        doc = self._ctrl.doc
+        if 0 <= self._index < len(doc.pages):
+            doc.pages[self._index].name = self._old_name
+            self._ctrl.pageChanged.emit(doc.current_page_index)
+            self._notify()
+
+
+class DuplexRotateCommand(_DocCommand):
+    """设置多页双面奇偶自动旋转 180° 导出模式。"""
+
+    def __init__(self, controller: "DocumentController", new_mode: str) -> None:
+        super().__init__(controller, tr("双面 180° 导出模式"))
+        self._old_mode = controller.doc.duplex_rotate_mode
+        mode = str(new_mode or DUPLEX_NONE)
+        self._new_mode = mode if mode in VALID_DUPLEX_MODES else DUPLEX_NONE
+
+    def redo(self) -> None:
+        self._ctrl.doc.duplex_rotate_mode = self._new_mode
+        self._ctrl.pageChanged.emit(self._ctrl.doc.current_page_index)
+        self._notify()
+
+    def undo(self) -> None:
+        self._ctrl.doc.duplex_rotate_mode = self._old_mode
+        self._ctrl.pageChanged.emit(self._ctrl.doc.current_page_index)
+        self._notify()
+
+
+class ReplacePagesCommand(_DocCommand):
+    """整组替换或批量追加多页内容（供笔记本长文排版向导一步撤销）。"""
+
+    def __init__(
+        self,
+        controller: "DocumentController",
+        new_pages: list[PageData],
+        new_index: int,
+        new_duplex_mode: str,
+        text: str = "笔记本长文排版",
+    ) -> None:
+        super().__init__(controller, tr(text))
+        doc = controller.doc
+        self._old_pages = list(doc.pages)
+        self._old_index = doc.current_page_index
+        self._old_duplex = doc.duplex_rotate_mode
+        self._new_pages = list(new_pages)
+        self._new_index = int(new_index)
+        self._new_duplex = str(new_duplex_mode or DUPLEX_NONE)
+
+    def redo(self) -> None:
+        doc = self._ctrl.doc
+        doc.pages = list(self._new_pages)
+        doc.duplex_rotate_mode = self._new_duplex
+        doc.switch_page(self._new_index)
+        self._ctrl.pageChanged.emit(doc.current_page_index)
+        self._notify()
+
+    def undo(self) -> None:
+        doc = self._ctrl.doc
+        doc.pages = list(self._old_pages)
+        doc.duplex_rotate_mode = self._old_duplex
+        doc.switch_page(self._old_index)
+        self._ctrl.pageChanged.emit(doc.current_page_index)
+        self._notify()
 
 
 class AddObjectCommand(_DocCommand):
@@ -241,10 +401,12 @@ class AddObjectCommand(_DocCommand):
         self._index = index
 
     def redo(self) -> None:
+        self._ensure_page()
         self._ctrl.doc.add(self._obj, self._index)
         self._notify()
 
     def undo(self) -> None:
+        self._ensure_page()
         self._index = self._ctrl.doc.remove(self._obj)
         self._notify()
 
@@ -256,10 +418,12 @@ class RemoveObjectCommand(_DocCommand):
         self._index = controller.doc.index_of(obj)
 
     def redo(self) -> None:
+        self._ensure_page()
         self._index = self._ctrl.doc.remove(self._obj)
         self._notify()
 
     def undo(self) -> None:
+        self._ensure_page()
         self._ctrl.doc.add(self._obj, self._index)
         self._notify()
 
@@ -273,10 +437,12 @@ class MoveZCommand(_DocCommand):
         self._delta = delta
 
     def redo(self) -> None:
+        self._ensure_page()
         self._ctrl.doc.move_z(self._obj, self._delta)
         self._notify()
 
     def undo(self) -> None:
+        self._ensure_page()
         self._ctrl.doc.move_z(self._obj, -self._delta)
         self._notify()
 
@@ -301,6 +467,10 @@ class RestoreSnapshotCommand(_DocCommand):
     def _apply(self, entry: dict) -> None:
         apply_document_data(self._ctrl.doc,
                             history_entry_doc(entry, self._pool.items))
+        cb = getattr(self._ctrl, "on_snapshot_restored", None)
+        if callable(cb):
+            cb()
+        self._ctrl.pageChanged.emit(self._ctrl.doc.current_page_index)
         self._notify()
 
     def redo(self) -> None:
@@ -429,6 +599,7 @@ class DocumentController(QObject):
     documentChanged = Signal()   # 文档内容/几何发生变化，画布需重建
     documentReplaced = Signal()  # 整个文档被替换，需完全重建
     selectionChanged = Signal()
+    pageChanged = Signal(int)    # 活跃页切换或页属性/列表变更
 
     def __init__(self, doc: Optional[Document] = None, parent: Optional[QObject] = None) -> None:
         super().__init__(parent)
@@ -439,6 +610,8 @@ class DocumentController(QObject):
         self.on_object_activated = None
         # 双击参考图时的回调：on_reference_activated(ref)
         self.on_reference_activated = None
+        # 快照历史恢复后的回调（重建串联缓存/定高溢出状态）
+        self.on_snapshot_restored = None
 
     # -- 文档访问 -----------------------------------------------------------
     @property
@@ -472,7 +645,7 @@ class DocumentController(QObject):
         把整份文档重放数十遍；末条命令的 ``after`` 在首次撤销时按需惰性捕获。
         """
         entries = [e for e in (entries or [])
-                   if isinstance(e, dict) and ("doc" in e or "objects" in e)]
+                   if isinstance(e, dict) and ("doc" in e or "objects" in e or "pages" in e)]
         stack = self.undo_stack
         stack.clear()
         stack.set_pool(SnapshotPool(pool or ()))
@@ -602,6 +775,67 @@ class DocumentController(QObject):
     def set_page(self, old: PageSpec, new: PageSpec,
                  text: str = "页面设置") -> None:
         self.undo_stack.push(PageCommand(self, old, new, text))
+
+    # -- 多页操作 -----------------------------------------------------------
+    def switch_page(self, index: int) -> None:
+        if 0 <= int(index) < self._doc.page_count and int(index) != self._doc.current_page_index:
+            self._doc.switch_page(int(index))
+            self.pageChanged.emit(self._doc.current_page_index)
+            self.documentChanged.emit()
+
+    def add_page(self, page_spec: Optional[PageSpec] = None, *,
+                 name: str = "", index: Optional[int] = None,
+                 text: str = "新建页面") -> PageData:
+        spec = page_spec.clone() if page_spec is not None else self._doc.page.clone()
+        pg = PageData(page=spec, name=str(name or ""))
+        pos = (self._doc.current_page_index + 1) if index is None else int(index)
+        self.undo_stack.push(AddPageCommand(self, pg, pos, self._doc.current_page_index, text))
+        return pg
+
+    def duplicate_page(self, index: Optional[int] = None) -> PageData:
+        idx = self._doc.current_page_index if index is None else int(index)
+        src = self._doc.pages[idx]
+        objs = [copy.deepcopy(o) for o in src.objects]
+        if objs:
+            from ..fonts.flow import detach_flow_clone
+            for o in objs:
+                detach_flow_clone(o)
+        refs = [copy.deepcopy(r) for r in src.references]
+        base = src.name.strip() or self._doc.page_label(idx)
+        pg = PageData(
+            page=src.page.clone(),
+            objects=objs,
+            references=refs,
+            name=trf("{v0} 副本", v0=base),
+        )
+        self.undo_stack.push(AddPageCommand(self, pg, idx + 1, self._doc.current_page_index, "复制页面"))
+        return pg
+
+    def remove_page(self, index: Optional[int] = None) -> None:
+        if self._doc.page_count <= 1:
+            return
+        idx = self._doc.current_page_index if index is None else int(index)
+        self.undo_stack.push(RemovePageCommand(self, idx))
+
+    def rename_page(self, index: int, name: str) -> None:
+        if 0 <= int(index) < self._doc.page_count:
+            if self._doc.pages[int(index)].name != name:
+                self.undo_stack.push(RenamePageCommand(self, int(index), name))
+
+    def set_duplex_rotate_mode(self, mode: str) -> None:
+        if mode in VALID_DUPLEX_MODES and mode != self._doc.duplex_rotate_mode:
+            self.undo_stack.push(DuplexRotateCommand(self, mode))
+
+    def replace_pages(self, new_pages: list[PageData], *,
+                      active_index: int = 0,
+                      duplex_rotate_mode: Optional[str] = None,
+                      text: str = "笔记本长文排版") -> None:
+        if not new_pages:
+            return
+        mode = self._doc.duplex_rotate_mode if duplex_rotate_mode is None else duplex_rotate_mode
+        self.undo_stack.push(
+            ReplacePagesCommand(self, new_pages, active_index, mode, text)
+        )
 
     # -- 撤销/重做 ----------------------------------------------------------
     def undo(self) -> None:

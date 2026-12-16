@@ -27,6 +27,7 @@ from PySide6.QtCore import QPointF, QRectF, QSize, Qt
 from PySide6.QtGui import (
     QBrush,
     QColor,
+    QFont,
     QImage,
     QImageReader,
     QPainter,
@@ -40,8 +41,10 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import (
     QGraphicsItem,
     QGraphicsObject,
+    QGraphicsSceneContextMenuEvent,
     QGraphicsSceneHoverEvent,
     QGraphicsSceneMouseEvent,
+    QMenu,
     QWidget,
 )
 
@@ -892,6 +895,7 @@ class ObjectGraphicsItem(TransformGraphicsItem):
         self._native_bbox = QRectF()
         self._paint_exposed: Optional[QRectF] = None
         self._paint_widget = None
+        self._hover_overflow = False
         super().__init__(obj, controller)
 
     @staticmethod
@@ -980,8 +984,14 @@ class ObjectGraphicsItem(TransformGraphicsItem):
 
     def _local_bbox(self) -> QRectF:
         if self._native_mesh is not None:
-            return QRectF(self._native_bbox)
-        return self._path.boundingRect()
+            box = QRectF(self._native_bbox)
+        else:
+            box = self._path.boundingRect()
+        if self._is_text:
+            r = self._frame_rect()
+            if r is not None:
+                box = r if box.isEmpty() else box.united(r)
+        return box
 
     def _hit_content(self, local_pos: QPointF) -> bool:
         # 文本对象：整个文本框都可点（像 PS 文本框，点空白处也能选中/进入
@@ -1012,9 +1022,107 @@ class ObjectGraphicsItem(TransformGraphicsItem):
         self._paint_widget = widget
         try:
             super().paint(painter, option, widget)
+            if self._is_text:
+                self._paint_text_annotations(painter)
         finally:
             self._paint_exposed = None
             self._paint_widget = None
+
+    def _overflow_btn_anchor_local(self) -> Optional[QPointF]:
+        """若文本框当前存在溢出且未隐藏，返回红 '+' 按钮锚点（文本框右下角本地坐标）。"""
+        if not self._is_text or not bool(self.model.meta.get("has_overflow")):
+            return None
+        ref_rect = self._frame_rect()
+        if ref_rect is None:
+            ref_rect = self._frame_rect_or_extent()
+        return QPointF(ref_rect.right(), ref_rect.top())
+
+    @staticmethod
+    def _overflow_btn_screen_rect(br_screen: QPointF) -> QRectF:
+        """根据文本框右下角屏幕/设备坐标计算外侧红 '+' 按钮区域。"""
+        sz = 16.0
+        return QRectF(br_screen.x() + 5.0, br_screen.y() - sz, sz, sz)
+
+    def _hit_overflow_btn(self, local_pos: QPointF) -> bool:
+        anchor = self._overflow_btn_anchor_local()
+        if anchor is None:
+            return False
+        sc = self.scene()
+        views = sc.views() if sc is not None else []
+        if views:
+            dt = self.deviceTransform(views[0].viewportTransform())
+            rect = self._overflow_btn_screen_rect(dt.map(anchor))
+            return rect.adjusted(-3.0, -3.0, 3.0, 3.0).contains(dt.map(local_pos))
+        # 无视图时按 1 屏幕像素对应本地尺度近似判定
+        px = self._scene_per_px()
+        t = self.transform()
+        p_s = t.map(local_pos)
+        a_s = t.map(anchor)
+        dx = (p_s.x() - a_s.x()) / max(px, 1e-9)
+        dy = (a_s.y() - p_s.y()) / max(px, 1e-9)
+        return (2.0 <= dx <= 24.0) and (-3.0 <= dy <= 19.0)
+
+    def _paint_text_annotations(self, painter: QPainter) -> None:
+        """绘制文本框未选中时的定高/串联虚线轮廓、左上角序号角标及右下角可点击溢出 '+'。"""
+        spec = self._spec()
+        r = self._frame_rect()
+        fid = str(getattr(spec, "flow_id", "") or "").strip()
+        has_overflow = bool(self.model.meta.get("has_overflow"))
+
+        if r is not None and not self.isSelected():
+            pen = QPen(QColor(80, 140, 210, 140))
+            pen.setCosmetic(True)
+            pen.setWidthF(1.0)
+            pen.setStyle(Qt.DotLine)
+            painter.save()
+            painter.setPen(pen)
+            painter.setBrush(Qt.NoBrush)
+            painter.drawRect(r)
+            painter.restore()
+
+        if not fid and not has_overflow:
+            return
+
+        ref_rect = r if r is not None else self._frame_rect_or_extent()
+        wt = painter.worldTransform()
+        painter.save()
+        painter.setWorldTransform(QTransform())
+
+        if fid:
+            tl = wt.map(QPointF(ref_rect.left(), ref_rect.bottom()))
+            tag = f"#{int(getattr(spec, 'flow_index', 0) or 0) + 1}"
+            font = QFont()
+            font.setPixelSize(10)
+            painter.setFont(font)
+            fm = painter.fontMetrics()
+            tw = fm.horizontalAdvance(tag) + 8
+            th = fm.height() + 2
+            tag_rect = QRectF(tl.x(), max(0.0, tl.y() - th - 2.0), tw, th)
+            painter.setPen(QPen(QColor(35, 110, 200, 200), 1.0))
+            painter.setBrush(QBrush(QColor(35, 110, 200, 210)))
+            painter.drawRoundedRect(tag_rect, 2.5, 2.5)
+            painter.setPen(QColor(255, 255, 255))
+            painter.drawText(tag_rect, Qt.AlignCenter, tag)
+
+        if has_overflow:
+            br = wt.map(QPointF(ref_rect.right(), ref_rect.top()))
+            ov_rect = self._overflow_btn_screen_rect(br)
+            if self._hover_overflow:
+                painter.setPen(QPen(QColor(180, 30, 30), 1.4))
+                painter.setBrush(QBrush(QColor(215, 50, 50)))
+                plus_pen = QPen(QColor(255, 255, 255), 1.6)
+            else:
+                painter.setPen(QPen(QColor(210, 45, 45), 1.3))
+                painter.setBrush(QBrush(QColor(255, 240, 240, 235)))
+                plus_pen = QPen(QColor(210, 45, 45), 1.5)
+            painter.drawRoundedRect(ov_rect, 3.0, 3.0)
+            painter.setPen(plus_pen)
+            cx, cy = ov_rect.center().x(), ov_rect.center().y()
+            d = 4.0
+            painter.drawLine(QPointF(cx - d, cy), QPointF(cx + d, cy))
+            painter.drawLine(QPointF(cx, cy - d), QPointF(cx, cy + d))
+
+        painter.restore()
 
     def _paint_content(self, painter: QPainter) -> None:
         if self._use_native():
@@ -1313,7 +1421,8 @@ class ObjectGraphicsItem(TransformGraphicsItem):
         if self._is_text:
             r = self._frame_rect_or_extent()
             if r.isValid():
-                m = (HANDLE_PX + 2.0) * self._local_per_px()
+                base = 24.0 if bool(self.model.meta.get("has_overflow")) else 0.0
+                m = max(HANDLE_PX + 2.0, base) * self._local_per_px()
                 rect = rect.united(r.adjusted(-m, -m, m, m))
         return rect
 
@@ -1380,10 +1489,14 @@ class ObjectGraphicsItem(TransformGraphicsItem):
         f = self._layout_box()
         if f is None:
             return None
-        _x0, y_top, _x1, y_bottom = f
-        fw = self._spec().frame_width
-        if fw > 0:
-            return QRectF(0.0, y_bottom, fw, y_top - y_bottom)
+        _x0, y_top, x1, y_bottom = f
+        spec = self._spec()
+        fw = spec.frame_width
+        fh = float(getattr(spec, "frame_height", 0.0) or 0.0)
+        fid = str(getattr(spec, "flow_id", "") or "").strip()
+        if fw > 0 or fh > 0 or fid:
+            w = fw if fw > 0 else max(x1, 5.0)
+            return QRectF(0.0, y_bottom, w, y_top - y_bottom)
         return None
 
     def _frame_rect_or_extent(self) -> QRectF:
@@ -1418,15 +1531,16 @@ class ObjectGraphicsItem(TransformGraphicsItem):
         return None
 
     # 文本对象的手柄语义（Photoshop 段落文本框式）：
-    # * 普通拖动 6 个手柄（四角 + 左右缘中点）→ 改文本框宽度，文字按新
-    #   宽度**重新换行**，字形绝不缩放/拉伸；左右缘手柄分别以对侧缘为锚；
-    # * Ctrl + 拖动 → 旧的「缩放变换」行为（整体放大缩小笔画）；
-    # * T/B 手柄对文本无意义（高度随内容自动），直接不显示。
-    _TEXT_BOX_HANDLES = (Handle.R, Handle.L,
+    # * 拖左右/四角手柄 → 改文本框宽度，文字按新宽度自动换行，字形不缩放；
+    # * 拖底缘 B 手柄 → 改文本框高度上限（frame_height），配合串联实现定高接力；
+    # * Ctrl + 拖动 → 旧的「缩放变换」行为（整体放大缩小笔画）。
+    _TEXT_BOX_HANDLES = (Handle.R, Handle.L, Handle.B,
                          Handle.TR, Handle.BR, Handle.TL, Handle.BL)
     _LEFT_HANDLES = (Handle.L, Handle.TL, Handle.BL)
     _TEXT_MIN_W = 5.0
     _TEXT_MAX_W = 2000.0
+    _TEXT_MIN_H = 5.0
+    _TEXT_MAX_H = 2000.0
     #: 表格四角手柄：自由缩放（可分别拉伸宽/高），与左右缘的「改列宽并
     #: 重排」互补——前者摆版面，后者调表格内容排版。
     _TABLE_CORNER_HANDLES = (Handle.TL, Handle.TR, Handle.BL, Handle.BR)
@@ -1446,8 +1560,11 @@ class ObjectGraphicsItem(TransformGraphicsItem):
         r = self._frame_geometry() if self._frame_handles() else None
         if r is not None:
             # 手柄钉到框（换行边界 / 表格外框）的缘/角上，而不是墨迹包围盒
+            # 注意本地 Y 向上：r.top() 是屏幕底缘，r.bottom() 是屏幕顶缘
             pts[Handle.R] = QPointF(r.right(), r.center().y())
             pts[Handle.L] = QPointF(r.left(), r.center().y())
+            if Handle.B in self._frame_handles():
+                pts[Handle.B] = QPointF(r.center().x(), r.top())
             pts[Handle.TR] = QPointF(r.right(), r.top())
             pts[Handle.BR] = QPointF(r.right(), r.bottom())
             pts[Handle.TL] = QPointF(r.left(), r.top())
@@ -1463,7 +1580,37 @@ class ObjectGraphicsItem(TransformGraphicsItem):
         return super()._selection_box()
 
     # ------------------------------------------------------------- 鼠标
+    def hoverMoveEvent(self, event: QGraphicsSceneHoverEvent) -> None:
+        over = (not self.locked) and self._hit_overflow_btn(event.pos())
+        if over != self._hover_overflow:
+            self._hover_overflow = over
+            if over:
+                self.setCursor(Qt.PointingHandCursor)
+                self.setToolTip(tr("点击续写到下一页（Shift+点击在当前页分栏续写）"))
+            else:
+                self.setToolTip("")
+            self.update()
+        if over:
+            event.accept()
+            return
+        super().hoverMoveEvent(event)
+
+    def hoverLeaveEvent(self, event: QGraphicsSceneHoverEvent) -> None:
+        if self._hover_overflow:
+            self._hover_overflow = False
+            self.setToolTip("")
+            self.update()
+        super().hoverLeaveEvent(event)
+
     def mousePressEvent(self, event: QGraphicsSceneMouseEvent) -> None:
+        if (event.button() == Qt.LeftButton and not self.locked
+                and self._hit_overflow_btn(event.pos())):
+            cb = getattr(self.controller, "overflow_continue", None)
+            if callable(cb):
+                same_page = bool(event.modifiers() & Qt.ShiftModifier)
+                cb(self.model, same_page)
+            event.accept()
+            return
         # 先取宽度手柄集：无宽度手柄（非文本/无表格）直接走普通拖动，
         # 不触碰 event.modifiers()——合成事件的 modifiers 可能是普通 int，
         # 而 `int & Qt.ControlModifier` 会抛 TypeError。
@@ -1490,13 +1637,29 @@ class ObjectGraphicsItem(TransformGraphicsItem):
             geom = self._frame_rect_or_extent()
         self._frame_start_w = float(geom.width())
         self._frame_last_w = self._frame_start_w
+        self._frame_start_h = float(geom.height())
+        self._frame_last_h = self._frame_start_h
         self._frame_snap = snapshot_object(self.model)
         self._pending = None
+        begin_cb = getattr(self.controller, "frame_resize_begin", None)
+        if callable(begin_cb):
+            begin_cb(self.model)
 
     def mouseMoveEvent(self, event: QGraphicsSceneMouseEvent) -> None:
         if self._drag_kind == 'frame':
-            # 宽度用起始变换反算的本地坐标（与缩放手柄同一思路，避免反馈回路）
+            # 宽高用起始变换反算的本地坐标（与缩放手柄同一思路，避免反馈回路）
             local = self._start_frame_local(event.scenePos())
+            if self._frame_handle == Handle.B:
+                # Y 轴向上：鼠标向下拖动时 local.y() 减小，框高相应增大
+                dy = float(local.y()) - float(self._start_local.y())
+                new_h = max(self._TEXT_MIN_H, min(self._TEXT_MAX_H, self._frame_start_h - dy))
+                if abs(new_h - self._frame_last_h) >= 0.25:
+                    self._frame_last_h = new_h
+                    cb_h = getattr(self.controller, "text_frame_height_resizing", None)
+                    if callable(cb_h):
+                        cb_h(self.model, new_h)
+                event.accept()
+                return
             dx = float(local.x()) - self._start_local.x()
             if self._frame_handle in self._LEFT_HANDLES:
                 # 左缘手柄：右缘固定 → 宽 = 起始宽 - dx，且对象平移 dx
@@ -1527,40 +1690,68 @@ class ObjectGraphicsItem(TransformGraphicsItem):
         if self._drag_kind == 'frame':
             self._drag_kind = None
             self._mode = None
-            # 松手先让主窗口把限流期间最后一次宽度同步套用（否则下面的
-            # 撤销快照会记到陈旧的 frame_width/table_width）
+            # 松手先让主窗口把限流期间最后一次宽度/高度同步套用（否则下面的
+            # 撤销快照会记到陈旧的 frame_width/frame_height/table_width）
             fin = getattr(self.controller, "frame_resize_finish", None)
+            fin_handled = False
             if callable(fin):
-                fin()
+                try:
+                    fin_handled = bool(fin(self.model, self._pending))
+                except TypeError:
+                    fin_handled = bool(fin())
             # 补建拖动期间跳过的命中区描边（最后一次重排在 _drag_kind 已
             # 清空后发生的话，_rebuild_path 已自行补过，此处幂等）
             if getattr(self, "_hit_deferred", False):
                 self._hit_deferred = False
                 self.prepareGeometryChange()
                 self._rebuild()
-            width_changed = abs(self._frame_last_w - self._frame_start_w) >= 0.25
+            height_changed = (
+                self._frame_handle == Handle.B
+                and abs(self._frame_last_h - self._frame_start_h) >= 0.25
+            )
+            width_changed = (
+                self._frame_handle != Handle.B
+                and abs(self._frame_last_w - self._frame_start_w) >= 0.25
+            )
             transform_changed = (self._pending is not None
                                  and self._pending != self.model.transform)
-            if width_changed or transform_changed:
+            if not fin_handled and (width_changed or height_changed or transform_changed):
+                label = (tr('调整表格宽度') if self._is_markdown
+                         else (tr('调整文本框高度') if height_changed else tr('调整文本框宽度')))
                 # 左缘手柄同时改宽度与位移：两个命令打进同一个宏，
                 # 一次撤销整步还原
                 stack = self.controller.undo_stack
-                stack.beginMacro(tr('调整表格宽度') if self._is_markdown
-                                 else tr('调整文本框宽度'))
+                stack.beginMacro(label)
                 if transform_changed:
                     self.controller.set_model_transform(
                         self.model, self._pending, tr("调整文本框"))
-                if width_changed:
+                if width_changed or height_changed:
                     self.controller.replace_objects(
                         [(self.model, self._frame_snap,
                           snapshot_object(self.model))],
-                        tr('调整表格宽度') if self._is_markdown else tr('调整文本框宽度'))
+                        label)
                 stack.endMacro()
             self._pending = None
             self._frame_snap = None
             event.accept()
             return
         super().mouseReleaseEvent(event)
+
+    def contextMenuEvent(self, event: QGraphicsSceneContextMenuEvent) -> None:
+        if self._is_text and bool(self.model.meta.get("has_overflow")) and not self.locked:
+            cb = getattr(self.controller, "overflow_continue", None)
+            if callable(cb):
+                menu = QMenu()
+                act_next = menu.addAction(tr("续写到下一页"))
+                act_same = menu.addAction(tr("在当前页续写"))
+                chosen = menu.exec(event.screenPos())
+                if chosen is act_next:
+                    cb(self.model, False)
+                elif chosen is act_same:
+                    cb(self.model, True)
+                event.accept()
+                return
+        super().contextMenuEvent(event)
 
     def mouseDoubleClickEvent(self, event: QGraphicsSceneMouseEvent) -> None:
         """双击对象请求打开编辑器（由视图转发给主窗口）。"""

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from typing import Optional
 
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -18,17 +19,31 @@ from PySide6.QtWidgets import (
     QDialogButtonBox,
     QDoubleSpinBox,
     QFormLayout,
+    QGroupBox,
     QHBoxLayout,
     QLabel,
+    QLayout,
     QMessageBox,
     QPushButton,
+    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
 
 
 from ..i18n import tr, trf
-from ..core.document import PageSpec
+from ..core.document import (
+    DUPLEX_EVEN,
+    DUPLEX_NONE,
+    DUPLEX_ODD,
+    GUIDE_DOUBLE_LINES,
+    GUIDE_GRID,
+    GUIDE_LINES,
+    GUIDE_NONE,
+    PageSpec,
+    default_guide,
+    normalized_guide,
+)
 from ..page_presets import PagePreset, PagePresetStore
 from .style import (ask_yes_no, localize_dialog_buttons, set_role, spin,
                     unify_inputs)
@@ -126,7 +141,8 @@ class PageSetupDialog(QDialog):
     def __init__(self, page: PageSpec, store: PagePresetStore,
                  guide_visible: bool = True,
                  parent: Optional[QWidget] = None,
-                 on_rotate=None) -> None:
+                 on_rotate=None,
+                 duplex_mode: str = DUPLEX_NONE) -> None:
         super().__init__(parent)
         self.store = store
         self._page = page
@@ -134,18 +150,40 @@ class PageSetupDialog(QDialog):
         self._preset_name = page.preset_name or ""
         self._landscape = page.width > page.height
         self.setWindowTitle(tr("页面设置"))
-        self.setMinimumWidth(430)
+        self.setMinimumWidth(460)
 
         root = QVBoxLayout(self)
+        root.setSpacing(10)
+        root.setSizeConstraint(QLayout.SetFixedSize)
 
-        # ---- 统一单表单：预设 / 方向 / 尺寸 / 边距 / 参考线 / 旋转纸张对齐同一列 ----
-        form = QFormLayout()
-        form.setFieldGrowthPolicy(QFormLayout.ExpandingFieldsGrow)
+        def _make_form(box: QGroupBox) -> QFormLayout:
+            f = QFormLayout(box)
+            f.setFieldGrowthPolicy(QFormLayout.ExpandingFieldsGrow)
+            f.setLabelAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            f.setHorizontalSpacing(10)
+            f.setVerticalSpacing(8)
+            return f
+
+        # ---- 纸张设置分组 ----
+        paper_box = QGroupBox(tr("纸张"))
+        paper_box.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Maximum)
+        self._paper_box = paper_box
+        form = _make_form(paper_box)
 
         self.preset_combo = QComboBox()
         self._reload_presets()
         self.preset_combo.currentIndexChanged.connect(self._on_preset_changed)
         form.addRow(tr("纸张预设"), self.preset_combo)
+
+        manage = QHBoxLayout()
+        save_btn = QPushButton(tr("另存为预设…"))
+        save_btn.clicked.connect(self._save_as_preset)
+        del_btn = QPushButton(tr("删除预设"))
+        del_btn.clicked.connect(self._delete_preset)
+        manage.addWidget(save_btn)
+        manage.addWidget(del_btn)
+        manage.addStretch(1)
+        form.addRow("", manage)
 
         self.orient_combo = QComboBox()
         self.orient_combo.addItem(tr("横向"), True)
@@ -156,14 +194,27 @@ class PageSetupDialog(QDialog):
 
         self.width_spin = _spin(10.0, 5000.0, page.width)
         self.height_spin = _spin(10.0, 5000.0, page.height)
+        sub_labels: list[QLabel] = []
+
+        def _sub_lbl(text: str) -> QLabel:
+            lb = QLabel(text)
+            lb.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            sub_labels.append(lb)
+            return lb
+
         srow = QHBoxLayout()
-        srow.addWidget(QLabel(tr("宽")))
+        srow.setSpacing(6)
+        srow.addWidget(_sub_lbl(tr("宽")))
         srow.addWidget(self.width_spin, 1)
-        srow.addWidget(QLabel(tr("高")))
+        srow.addWidget(_sub_lbl(tr("高")))
         srow.addWidget(self.height_spin, 1)
         form.addRow(tr("尺寸"), srow)
         for s in (self.width_spin, self.height_spin):
             s.valueChanged.connect(self._on_manual_size)
+
+        self.info = QLabel(tr("—"))
+        set_role(self.info, "muted")
+        form.addRow("", self.info)
 
         self.margin_spin = _spin(0.0, 200.0, page.margin)
         form.addRow(tr("页边距"), self.margin_spin)
@@ -171,6 +222,16 @@ class PageSetupDialog(QDialog):
         self.guide_check = QCheckBox(tr("显示页边距参考线"))
         self.guide_check.setChecked(bool(guide_visible))
         form.addRow("", self.guide_check)
+
+        self.duplex_combo = QComboBox()
+        self.duplex_combo.addItem(tr("单面"), DUPLEX_NONE)
+        self.duplex_combo.addItem(tr("双面（偶数页 180°）"), DUPLEX_EVEN)
+        self.duplex_combo.addItem(tr("双面（奇数页 180°）"), DUPLEX_ODD)
+        d_idx = self.duplex_combo.findData(duplex_mode or DUPLEX_NONE)
+        self.duplex_combo.setCurrentIndex(max(0, d_idx))
+        self.duplex_combo.setToolTip(
+            tr("仅多页时生效；画布保持正向编辑，导出 G-code 时自动旋转反面页"))
+        form.addRow(tr("多页书写"), self.duplex_combo)
 
         # ---- 旋转纸张（连同内容，仅提供回调时显示整行） ----
         if on_rotate is not None:
@@ -192,23 +253,104 @@ class PageSetupDialog(QDialog):
             rot_row.addStretch(1)
             form.addRow(tr("旋转纸张"), rot_row)
 
-        root.addLayout(form)
+        root.addWidget(paper_box)
 
-        # ---- 尺寸信息 ----
-        self.info = QLabel(tr("—"))
-        set_role(self.info, "muted")
-        root.addWidget(self.info)
+        # ---- 辅助线设置分组 ----
+        g = normalized_guide(page.guide) or default_guide()
+        guide_box = QGroupBox(tr("辅助线"))
+        guide_box.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Maximum)
+        self._guide_box = guide_box
+        self._guide_form = _make_form(guide_box)
 
-        # ---- 预设管理 ----
-        manage = QHBoxLayout()
-        save_btn = QPushButton(tr("另存为预设…"))
-        save_btn.clicked.connect(self._save_as_preset)
-        del_btn = QPushButton(tr("删除预设"))
-        del_btn.clicked.connect(self._delete_preset)
-        manage.addWidget(save_btn)
-        manage.addWidget(del_btn)
-        manage.addStretch(1)
-        root.addLayout(manage)
+        self.guide_style_combo = QComboBox()
+        self.guide_style_combo.addItem(tr("网格"), GUIDE_GRID)
+        self.guide_style_combo.addItem(tr("横线"), GUIDE_LINES)
+        self.guide_style_combo.addItem(tr("双横线"), GUIDE_DOUBLE_LINES)
+        self.guide_style_combo.addItem(tr("无"), GUIDE_NONE)
+        s_idx = self.guide_style_combo.findData(g.get("style", GUIDE_GRID))
+        self.guide_style_combo.setCurrentIndex(max(0, s_idx))
+        self._guide_form.addRow(tr("样式"), self.guide_style_combo)
+
+        # 网格间距（横向 / 纵向）
+        self._grid_row_widget = QWidget()
+        grid_lay = QHBoxLayout(self._grid_row_widget)
+        grid_lay.setContentsMargins(0, 0, 0, 0)
+        grid_lay.setSpacing(6)
+        self.grid_x_spin = _spin(1.0, 500.0, float(g.get("grid_x", 10.0)))
+        self.grid_y_spin = _spin(1.0, 500.0, float(g.get("grid_y", 10.0)))
+        grid_lay.addWidget(_sub_lbl(tr("横向")))
+        grid_lay.addWidget(self.grid_x_spin, 1)
+        grid_lay.addWidget(_sub_lbl(tr("纵向")))
+        grid_lay.addWidget(self.grid_y_spin, 1)
+        self._guide_form.addRow(tr("网格间距"), self._grid_row_widget)
+
+        # 横线间距与副线间距
+        self._lines_row_widget = QWidget()
+        lines_lay = QHBoxLayout(self._lines_row_widget)
+        lines_lay.setContentsMargins(0, 0, 0, 0)
+        lines_lay.setSpacing(6)
+        self.line_spacing_spin = _spin(2.0, 100.0, float(g.get("line_spacing", 8.0)))
+        self._sub_gap_label = QLabel(tr("副线"))
+        self._sub_gap_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.double_gap_spin = _spin(0.5, 20.0, float(g.get("double_gap", 2.0)))
+        lines_lay.addWidget(self.line_spacing_spin, 1)
+        lines_lay.addWidget(self._sub_gap_label)
+        lines_lay.addWidget(self.double_gap_spin, 1)
+        self._guide_form.addRow(tr("行距"), self._lines_row_widget)
+
+        # 上下留白（顶部 / 底部）
+        self._margins_row_widget = QWidget()
+        margins_lay = QHBoxLayout(self._margins_row_widget)
+        margins_lay.setContentsMargins(0, 0, 0, 0)
+        margins_lay.setSpacing(6)
+        self.line_top_spin = _spin(0.0, 200.0, float(g.get("top_margin", 20.0)))
+        self.line_bot_spin = _spin(0.0, 200.0, float(g.get("bottom_margin", 15.0)))
+        margins_lay.addWidget(_sub_lbl(tr("顶部")))
+        margins_lay.addWidget(self.line_top_spin, 1)
+        margins_lay.addWidget(_sub_lbl(tr("底部")))
+        margins_lay.addWidget(self.line_bot_spin, 1)
+        self._guide_form.addRow(tr("上下留白"), self._margins_row_widget)
+
+        # 左右留白（左侧 / 右侧，默认 1cm = 10mm）
+        self._lr_margins_row_widget = QWidget()
+        lr_lay = QHBoxLayout(self._lr_margins_row_widget)
+        lr_lay.setContentsMargins(0, 0, 0, 0)
+        lr_lay.setSpacing(6)
+        self.line_left_spin = _spin(
+            0.0, 200.0,
+            float(g.get("left_margin", 10.0) if g.get("left_margin") is not None else 10.0),
+        )
+        self.line_right_spin = _spin(
+            0.0, 200.0,
+            float(g.get("right_margin", 10.0) if g.get("right_margin") is not None else 10.0),
+        )
+        lr_lay.addWidget(_sub_lbl(tr("左侧")))
+        lr_lay.addWidget(self.line_left_spin, 1)
+        lr_lay.addWidget(_sub_lbl(tr("右侧")))
+        lr_lay.addWidget(self.line_right_spin, 1)
+        self._guide_form.addRow(tr("左右留白"), self._lr_margins_row_widget)
+
+        # 对齐上下两组表单的标签列宽度，以及成对输入控件的内嵌标签宽度
+        form_labels: list[QLabel] = []
+        for frm in (form, self._guide_form):
+            for r in range(frm.rowCount()):
+                item = frm.itemAt(r, QFormLayout.LabelRole)
+                if item is not None:
+                    w = item.widget()
+                    if isinstance(w, QLabel) and w.text():
+                        form_labels.append(w)
+        if form_labels:
+            max_w = max(w.sizeHint().width() for w in form_labels)
+            for w in form_labels:
+                w.setMinimumWidth(max_w)
+                w.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        if sub_labels:
+            sub_max_w = max(w.sizeHint().width() for w in sub_labels)
+            for w in sub_labels:
+                w.setMinimumWidth(sub_max_w)
+
+        self.guide_style_combo.currentIndexChanged.connect(lambda _i: self._sync_guide_rows())
+        root.addWidget(guide_box)
 
         btns = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         btns.accepted.connect(self.accept)
@@ -217,6 +359,7 @@ class PageSetupDialog(QDialog):
         localize_dialog_buttons(self)
         self._update_info()
         unify_inputs(self, button_height=30)
+        self._sync_guide_rows()
 
     # --------------------------------------------------------------- 预设列表
     def _reload_presets(self) -> None:
@@ -291,6 +434,35 @@ class PageSetupDialog(QDialog):
         w, h = self.width_spin.value(), self.height_spin.value()
         self.info.setText(
             trf('{v0:.1f} × {v1:.1f} mm   （{v2:.2f} × {v3:.2f} 英寸）', v0=w, v1=h, v2=w / 25.4, v3=h / 25.4))
+
+    def _sync_guide_rows(self) -> None:
+        style = str(self.guide_style_combo.currentData() or GUIDE_GRID)
+        is_grid = (style == GUIDE_GRID)
+        is_lines = style in (GUIDE_LINES, GUIDE_DOUBLE_LINES)
+        is_double = (style == GUIDE_DOUBLE_LINES)
+        rows = (
+            (self._grid_row_widget, is_grid),
+            (self._lines_row_widget, is_lines),
+            (self._margins_row_widget, is_lines),
+            (self._lr_margins_row_widget, is_lines),
+        )
+        # 先隐藏再显示，避免切换中途两套控件同时撑高布局
+        for widget, vis in rows:
+            if not vis:
+                self._guide_form.setRowVisible(widget, False)
+        self._sub_gap_label.setVisible(is_double)
+        self.double_gap_spin.setVisible(is_double)
+        for widget, vis in rows:
+            if vis:
+                self._guide_form.setRowVisible(widget, True)
+        self._guide_form.invalidate()
+        self._guide_form.activate()
+        self._guide_box.updateGeometry()
+        if self.layout() is not None:
+            self.layout().invalidate()
+            self.layout().activate()
+        if self.isVisible():
+            self.adjustSize()
 
     def _rotate(self, direction: str) -> None:
         """在对话框内就地旋转纸张（会改动文档并立即刷新界面）。"""
@@ -367,3 +539,20 @@ class PageSetupDialog(QDialog):
 
     def guide_visible(self) -> bool:
         return self.guide_check.isChecked()
+
+    def result_duplex_mode(self) -> str:
+        return str(self.duplex_combo.currentData() or DUPLEX_NONE)
+
+    def result_guide(self) -> Optional[dict]:
+        return normalized_guide({
+            "style": str(self.guide_style_combo.currentData() or GUIDE_GRID),
+            "grid_x": self.grid_x_spin.value(),
+            "grid_y": self.grid_y_spin.value(),
+            "line_spacing": self.line_spacing_spin.value(),
+            "top_margin": self.line_top_spin.value(),
+            "bottom_margin": self.line_bot_spin.value(),
+            "left_margin": self.line_left_spin.value(),
+            "right_margin": self.line_right_spin.value(),
+            "double_gap": self.double_gap_spin.value(),
+            "baseline_offset": float((self._page.guide or {}).get("baseline_offset", 0.0)),
+        })

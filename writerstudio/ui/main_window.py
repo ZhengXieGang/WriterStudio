@@ -10,6 +10,7 @@ from PySide6.QtCore import QByteArray, QPoint, Qt, QTimer
 from PySide6.QtGui import QAction, QActionGroup, QFont, QKeySequence
 from PySide6.QtWidgets import (
     QApplication,
+    QComboBox,
     QDockWidget,
     QFileDialog,
     QFrame,
@@ -22,7 +23,9 @@ from PySide6.QtWidgets import (
     QMenu,
     QMessageBox,
     QScrollArea,
+    QSizePolicy,
     QToolBar,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -30,6 +33,9 @@ from PySide6.QtWidgets import (
 
 from ..i18n import tr, trf
 from ..core.document import (
+    DUPLEX_EVEN,
+    DUPLEX_NONE,
+    DUPLEX_ODD,
     ROTATE_180,
     ROTATE_CCW,
     ROTATE_CW,
@@ -38,7 +44,7 @@ from ..core.document import (
     PageSpec,
     page_rotation,
 )
-from ..core.geometry import BBox
+from ..core.geometry import AffineTransform, BBox
 from ..core.reference import (
     KIND_IMAGE,
     KIND_PDF as REF_KIND_PDF,
@@ -64,7 +70,17 @@ from ..content.markdown import MarkdownStyle
 from ..fonts.builder import (
     TextSpec,
     make_text_object,
+    regenerate_text_object,
     update_text_object,
+)
+from ..fonts.flow import (
+    apply_flow_text_edit,
+    collect_all_flow_ids,
+    collect_flow_chain,
+    detach_flow_clone,
+    find_empty_tail_flow_pages,
+    reflow_flow_chain,
+    sync_flow_style,
 )
 from .. import filelock, recovery
 from ..fonts.manager import FontManager
@@ -187,16 +203,28 @@ class MainWindow(QMainWindow):
         self.controller.on_object_activated = self._on_object_activated
         self.controller.on_reference_activated = self._on_reference_activated
         self.controller.text_frame_resizing = self._on_text_frame_resizing
+        self.controller.text_frame_height_resizing = self._on_text_frame_height_resizing
         self.controller.table_frame_resizing = self._on_table_frame_resizing
+        self.controller.frame_resize_begin = self._on_frame_resize_begin
         self.controller.frame_resize_finish = self._flush_frame_resize
-        # 宽度手柄拖动中的实时重排按帧限流（见 _queue_frame_reflow）
+        self.controller.overflow_continue = self._continue_overflow_text
+        self.controller.on_snapshot_restored = self._on_snapshot_restored
+        # 宽度/高度手柄拖动中的实时重排按帧限流（见 _queue_frame_reflow）
         self._frame_ref = None
         self._frame_timer = None
         self._frame_last_apply = 0.0
         self._frame_last_cost = 0.0   # 上次重排耗时(ms)，自适应限流用
+        self._frame_chain_snaps = None
+        self._last_export_fmt = "gcode"
+        self._last_stroke_width_mm = 0.35
 
         self.canvas = CanvasView(self.controller)
-        self.setCentralWidget(self.canvas)
+        self._center_wrap = QWidget()
+        self._center_lay = QVBoxLayout(self._center_wrap)
+        self._center_lay.setContentsMargins(0, 0, 0, 0)
+        self._center_lay.setSpacing(0)
+        self._center_lay.addWidget(self.canvas, 1)
+        self.setCentralWidget(self._center_wrap)
 
         # 回车/F2（画布聚焦时）→ 打开选中文字的编辑对话框
         from PySide6.QtGui import QShortcut
@@ -206,6 +234,8 @@ class MainWindow(QMainWindow):
             sc.activated.connect(self._edit_selected_text_dialog)
 
         self._build_actions()
+        self._page_bar = self._build_page_bar()
+        self._center_lay.addWidget(self._page_bar)
         self._build_menus()
         self._build_toolbar()
         # 历史面板先于其它右侧面板加入：右侧停靠区按加入顺序竖排，
@@ -266,8 +296,13 @@ class MainWindow(QMainWindow):
         self.controller.documentChanged.connect(self._on_document_changed)
         self.controller.documentChanged.connect(self._on_doc_geometry_changed)
         self.controller.documentChanged.connect(self._update_page_status)
+        self.controller.documentChanged.connect(self._refresh_page_bar)
         self.controller.documentReplaced.connect(self._refresh_object_panel)
+        self.controller.documentReplaced.connect(self._on_doc_geometry_changed)
         self.controller.documentReplaced.connect(self._update_page_status)
+        self.controller.documentReplaced.connect(self._refresh_page_bar)
+        self.controller.pageChanged.connect(self._on_page_changed)
+        self._refresh_page_bar()
         self.controller.selectionChanged.connect(self._refresh_selection)
         self.controller.selectionChanged.connect(self._sync_global_perturb_to_selection)
         self.controller.selectionChanged.connect(self._sync_text_props)
@@ -298,10 +333,6 @@ class MainWindow(QMainWindow):
         self.act_open = QAction(tr("打开…"), self)
         self.act_open.setShortcut(QKeySequence.Open)
         self.act_open.triggered.connect(self._open_project)
-
-        self.act_open_gcode = QAction(tr("打开 / 编辑 G-code…"), self)
-        self.act_open_gcode.setToolTip(tr("打开外部 .gcode / .nc 文件，可视化预览、编辑并发送到机器"))
-        self.act_open_gcode.triggered.connect(self._open_gcode_dialog)
 
         self.act_save = QAction(tr("保存"), self)
         self.act_save.setShortcut(QKeySequence.Save)
@@ -500,6 +531,23 @@ class MainWindow(QMainWindow):
         self.act_export_gcode = QAction(tr("导出 G-code…"), self)
         self.act_export_gcode.triggered.connect(self._export_gcode)
 
+        self.act_export_as = QAction(tr("导出为…"), self)
+        self.act_export_as.setShortcut("Ctrl+Shift+E")
+        self.act_export_as.triggered.connect(lambda: self._export_as())
+
+        self.act_new_page = QAction(tr("新建页面"), self)
+        self.act_new_page.triggered.connect(self._new_page)
+        self.act_dup_page = QAction(tr("复制当前页"), self)
+        self.act_dup_page.triggered.connect(self._duplicate_page)
+        self.act_del_page = QAction(tr("删除当前页"), self)
+        self.act_del_page.triggered.connect(self._delete_page)
+        self.act_prev_page = QAction(tr("上一页"), self)
+        self.act_prev_page.setShortcut("Ctrl+PgUp")
+        self.act_prev_page.triggered.connect(self._prev_page)
+        self.act_next_page = QAction(tr("下一页"), self)
+        self.act_next_page.setShortcut("Ctrl+PgDown")
+        self.act_next_page.triggered.connect(self._next_page)
+
         self.act_export_png = QAction(tr("导出为 PNG…"), self)
         self.act_export_png.triggered.connect(lambda: self._export_image("png"))
 
@@ -596,7 +644,8 @@ class MainWindow(QMainWindow):
         pairs = (
             (self.act_undo, "undo"), (self.act_redo, "redo"),
             (self.act_new, "new"), (self.act_open, "open"),
-            (self.act_save, "save"), (self.act_new_text, "new_text"),
+            (self.act_save, "save"), (self.act_export_as, "export"),
+            (self.act_new_text, "new_text"),
             (self.act_edit_text, "edit_text"),
             (self.act_import_font, "import_font"),
             (self.act_insert_md, "insert_md"),
@@ -613,6 +662,11 @@ class MainWindow(QMainWindow):
             (self.act_stroke_edit, "stroke_edit"),
             (self.act_raise, "raise"), (self.act_lower, "lower"),
             (self.act_page_setup, "page_setup"),
+            (self.act_new_page, "add_page"),
+            (self.act_dup_page, "duplicate_page"),
+            (self.act_del_page, "delete"),
+            (self.act_prev_page, "prev_page"),
+            (self.act_next_page, "next_page"),
             (self.act_rotate_cw, "rotate_cw"),
             (self.act_rotate_ccw, "rotate_ccw"),
             (self.act_zoom_out, "zoom_out"), (self.act_zoom_in, "zoom_in"),
@@ -629,7 +683,6 @@ class MainWindow(QMainWindow):
         m_file = mb.addMenu(tr("文件(&F)"))
         m_file.addAction(self.act_new)
         m_file.addAction(self.act_open)
-        m_file.addAction(self.act_open_gcode)
         m_file.addAction(self.act_save)
         m_file.addAction(self.act_save_as)
         self.recent_menu = QMenu(tr("最近打开"), self)
@@ -637,16 +690,19 @@ class MainWindow(QMainWindow):
         m_file.addSeparator()
         m_file.addAction(self.act_page_setup)
         m_file.addAction(self.act_toggle_guide)
+        m_page = m_file.addMenu(tr("页面管理"))
+        m_page.addAction(self.act_new_page)
+        m_page.addAction(self.act_dup_page)
+        m_page.addAction(self.act_del_page)
+        m_page.addSeparator()
+        m_page.addAction(self.act_prev_page)
+        m_page.addAction(self.act_next_page)
         m_rotate = m_file.addMenu(tr("旋转纸张"))
         m_rotate.addAction(self.act_rotate_cw)
         m_rotate.addAction(self.act_rotate_ccw)
         m_rotate.addAction(self.act_rotate_180)
         m_file.addSeparator()
-        m_file.addAction(self.act_export_gcode)
-        m_file.addAction(self.act_export_png)
-        m_file.addAction(self.act_export_svg)
-        m_file.addAction(self.act_export_pdf)
-        m_file.addAction(self.act_export_dxf)
+        m_file.addAction(self.act_export_as)
         m_file.addSeparator()
         m_file.addAction(self.act_quit)
 
@@ -717,7 +773,6 @@ class MainWindow(QMainWindow):
 
         m_machine = mb.addMenu(tr("机器(&M)"))
         m_machine.addAction(self.act_gen_gcode)
-        m_machine.addAction(self.act_open_gcode)
         m_machine.addAction(self.act_export_gcode)
         m_machine.addSeparator()
         m_machine.addAction(self.act_send_job)
@@ -730,6 +785,136 @@ class MainWindow(QMainWindow):
         # 「帮助」固定位于菜单栏最右侧，符合全平台桌面软件规范
         m_help = mb.addMenu(tr("帮助(&H)"))
         m_help.addAction(self.act_about)
+
+    def _build_page_bar(self) -> QFrame:
+        """画布底部的紧凑多页管理栏：翻页、增删复制页及当前页 180° 导出提示。"""
+        bar = QFrame()
+        bar.setFrameShape(QFrame.StyledPanel)
+        bar.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        lay = QHBoxLayout(bar)
+        lay.setContentsMargins(6, 4, 6, 4)
+        lay.setSpacing(4)
+
+        def _btn(act: QAction) -> QToolButton:
+            b = QToolButton()
+            b.setDefaultAction(act)
+            b.setAutoRaise(True)
+            b.setFixedSize(26, 26)
+            return b
+
+        lay.addWidget(_btn(self.act_prev_page))
+        self._page_combo = QComboBox()
+        self._page_combo.setSizeAdjustPolicy(
+            QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self._page_combo.setMinimumContentsLength(4)
+        self._page_combo.setToolTip(tr("切换当前编辑的页面"))
+        self._page_combo.currentIndexChanged.connect(self._on_page_combo_changed)
+        lay.addWidget(self._page_combo)
+        lay.addWidget(_btn(self.act_next_page))
+
+        sep1 = QFrame()
+        sep1.setFrameShape(QFrame.VLine)
+        lay.addWidget(sep1)
+
+        lay.addWidget(_btn(self.act_new_page))
+        lay.addWidget(_btn(self.act_dup_page))
+        lay.addWidget(_btn(self.act_del_page))
+        lay.addStretch(1)
+
+        self._duplex_badge = QLabel("↻ 180°")
+        self._duplex_badge.setProperty("wsDuplexBadge", True)
+        self._duplex_badge.setCursor(Qt.PointingHandCursor)
+        self._duplex_badge.mousePressEvent = lambda _e: self._page_setup()
+        self._duplex_badge.setVisible(False)
+        lay.addWidget(self._duplex_badge)
+        bar.setVisible(False)
+        return bar
+
+    def _refresh_page_bar(self) -> None:
+        bar = getattr(self, "_page_bar", None)
+        if bar is None:
+            return
+        doc = self.controller.doc
+        total = doc.page_count
+        idx = doc.current_page_index
+        bar.setVisible(total > 1)
+
+        self._page_combo.blockSignals(True)
+        self._page_combo.clear()
+        for i in range(total):
+            self._page_combo.addItem(f"{i + 1}/{total}", i)
+        self._page_combo.setCurrentIndex(idx)
+        self._page_combo.blockSignals(False)
+
+        self.act_prev_page.setEnabled(idx > 0)
+        self.act_next_page.setEnabled(idx < total - 1)
+        self.act_del_page.setEnabled(total > 1)
+
+        rotated = doc.should_rotate_page_180()
+        badge = getattr(self, "_duplex_badge", None)
+        if badge is not None:
+            badge.setVisible(rotated)
+            if rotated:
+                if doc.duplex_rotate_mode == DUPLEX_EVEN:
+                    tip = tr("此页面已被设为导出旋转 180°（双面书写 · 偶数页），画布保持正向编辑。点击可修改页面设置。")
+                elif doc.duplex_rotate_mode == DUPLEX_ODD:
+                    tip = tr("此页面已被设为导出旋转 180°（双面书写 · 奇数页），画布保持正向编辑。点击可修改页面设置。")
+                else:
+                    tip = tr("此页面已被设为导出旋转 180°，画布保持正向编辑。点击可修改页面设置。")
+                badge.setToolTip(tip)
+            else:
+                badge.setToolTip("")
+
+    def _on_page_changed(self, _idx: int) -> None:
+        self.canvas.sync_scene()
+        self._refresh_object_panel()
+        self._refresh_selection()
+        self._update_page_status()
+        self._on_doc_geometry_changed()
+        self._refresh_page_bar()
+
+    def _on_page_combo_changed(self, idx: int) -> None:
+        if idx >= 0:
+            self.controller.switch_page(idx)
+
+    def _new_page(self) -> None:
+        self.controller.add_page()
+
+    def _duplicate_page(self) -> None:
+        self.controller.duplicate_page()
+
+    def _delete_page(self) -> None:
+        doc = self.controller.doc
+        if doc.page_count <= 1:
+            return
+        flow_ids = []
+        for o in doc.objects:
+            if o.source.kind == "text":
+                fid = str(o.source.data.get("flow_id", "") or "").strip()
+                if fid and fid not in flow_ids:
+                    flow_ids.append(fid)
+        if not flow_ids:
+            self.controller.remove_page()
+            return
+        stack = self.controller.undo_stack
+        stack.beginMacro(tr("删除页面"))
+        try:
+            self.controller.remove_page()
+            self._reflow_affected_flows_in_macro(flow_ids)
+        finally:
+            stack.endMacro()
+        self.canvas.sync_scene()
+        self._refresh_page_bar()
+
+    def _prev_page(self) -> None:
+        idx = self.controller.doc.current_page_index
+        if idx > 0:
+            self.controller.switch_page(idx - 1)
+
+    def _next_page(self) -> None:
+        idx = self.controller.doc.current_page_index
+        if idx + 1 < self.controller.doc.page_count:
+            self.controller.switch_page(idx + 1)
 
     def _build_language_menu(self) -> QMenu:
         """「语言」子菜单：自动（跟随系统）/ 中文 / English。
@@ -852,6 +1037,7 @@ class MainWindow(QMainWindow):
         tb.addAction(self.act_lower)
         tb.addSeparator()
         tb.addAction(self.act_page_setup)
+        tb.addAction(self.act_new_page)
         tb.addAction(self.act_rotate_cw)
         tb.addAction(self.act_rotate_ccw)
         tb.addSeparator()
@@ -1084,15 +1270,33 @@ class MainWindow(QMainWindow):
         # 参数与对象当前值完全一致时跳过（防抖后的重复触发、程序化回填）
         if all(resolve_perturb(o) == params for o in objs):
             return
-        entries = []
+        flow_ids = []
         for o in objs:
-            old = snapshot_object(o)
+            if o.source.kind == "text":
+                fid = str(o.source.data.get("flow_id", "") or "").strip()
+                if fid and fid not in flow_ids:
+                    flow_ids.append(fid)
+        target_objs = list(objs)
+        seen = {id(o) for o in target_objs}
+        for fid in flow_ids:
+            for co in collect_flow_chain(self.controller.doc, fid):
+                if id(co) not in seen:
+                    seen.add(id(co))
+                    target_objs.append(co)
+        pre = {id(o): snapshot_object(o) for o in target_objs}
+        for o in objs:
             apply_perturb(o, params, self.font_manager)
-            entries.append((o, old, snapshot_object(o)))
-        key = "global-perturb:" + ",".join(sorted(o.id for o in objs))
+        for o in target_objs:
+            if o not in objs:
+                apply_perturb(o, params, self.font_manager)
+        for fid in flow_ids:
+            reflow_flow_chain(self.controller.doc, fid, self.font_manager)
+        entries = [(o, pre[id(o)], snapshot_object(o)) for o in target_objs]
+        key = "global-perturb:" + ",".join(sorted(o.id for o in target_objs))
         self._applying_global_perturb = True
         try:
-            self.controller.replace_objects(entries, tr("调整手写扰动"), merge_key=key)
+            self._commit_chain_changes(
+                entries, flow_ids, tr("调整手写扰动"), merge_key=key)
         finally:
             self._applying_global_perturb = False
         self.canvas.sync_scene()
@@ -1101,23 +1305,30 @@ class MainWindow(QMainWindow):
         """撤销/重做或外部命令改动对象后同步全局面板，防止陈旧面板状态反写对象。"""
         if getattr(self, "_applying_global_perturb", False):
             return
-        self.global_perturb.cancel_pending()
-        self._sync_global_perturb_to_selection()
+        try:
+            self.global_perturb.cancel_pending()
+            self._sync_global_perturb_to_selection()
+        except RuntimeError:
+            # 窗口析构期间残余信号可能触及已销毁控件，安全忽略
+            pass
 
     def _sync_global_perturb_to_selection(self) -> None:
         """选择变化时，把选中对象的扰动参数与展示模式同步到全局面板。"""
         objs = self._perturbable_objects()
-        if not objs:
-            self.global_perturb.set_mode("all")
-            return
-        modes = {perturb_mode_for_object(o) for o in objs}
-        if len(modes) == 1:
-            mode = next(iter(modes))
-        elif modes <= {"vector", "strokes"}:
-            mode = "strokes"
-        else:
-            mode = "all"
-        self._load_global_perturb_from(objs[0], mode=mode)
+        try:
+            if not objs:
+                self.global_perturb.set_mode("all")
+                return
+            modes = {perturb_mode_for_object(o) for o in objs}
+            if len(modes) == 1:
+                mode = next(iter(modes))
+            elif modes <= {"vector", "strokes"}:
+                mode = "strokes"
+            else:
+                mode = "all"
+            self._load_global_perturb_from(objs[0], mode=mode)
+        except RuntimeError:
+            pass
 
     # ----------------------------------------------------------------- slots
     def _on_mouse_moved(self, p) -> None:
@@ -1228,6 +1439,33 @@ class MainWindow(QMainWindow):
     def _selected(self):
         return self.canvas.selected_objects()
 
+    def _on_snapshot_restored(self) -> None:
+        """快照历史重建/恢复后，补建串联切片与定高文本框溢出状态并刷新页面栏。"""
+        doc = self.controller.doc
+        for fid in collect_all_flow_ids(doc):
+            reflow_flow_chain(doc, fid, self.font_manager)
+        for _, obj in doc.iter_all_objects():
+            if obj.source.kind == "text":
+                fid = str(obj.source.data.get("flow_id", "") or "").strip()
+                fh = float(obj.source.data.get("frame_height", 0.0) or 0.0)
+                if not fid and fh > 0.0:
+                    regenerate_text_object(obj, self.font_manager)
+        self._refresh_page_bar()
+
+    def _reflow_affected_flows_in_macro(self, flow_ids) -> None:
+        """在当前撤销宏内重排给定 flow_id 的剩余串联链并记录状态变化。"""
+        doc = self.controller.doc
+        rem_objs = self._chain_objs_for(*flow_ids)
+        if not rem_objs:
+            return
+        pre = {id(o): snapshot_object(o) for o in rem_objs}
+        for fid in flow_ids:
+            if fid:
+                reflow_flow_chain(doc, fid, self.font_manager)
+        entries = [(o, pre[id(o)], snapshot_object(o)) for o in rem_objs]
+        if entries:
+            self.controller.replace_objects(entries, tr("串联重排"))
+
     def _delete_selected(self) -> None:
         # 笔画编辑模式下 Delete 只删选中的笔画，不删整个对象
         # （想删整个对象先 Esc 退出笔画编辑）
@@ -1237,9 +1475,27 @@ class MainWindow(QMainWindow):
                 self.statusBar().showMessage(tr("请先点选笔画再删除。"), 3000)
             return
         objs = self._selected()
+        refs = self.canvas.selected_references()
+        flow_ids = []
+        for o in objs:
+            if o.source.kind == "text":
+                fid = str(o.source.data.get("flow_id", "") or "").strip()
+                if fid and fid not in flow_ids:
+                    flow_ids.append(fid)
+        if flow_ids and objs:
+            stack = self.controller.undo_stack
+            stack.beginMacro(tr("删除"))
+            try:
+                self.controller.remove_objects(objs)
+                if refs:
+                    self.controller.remove_references(refs)
+                self._reflow_affected_flows_in_macro(flow_ids)
+            finally:
+                stack.endMacro()
+            self.canvas.sync_scene()
+            return
         if objs:
             self.controller.remove_objects(objs)
-        refs = self.canvas.selected_references()
         if refs:
             self.controller.remove_references(refs)
 
@@ -1248,6 +1504,7 @@ class MainWindow(QMainWindow):
         objs = self._selected()
         for o in objs:
             clone = o.clone()
+            detach_flow_clone(clone, source_obj=o)
             clone.transform = AffineTransform.translate(5.0, -5.0) @ o.transform
             self.controller.add_object(clone)
         for r in self.canvas.selected_references():
@@ -1478,18 +1735,157 @@ class MainWindow(QMainWindow):
         if dlg.exec() != TextEditDialog.Accepted:
             return
         spec = dlg.result_spec()
-        if not spec.text.strip():
+        fid = str(spec.flow_id or "").strip()
+        if not spec.text.strip() and not fid:
             return
         self._remember_font_chain(spec.font_names)
         obj = make_text_object(spec, self.font_manager)
-        if not obj.local_strokes:
+        if not obj.local_strokes and not fid:
             QMessageBox.warning(self, tr("无法生成"), tr("所选字体无法绘制该文本（缺字）。"))
             return
         self._place_object(obj)
         self.controller.add_object(obj)
+        if fid:
+            reflow_flow_chain(self.controller.doc, fid, self.font_manager)
         self.canvas.sync_scene()
         self.canvas.select_object(obj)
         self._report_missing(obj)
+
+    def _continue_overflow_text(self, src, same_page: bool = False) -> None:
+        """点击溢出红 '+' 或菜单时，在下一页或当前页创建接力框并自动续写。"""
+        if src is None or src.source.kind != "text":
+            return
+        doc = self.controller.doc
+        src_spec = TextSpec.from_data(src.source.data)
+        fid = str(src_spec.flow_id or "").strip()
+        need_update_src = False
+        src_old = snapshot_object(src)
+        if not fid:
+            existing_fids = {
+                str(o.source.data.get("flow_id", "") or "").strip()
+                for _, o in doc.iter_all_objects()
+                if o.source.kind == "text"
+            }
+            n = 1
+            while f"flow{n}" in existing_fids:
+                n += 1
+            fid = f"flow{n}"
+            src_spec.flow_id = fid
+            src_spec.flow_index = 0
+            if src_spec.frame_width <= 0 or src_spec.frame_height <= 0:
+                box = src.local_bbox()
+                if src_spec.frame_width <= 0:
+                    src_spec.frame_width = max(40.0, float(box.width) if not box.is_empty else 80.0)
+                if src_spec.frame_height <= 0:
+                    src_spec.frame_height = max(30.0, float(box.height) if not box.is_empty else 60.0)
+            need_update_src = True
+
+        chain = collect_flow_chain(doc, fid)
+        max_idx = max([int(o.source.data.get("flow_index", 0) or 0) for o in chain] + [src_spec.flow_index])
+        next_spec = src_spec.clone()
+        next_spec.text = ""
+        next_spec.flow_id = fid
+        next_spec.flow_index = max_idx + 1
+        if next_spec.frame_width <= 0:
+            next_spec.frame_width = 80.0
+        if next_spec.frame_height <= 0:
+            next_spec.frame_height = 60.0
+        next_obj = make_text_object(next_spec, self.font_manager)
+
+        cur_page_idx = doc.current_page_index
+        next_page_idx = cur_page_idx + 1
+        need_new_page = (not same_page) and (next_page_idx >= doc.page_count)
+
+        if same_page:
+            sb = src.world_bbox()
+            margin = doc.page.margin
+            cand_x = sb.x1 + 8.0
+            if not sb.is_empty and cand_x + next_spec.frame_width <= doc.page.width - margin + 1.0:
+                next_obj.transform = AffineTransform.translate(cand_x, sb.y1 - next_spec.size * 0.8)
+            else:
+                self._place_object(next_obj)
+        else:
+            # 跨页续写默认对齐源框同一纸面位置，便于连续对齐横线
+            next_obj.transform = src.transform
+
+        stack = self.controller.undo_stack
+        label = tr("在当前页续写") if same_page else tr("续写到下一页")
+        stack.beginMacro(label)
+        try:
+            if need_update_src:
+                update_text_object(src, src_spec, self.font_manager)
+                self.controller.replace_object(src, src_old, snapshot_object(src), "串联主框")
+            if not same_page:
+                if need_new_page:
+                    self.controller.add_page(doc.page.clone(), index=next_page_idx)
+                else:
+                    self.controller.switch_page(next_page_idx)
+            self.controller.add_object(next_obj)
+            pre_chain = {id(o): snapshot_object(o) for o in collect_flow_chain(doc, fid)}
+            reflowed = reflow_flow_chain(doc, fid, self.font_manager)
+            changed = [(o, pre_chain[id(o)], snapshot_object(o)) for o in reflowed if id(o) in pre_chain]
+            if changed:
+                self.controller.replace_objects(changed, tr("串联重排"))
+        finally:
+            stack.endMacro()
+
+        self.canvas.sync_scene()
+        self.canvas.select_object(next_obj)
+        self._refresh_page_bar()
+
+    def _commit_chain_changes(
+        self,
+        entries: list,
+        flow_ids: list[str],
+        label: str,
+        *,
+        merge_key: str = "",
+    ) -> None:
+        """提交串联链修改，并在链尾接力页全空时自动清理空白末页（整步合并撤销）。"""
+        doc = self.controller.doc
+        empty_pages = sorted(
+            {p for fid in flow_ids if fid for p in find_empty_tail_flow_pages(doc, fid)},
+            reverse=True,
+        )
+        if not empty_pages:
+            self.controller.replace_objects(entries, label, merge_key=merge_key or None)
+            return
+        stack = self.controller.undo_stack
+        stack.beginMacro(label)
+        try:
+            self.controller.replace_objects(entries, label)
+            for p_idx in empty_pages:
+                if doc.page_count > 1 and 0 < p_idx < doc.page_count:
+                    self.controller.remove_page(p_idx)
+        finally:
+            stack.endMacro()
+        self._refresh_page_bar()
+        self.statusBar().showMessage(
+            trf("已自动清理 {v0} 页尾部空白页", v0=len(empty_pages)), 4000)
+
+    def _new_linked_text(self) -> None:
+        """为选中文本框（或当前页已有串联链）创建下一个串联接力文本框。"""
+        doc = self.controller.doc
+        sel_texts = [o for o in self._selected() if o.source.kind == "text"]
+        src = sel_texts[0] if sel_texts else None
+        if src is None:
+            for o in doc.objects:
+                if o.source.kind == "text" and str(o.source.data.get("flow_id", "") or "").strip():
+                    src = o
+                    break
+        if src is not None:
+            self._continue_overflow_text(src, same_page=True)
+            return
+        spec = self._default_text_spec()
+        spec.frame_width = min(120.0, max(40.0, doc.page.width - 2 * doc.page.margin))
+        spec.frame_height = min(80.0, max(30.0, doc.page.height - 2 * doc.page.margin))
+        spec.flow_id = "flow1"
+        spec.flow_index = 0
+        obj = make_text_object(spec, self.font_manager)
+        self._place_object(obj)
+        self.controller.add_object(obj)
+        self.canvas.sync_scene()
+        self.canvas.select_object(obj)
 
     def _edit_text(self) -> None:
         """编辑当前选中对象的源内容（文本/公式/Markdown/LaTeX/TikZ/SVG 通用）。
@@ -1519,10 +1915,32 @@ class MainWindow(QMainWindow):
                 return
             new_spec = dlg.result_spec()
             self._remember_font_chain(new_spec.font_names)
-            before = snapshot_object(obj)
-            update_text_object(obj, new_spec, self.font_manager)
-            self.controller.replace_object(obj, before, snapshot_object(obj),
-                                           "编辑文本")
+            old_fid = str(spec.flow_id or "").strip()
+            new_fid = str(new_spec.flow_id or "").strip()
+            rel_objs = self._chain_objs_for(old_fid, new_fid)
+            if obj not in rel_objs:
+                rel_objs.append(obj)
+            pre = {id(o): snapshot_object(o) for o in rel_objs}
+
+            if new_fid:
+                sync_flow_style(self.controller.doc, new_fid, new_spec)
+            if new_fid and old_fid == new_fid and new_spec.text != spec.text:
+                styled = new_spec.clone()
+                styled.text = spec.text
+                update_text_object(obj, styled, self.font_manager)
+                apply_flow_text_edit(self.controller.doc, obj, new_spec.text, self.font_manager)
+            else:
+                update_text_object(obj, new_spec, self.font_manager)
+                if new_fid:
+                    reflow_flow_chain(self.controller.doc, new_fid, self.font_manager)
+                if old_fid and old_fid != new_fid:
+                    reflow_flow_chain(self.controller.doc, old_fid, self.font_manager)
+            entries = [(o, pre[id(o)], snapshot_object(o)) for o in rel_objs]
+            self._commit_chain_changes(
+                entries,
+                [f for f in (old_fid, new_fid) if f],
+                tr("编辑文本"),
+            )
             self.canvas.sync_scene()
             self._report_missing(obj)
         elif kind in (SOURCE_MARKDOWN, SOURCE_EQUATION, SOURCE_SVG,
@@ -1583,9 +2001,27 @@ class MainWindow(QMainWindow):
     #: 一定套用最后一次宽度（_flush_frame_resize），不会提交到陈旧宽度。
     _FRAME_REFLOW_MS = 40
 
+    def _chain_objs_for(self, *flow_ids: str):
+        """收集给定一个或多个 ``flow_id`` 涉及的全文档去重对象列表。"""
+        seen: set[int] = set()
+        out = []
+        for fid in flow_ids:
+            fid = str(fid or "").strip()
+            if not fid:
+                continue
+            for o in collect_flow_chain(self.controller.doc, fid):
+                if id(o) not in seen:
+                    seen.add(id(o))
+                    out.append(o)
+        return out
+
     def _on_text_frame_resizing(self, obj, width: float) -> None:
         """文本框宽度手柄拖动中：按新宽度重排（限流，松手统一入撤销栈）。"""
         self._queue_frame_reflow(obj, "text", width)
+
+    def _on_text_frame_height_resizing(self, obj, height: float) -> None:
+        """文本框底缘高度手柄拖动中：按新高度上限重排（限流，松手统一入撤销栈）。"""
+        self._queue_frame_reflow(obj, "text_h", height)
 
     def _on_table_frame_resizing(self, obj, width: float) -> None:
         """表格宽度手柄拖动中：改 Markdown 表格宽并重排单元格（限流）。
@@ -1596,17 +2032,27 @@ class MainWindow(QMainWindow):
             return
         self._queue_frame_reflow(obj, "table", width)
 
-    def _queue_frame_reflow(self, obj, kind: str, width: float) -> None:
-        """把「按新宽度重排」限流到与重排耗时匹配的节奏。
+    def _on_frame_resize_begin(self, obj) -> None:
+        """拖动文本框边缘手柄前：若该框属于串联链，快照整链以便松手整步撤销。"""
+        if obj.source.kind == "text":
+            fid = str(obj.source.data.get("flow_id", "") or "").strip()
+            if fid:
+                chain = self._chain_objs_for(fid)
+                self._frame_chain_snaps = [(o, snapshot_object(o)) for o in chain]
+                return
+        self._frame_chain_snaps = None
+
+    def _queue_frame_reflow(self, obj, kind: str, size_val: float) -> None:
+        """把「按新宽高重排」限流到与重排耗时匹配的节奏。
 
         鼠标拖动产生的移动事件远多于屏幕刷新帧：每次都同步重排（表格可达
         数十毫秒）会堆积成卡顿。这里只在距上次应用足够久时立即重排，否则
         记下最新值、用单次定时器延后合并——期间多次拖动只重排一次。间隔
         下限 40ms（~25 次/秒）；上次重排更慢时按其 1.25 倍顺延，避免大表
         格连续重排把事件循环打满（松手时 _flush_frame_resize 一定套用最后
-        一次宽度，不会提交到陈旧值）。
+        一次尺寸，不会提交到陈旧值）。
         """
-        self._frame_ref = (obj, kind, float(width))
+        self._frame_ref = (obj, kind, float(size_val))
         now = time.monotonic()
         elapsed = (now - self._frame_last_apply) * 1000.0
         required = max(self._FRAME_REFLOW_MS, self._frame_last_cost * 1.25)
@@ -1623,33 +2069,78 @@ class MainWindow(QMainWindow):
         ref = self._frame_ref
         if ref is None:
             return
-        obj, kind, width = ref
+        obj, kind, val = ref
         t0 = time.monotonic()
         self._frame_last_apply = t0
         if kind == "table":
-            self._reflow_table(obj, width)
+            self._reflow_table(obj, val)
+        elif kind == "text_h":
+            self._reflow_text_height(obj, val)
         else:
-            self._reflow_text(obj, width)
+            self._reflow_text(obj, val)
         self._frame_last_cost = (time.monotonic() - t0) * 1000.0
 
-    def _flush_frame_resize(self) -> None:
-        """松手：立刻套用最后一次宽度，保证撤销快照拿到最终值。
-
-        收尾做一次全场景同步（拖动中为省时只同步了正在改的对象）。
-        """
+    def _flush_frame_resize(self, model=None, pending=None) -> bool:
+        """松手：立刻套用最后一次尺寸并重排串联链，保证撤销快照拿到最终全链状态。"""
         if self._frame_timer is not None:
             self._frame_timer.stop()
         self._apply_frame_reflow()
         self._frame_ref = None
+        snaps = self._frame_chain_snaps
+        self._frame_chain_snaps = None
+        if model is not None and model.source.kind == "text":
+            fid = str(model.source.data.get("flow_id", "") or "").strip()
+            if fid and snaps:
+                reflow_flow_chain(self.controller.doc, fid, self.font_manager)
+                entries = [(o, pre, snapshot_object(o)) for o, pre in snaps]
+                has_t = (pending is not None and pending != model.transform)
+                label = tr("调整串联文本框")
+                stack = self.controller.undo_stack
+                stack.beginMacro(label)
+                try:
+                    if has_t:
+                        self.controller.set_model_transform(model, pending, label)
+                    self.controller.replace_objects(entries, label)
+                    for p_idx in find_empty_tail_flow_pages(self.controller.doc, fid):
+                        if self.controller.doc.page_count > 1:
+                            self.controller.remove_page(p_idx)
+                finally:
+                    stack.endMacro()
+                self._refresh_page_bar()
+                self.canvas.sync_scene()
+                return True
         self.canvas.sync_scene()
+        return False
 
     def _reflow_text(self, obj, width: float) -> None:
         spec = TextSpec.from_data(obj.source.data)
         spec.frame_width = max(0.0, float(width))
         update_text_object(obj, spec, self.font_manager)
+        fid = str(spec.flow_id or "").strip()
+        if fid:
+            chain = collect_flow_chain(self.controller.doc, fid)
+            if len(chain) <= 6:
+                reflow_flow_chain(self.controller.doc, fid, self.font_manager)
+                for co in chain:
+                    self.canvas.sync_object(co)
+                return
         # 拖动中只同步这一个对象：全场景 sync 会把参考图等无关 item 也
         # update() 一遍，触发整视口重绘——每次重排多付一帧大图 blit，
         # 拖宽手柄时表现为可感的卡顿。松手时 flush 里补全量同步。
+        self.canvas.sync_object(obj)
+
+    def _reflow_text_height(self, obj, height: float) -> None:
+        spec = TextSpec.from_data(obj.source.data)
+        spec.frame_height = max(0.0, float(height))
+        update_text_object(obj, spec, self.font_manager)
+        fid = str(spec.flow_id or "").strip()
+        if fid:
+            chain = collect_flow_chain(self.controller.doc, fid)
+            if len(chain) <= 6:
+                reflow_flow_chain(self.controller.doc, fid, self.font_manager)
+                for co in chain:
+                    self.canvas.sync_object(co)
+                return
         self.canvas.sync_object(obj)
 
     def _reflow_table(self, obj, width: float) -> None:
@@ -1889,16 +2380,30 @@ class MainWindow(QMainWindow):
             spec.font_names = ([vals["font"]]
                                + [n for n in spec.font_names
                                   if n != vals["font"]])
+        fid = str(spec.flow_id or "").strip()
         spec.size = vals["size"]
         spec.char_spacing = vals["char_spacing"]
         spec.line_spacing = vals["line_spacing"]
         spec.frame_width = vals["frame_width"]
+        spec.fixed_line_height = vals["fixed_line_height"]
+        spec.frame_height = vals["frame_height"]
+        rel_objs = self._chain_objs_for(fid)
+        if obj not in rel_objs:
+            rel_objs.append(obj)
+        pre = {id(o): snapshot_object(o) for o in rel_objs}
         label, key = tr("修改文字属性"), field or "props"
-        old = snapshot_object(obj)
         update_text_object(obj, spec, self.font_manager)
-        self.controller.replace_objects(
-            [(obj, old, snapshot_object(obj))], label,
-            merge_key=f"text-props:{obj.id}:{key}")
+        if fid:
+            if field not in ("frame_width", "frame_height"):
+                sync_flow_style(self.controller.doc, fid, spec)
+            reflow_flow_chain(self.controller.doc, fid, self.font_manager)
+        entries = [(o, pre[id(o)], snapshot_object(o)) for o in rel_objs]
+        self._commit_chain_changes(
+            entries,
+            [fid] if fid else [],
+            label,
+            merge_key=f"text-props:{obj.id}:{key}",
+        )
         self.canvas.sync_scene()
 
     def _import_font(self) -> None:
@@ -2077,15 +2582,26 @@ class MainWindow(QMainWindow):
                 tr("请先选择一个对象（文本或矢量图形均可）。"))
             return
         obj = objs[0]
-        before = snapshot_object(obj)
+        fid = str(obj.source.data.get("flow_id", "") or "").strip() if obj.source.kind == "text" else ""
+        rel_objs = self._chain_objs_for(fid) if fid else [obj]
+        if obj not in rel_objs:
+            rel_objs.append(obj)
+        pre = {id(o): snapshot_object(o) for o in rel_objs}
         if obj.source.kind == "text":
             spec = TextSpec.from_data(obj.source.data)
             dlg = TextEditDialog(spec, self.font_manager, self)
-            dlg.tabs.setCurrentIndex(1)  # 直接切到扰动页签
+            dlg.tabs.setCurrentWidget(dlg.perturb_panel)  # 直接切到扰动页签
             if dlg.exec() != TextEditDialog.Accepted:
                 return
             new_spec = dlg.result_spec()
             update_text_object(obj, new_spec, self.font_manager)
+            new_fid = str(new_spec.flow_id or "").strip()
+            if new_fid:
+                sync_flow_style(self.controller.doc, new_fid, new_spec)
+                for co in rel_objs:
+                    if co is not obj:
+                        apply_perturb(co, new_spec.perturb, self.font_manager)
+                reflow_flow_chain(self.controller.doc, new_fid, self.font_manager)
         else:
             params = resolve_perturb(obj) or PerturbParams()
             from .perturb_panel import PerturbDialog
@@ -2096,8 +2612,9 @@ class MainWindow(QMainWindow):
             if dlg.exec() != PerturbDialog.Accepted:
                 return
             apply_perturb(obj, dlg.result_params(), self.font_manager)
-        self.controller.replace_object(obj, before, snapshot_object(obj),
-                                       "调整手写扰动")
+        entries = [(o, pre[id(o)], snapshot_object(o)) for o in rel_objs]
+        fids = [fid] if (obj.source.kind == "text" and fid) else []
+        self._commit_chain_changes(entries, fids, tr("调整手写扰动"))
         self._load_global_perturb_from(obj)
         self.canvas.sync_scene()
 
@@ -2106,7 +2623,19 @@ class MainWindow(QMainWindow):
         objs = self._perturbable_objects()
         if not objs:
             return
-        self.controller.undo_stack.beginMacro(tr("重新随机"))
+        flow_ids = []
+        for o in objs:
+            if o.source.kind == "text":
+                f = str(o.source.data.get("flow_id", "") or "").strip()
+                if f and f not in flow_ids:
+                    flow_ids.append(f)
+        rel_objs = list(objs)
+        seen = {id(o) for o in rel_objs}
+        for o in self._chain_objs_for(*flow_ids):
+            if id(o) not in seen:
+                seen.add(id(o))
+                rel_objs.append(o)
+        pre = {id(o): snapshot_object(o) for o in rel_objs}
         for o in objs:
             p = resolve_perturb(o)
             if p is None:
@@ -2114,11 +2643,11 @@ class MainWindow(QMainWindow):
             if not p.enabled:
                 p = PerturbParams.natural(object_perturb_size_hint(o), seed=p.seed)
             p.seed = (p.seed * 1103515245 + 12345) % (2 ** 31)
-            before = snapshot_object(o)
             apply_perturb(o, p, self.font_manager)
-            self.controller.replace_object(o, before, snapshot_object(o),
-                                           "重新随机")
-        self.controller.undo_stack.endMacro()
+        for fid in flow_ids:
+            reflow_flow_chain(self.controller.doc, fid, self.font_manager)
+        entries = [(o, pre[id(o)], snapshot_object(o)) for o in rel_objs]
+        self.controller.replace_objects(entries, tr("重新随机"))
         self._load_global_perturb_from(objs[-1])
         self.canvas.sync_scene()
 
@@ -2127,13 +2656,25 @@ class MainWindow(QMainWindow):
         if not objs:
             return
         off = PerturbParams(enabled=False)
-        self.controller.undo_stack.beginMacro(tr("清除扰动"))
+        flow_ids = []
         for o in objs:
-            before = snapshot_object(o)
+            if o.source.kind == "text":
+                f = str(o.source.data.get("flow_id", "") or "").strip()
+                if f and f not in flow_ids:
+                    flow_ids.append(f)
+        rel_objs = list(objs)
+        seen = {id(o) for o in rel_objs}
+        for o in self._chain_objs_for(*flow_ids):
+            if id(o) not in seen:
+                seen.add(id(o))
+                rel_objs.append(o)
+        pre = {id(o): snapshot_object(o) for o in rel_objs}
+        for o in objs:
             apply_perturb(o, off, self.font_manager)
-            self.controller.replace_object(o, before, snapshot_object(o),
-                                           "清除扰动")
-        self.controller.undo_stack.endMacro()
+        for fid in flow_ids:
+            reflow_flow_chain(self.controller.doc, fid, self.font_manager)
+        entries = [(o, pre[id(o)], snapshot_object(o)) for o in rel_objs]
+        self.controller.replace_objects(entries, tr("清除扰动"))
         self._load_global_perturb_from(objs[-1])
         self.canvas.sync_scene()
 
@@ -2515,33 +3056,53 @@ class MainWindow(QMainWindow):
         dlg = PageSetupDialog(page, self.page_presets,
                               guide_visible=self.canvas.show_page_guide,
                               parent=self,
-                              on_rotate=self._rotate_page)
+                              on_rotate=self._rotate_page,
+                              duplex_mode=self.controller.doc.duplex_rotate_mode)
         if dlg.exec() != PageSetupDialog.Accepted:
             return
+        g_fn = getattr(dlg, "result_guide", None)
+        guide = (g_fn() if callable(g_fn)
+                 else (dict(page.guide) if isinstance(page.guide, dict) else None))
+        d_fn = getattr(dlg, "result_duplex_mode", None)
+        new_duplex = (
+            d_fn() if callable(d_fn)
+            else self.controller.doc.duplex_rotate_mode
+        )
         new = PageSpec(dlg.result_width(), dlg.result_height(),
-                       dlg.result_margin(), dlg.result_preset_name())
+                       dlg.result_margin(), dlg.result_preset_name(),
+                       guide=guide)
         self.canvas.show_page_guide = dlg.guide_visible()
         self.act_toggle_guide.setChecked(self.canvas.show_page_guide)
         # 对话框内可能已实时旋转过页面（自带完整撤销宏）。旧值必须在对话框
         # 关闭后重新读取，否则一次 Ctrl+Z 只撤回页面尺寸、内容仍是转过的。
         cur = self.controller.doc.page
-        old = PageSpec(cur.width, cur.height, cur.margin, cur.preset_name)
-        if old != new:
-            # 起点标记钉在纸面：页面高度参与坐标映射，改尺寸前后各换算
-            # 一次，保证标记的画布（纸面）位置不变
-            marker_q_old = None
-            if self.machine_panel.start_point.pen_marker is not None:
-                marker_q_old = self._machine_to_page(
-                    self.machine_panel.start_point.pen_marker)
+        old = cur.clone()
+        page_changed = (old != new)
+        duplex_changed = (new_duplex != self.controller.doc.duplex_rotate_mode)
+        marker_q_old = None
+        if page_changed and self.machine_panel.start_point.pen_marker is not None:
+            marker_q_old = self._machine_to_page(
+                self.machine_panel.start_point.pen_marker)
+        if page_changed and duplex_changed:
+            self.controller.undo_stack.beginMacro(tr("页面设置"))
+            try:
+                self.controller.set_page(old, new)
+                self.controller.set_duplex_rotate_mode(new_duplex)
+            finally:
+                self.controller.undo_stack.endMacro()
+        elif page_changed:
             self.controller.set_page(old, new)
-            if marker_q_old is not None:
-                self.machine_panel.start_point.pen_marker = \
-                    self._page_to_machine(marker_q_old)
+        elif duplex_changed:
+            self.controller.set_duplex_rotate_mode(new_duplex)
+        if marker_q_old is not None:
+            self.machine_panel.start_point.pen_marker = \
+                self._page_to_machine(marker_q_old)
         self.settings.set_page_size(new.width, new.height)
         self.settings.set_page_margin(new.margin)
         self.settings.set_page_preset_name(new.preset_name)
         self.canvas._update_scene_rect()
         self.canvas.fit_page()
+        self._refresh_page_bar()
         self.statusBar().showMessage(
             trf('页面：{v0:.0f}×{v1:.0f} mm', v0=new.width, v1=new.height)
             + (trf('（{v0}）', v0=new.preset_name) if new.preset_name else ""), 4000)
@@ -3296,6 +3857,10 @@ class MainWindow(QMainWindow):
         from ..machine.path_optimizer import order_for_writing
         result = self._build_gcode(optimize=True)
         strokes, groups = collect_grouped_strokes(self.controller.doc.objects)
+        if self.controller.doc.should_rotate_page_180():
+            pg = self.controller.doc.page
+            xf, _, _ = page_rotation(ROTATE_180, pg.width, pg.height)
+            strokes = [s.transformed(xf) for s in strokes]
         # 与生成 G-code 用同一条笔序规划，否则预览的空程线与实际书写顺序不一致
         ordered = order_for_writing(
             strokes, groups=groups,
@@ -3319,28 +3884,213 @@ class MainWindow(QMainWindow):
         dlg.exec()
 
     def _export_gcode(self) -> None:
-        if not self.controller.doc.objects:
+        self._export_as("gcode")
+
+    def _export_as(self, initial_fmt: str | None = None) -> None:
+        """统一导出入口：弹出导出窗口选择格式、页码范围与对应参数后执行。"""
+        doc = self.controller.doc
+        if not any(pg.objects for pg in doc.pages):
+            msg = tr("文档为空，没有可导出的内容")
+            if self.isVisible():
+                QMessageBox.information(self, tr("导出"), msg)
+            else:
+                self.statusBar().showMessage(msg, 5000)
             return
-        from PySide6.QtWidgets import QFileDialog
-        if not self._warn_bounds():
+        from .export_dialog import ExportDialog
+
+        fmt0 = initial_fmt or getattr(self, "_last_export_fmt", "gcode")
+        req = ExportDialog.ask(
+            doc,
+            initial_fmt=fmt0,
+            dpi=self.settings.png_export_dpi(),
+            stroke_width_mm=getattr(self, "_last_stroke_width_mm", 0.35),
+            transparent=self.settings.export_transparent(),
+            parent=self,
+        )
+        if req is None:
             return
-        path, _ = QFileDialog.getSaveFileName(
-            self, tr("导出 G-code"), filedialog.path_for("output.gcode"),
-            tr("G-code (*.gcode *.nc *.ngc);;所有文件 (*)"))
-        if not path:
+        self._last_export_fmt = req.fmt
+        self._last_stroke_width_mm = req.stroke_width_mm
+        if req.fmt == "png":
+            self.settings.set_png_export_dpi(req.dpi)
+        if req.fmt in ("png", "svg", "pdf"):
+            self.settings.set_export_transparent(req.transparent)
+        self._execute_export(req)
+
+    def _execute_export(self, req) -> None:
+        """按统一 ExportRequest 执行单页或指定页范围批量导出。"""
+        from ..export import (
+            save_page_dxf,
+            save_page_png,
+            save_page_svg,
+            save_pages_pdf,
+            single_page_document,
+        )
+
+        doc = self.controller.doc
+        indices = [i for i in req.page_indices if 0 <= i < doc.page_count]
+        if not indices or not any(doc.pages[i].objects for i in indices):
+            QMessageBox.information(self, tr("导出"), tr("所选页面均为空，没有可导出的内容。"))
             return
-        filedialog.remember(path)
+
+        fmt = req.fmt
         self.global_perturb.flush()
-        result = self._build_gcode(optimize=True)
-        try:
-            with open(path, "w", encoding="ascii", errors="replace") as f:
-                f.write(result.text())
-        except Exception as exc:
-            QMessageBox.critical(self, tr("导出失败"), str(exc))
+
+        def _rot_flag(page_idx: int) -> bool | None:
+            if req.duplex_mode == "follow":
+                return None
+            if req.duplex_mode == DUPLEX_NONE:
+                return False
+            if req.duplex_mode == DUPLEX_EVEN:
+                return (page_idx + 1) % 2 == 0
+            if req.duplex_mode == DUPLEX_ODD:
+                return (page_idx + 1) % 2 == 1
+            return None
+
+        if fmt == "gcode" and doc.current_page_index in indices and doc.objects:
+            if not self._warn_bounds():
+                return
+
+        single_file = (len(indices) == 1) or (fmt == "pdf" and req.merge_pdf)
+        if single_file:
+            meta_map = {
+                "gcode": (tr("导出 G-code"), "output.gcode", tr("G-code (*.gcode *.nc *.ngc);;所有文件 (*)")),
+                "png": (tr("导出为 PNG"), "output.png", tr("PNG 图片 (*.png)")),
+                "svg": (tr("导出为 SVG"), "output.svg", tr("SVG 矢量图 (*.svg)")),
+                "pdf": (tr("导出为 PDF"), "output.pdf", tr("PDF 文档 (*.pdf)")),
+                "dxf": (tr("导出为 DXF"), "output.dxf", tr("CAD DXF (*.dxf)")),
+            }
+            title, default_name, filt = meta_map.get(fmt, meta_map["gcode"])
+            path, _ = QFileDialog.getSaveFileName(
+                self, title, filedialog.path_for(default_name), filt)
+            if not path:
+                return
+            ext = "." + fmt
+            if fmt == "gcode":
+                if not path.lower().endswith((".gcode", ".nc", ".ngc")):
+                    path += ".gcode"
+            elif not path.lower().endswith(ext):
+                path += ext
+            filedialog.remember(path)
+            try:
+                idx0 = indices[0]
+                if fmt == "gcode":
+                    cfg = self._machine_config()
+                    anchor = self._start_anchor()
+                    start, offset = anchor if anchor is not None else (None, (0.0, 0.0))
+                    res = generate_from_document(
+                        doc, cfg, optimize=req.optimize_gcode,
+                        start_point=start, start_offset=offset,
+                        rotate_180=_rot_flag(idx0), page_index=idx0)
+                    with open(path, "w", encoding="ascii", errors="replace") as f:
+                        f.write(res.text())
+                    detail = trf(
+                        "{v0} 行，绘制 {v1:.1f} mm，空程 {v2:.1f} mm",
+                        v0=len(res.lines), v1=res.draw_length, v2=res.travel_length)
+                elif fmt == "pdf":
+                    n_pages, n_objs = save_pages_pdf(
+                        doc, path, indices,
+                        stroke_width_mm=req.stroke_width_mm,
+                        transparent=req.transparent)
+                    detail = (
+                        trf("共 {v0} 页，{v1} 个对象，1:1 物理尺寸", v0=n_pages, v1=n_objs)
+                        if n_pages > 1
+                        else trf("{v0} 个对象，1:1 物理尺寸", v0=n_objs)
+                    )
+                else:
+                    sub = single_page_document(doc, idx0)
+                    if fmt == "png":
+                        w, h = save_page_png(
+                            sub, path, float(req.dpi),
+                            transparent=req.transparent,
+                            stroke_width_mm=req.stroke_width_mm)
+                        detail = trf("{v0}×{v1} 像素（{v2} DPI）", v0=w, v1=h, v2=req.dpi)
+                    elif fmt == "dxf":
+                        n = save_page_dxf(sub, path)
+                        detail = trf("{v0} 个对象，1 单位 = 1 mm", v0=n)
+                    else:
+                        n = save_page_svg(
+                            sub, path,
+                            stroke_width_mm=req.stroke_width_mm,
+                            transparent=req.transparent)
+                        detail = trf("{v0} 个对象，1 单位 = 1 mm", v0=n)
+            except Exception as exc:
+                QMessageBox.critical(self, tr("导出失败"), str(exc))
+                return
+            QMessageBox.information(
+                self, tr("导出完成"), trf("已导出到\n{v0}\n{v1}", v0=path, v1=detail))
             return
-        QMessageBox.information(
-            self, tr("导出完成"),
-            trf('已导出 {v0} 行到\n{v1}\n绘制 {v2:.1f} mm，空程 {v3:.1f} mm', v0=len(result.lines), v1=path, v2=result.draw_length, v3=result.travel_length))
+
+        # 多页批量逐页导出到目录
+        out_dir = QFileDialog.getExistingDirectory(
+            self, tr("选择批量导出文件夹"), filedialog.path_for(""))
+        if not out_dir:
+            return
+        out_path = Path(out_dir)
+        exported = 0
+        rotated_pages = 0
+        total_draw = 0.0
+        cfg = self._machine_config() if fmt == "gcode" else None
+        anchor = self._start_anchor() if fmt == "gcode" else None
+        start, offset = anchor if anchor is not None else (None, (0.0, 0.0))
+
+        try:
+            for idx in indices:
+                if not doc.pages[idx].objects:
+                    continue
+                fname = out_path / f"page_{idx + 1:03d}.{fmt}"
+                if fmt == "gcode":
+                    rot = _rot_flag(idx)
+                    res = generate_from_document(
+                        doc, cfg, optimize=req.optimize_gcode,
+                        start_point=start, start_offset=offset,
+                        rotate_180=rot, page_index=idx)
+                    fname.write_text(res.text(), encoding="ascii", errors="replace")
+                    total_draw += res.draw_length
+                    effective_rot = doc.should_rotate_page_180(idx) if rot is None else rot
+                    if effective_rot:
+                        rotated_pages += 1
+                else:
+                    sub = single_page_document(doc, idx)
+                    if fmt == "png":
+                        save_page_png(
+                            sub, str(fname), float(req.dpi),
+                            transparent=req.transparent,
+                            stroke_width_mm=req.stroke_width_mm)
+                    elif fmt == "pdf":
+                        save_pages_pdf(
+                            doc, str(fname), [idx],
+                            stroke_width_mm=req.stroke_width_mm,
+                            transparent=req.transparent)
+                    elif fmt == "dxf":
+                        save_page_dxf(sub, str(fname))
+                    else:
+                        save_page_svg(
+                            sub, str(fname),
+                            stroke_width_mm=req.stroke_width_mm,
+                            transparent=req.transparent)
+                exported += 1
+        except Exception as exc:
+            QMessageBox.critical(self, tr("批量导出失败"), str(exc))
+            return
+
+        if fmt == "gcode":
+            msg = trf(
+                "已导出 {v0} 页 G-code 到目录：\n{v1}\n其中 {v2} 页已旋转 180°，总绘制 {v3:.1f} mm",
+                v0=exported, v1=str(out_path), v2=rotated_pages, v3=total_draw)
+        else:
+            msg = trf(
+                "已导出 {v0} 个 {v1} 文件到目录：\n{v2}",
+                v0=exported, v1=fmt.upper(), v2=str(out_path))
+        QMessageBox.information(self, tr("批量导出完成"), msg)
+
+    def _export_all_pages_gcode(self) -> None:
+        """批量导出全部页面 G-code（保留方法接口兼容外部调用）。"""
+        from .export_dialog import ExportRequest
+        doc = self.controller.doc
+        self._execute_export(
+            ExportRequest(fmt="gcode", page_indices=list(range(doc.page_count)))
+        )
 
     def _export_image(self, fmt: str) -> None:
         """导出整页为 PNG（位图，分辨率可选）或 SVG / PDF / CAD DXF（矢量）。

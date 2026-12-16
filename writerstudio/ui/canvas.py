@@ -26,6 +26,13 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import QGraphicsScene, QGraphicsView
 
+from ..core.document import (
+    GUIDE_DOUBLE_LINES,
+    GUIDE_LINES,
+    GUIDE_NONE,
+    default_guide,
+    normalized_guide,
+)
 from .controller import DocumentController
 from .items import (
     COLOR_MARKER,
@@ -46,6 +53,8 @@ COLOR_PAGE_BORDER = QColor(70, 70, 78)
 COLOR_GRID_MINOR = QColor(0, 0, 0, 16)
 COLOR_GRID_MAJOR = QColor(0, 0, 0, 40)
 COLOR_GUIDE = QColor(0, 150, 170, 150)
+COLOR_GUIDE_LINE = QColor(65, 125, 195, 115)
+COLOR_GUIDE_SUBLINE = QColor(65, 125, 195, 65)
 COLOR_ORIGIN = QColor(30, 90, 220)     # 机械原点圆圈
 COLOR_AXIS_X = QColor(214, 48, 49)     # X 轴（红）
 COLOR_AXIS_Y = QColor(0, 153, 68)      # Y 轴（绿）
@@ -357,44 +366,10 @@ class CanvasView(QGraphicsView):
         page_rect = QRectF(0.0, 0.0, page.width, page.height)
         painter.fillRect(page_rect, COLOR_PAPER)
 
-        # 仅在页面内绘制网格
+        # 仅在页面内绘制辅助线（仅画布显示，绝不参与 G-code 导出）
         painter.save()
         painter.setClipRect(page_rect)
-        minor = QPen(COLOR_GRID_MINOR)
-        minor.setCosmetic(True)
-        minor.setWidthF(1.0)
-        major = QPen(COLOR_GRID_MAJOR)
-        major.setCosmetic(True)
-        major.setWidthF(1.0)
-
-        # 纸张较大时（如 A2/A1）网格过密，自动放大间距
-        step = 10.0
-        while max(page.width, page.height) / step > 120.0:
-            step *= 2.0
-        # 同级线合成一条 path 一次画完（逐线 setPen+drawLine 在整页重绘时
-        # 开销明显，拖动/旋转会卡）
-        minor_path = QPainterPath()
-        major_path = QPainterPath()
-
-        def _add_line(path: QPainterPath, x1: float, y1: float,
-                      x2: float, y2: float) -> None:
-            path.moveTo(x1, y1)
-            path.lineTo(x2, y2)
-
-        x = 0.0
-        while x <= page.width + 1e-6:
-            path = major_path if abs(x % (step * 5)) < 1e-6 else minor_path
-            _add_line(path, x, 0.0, x, page.height)
-            x += step
-        y = 0.0
-        while y <= page.height + 1e-6:
-            path = major_path if abs(y % (step * 5)) < 1e-6 else minor_path
-            _add_line(path, 0.0, y, page.width, y)
-            y += step
-        painter.setPen(minor)
-        painter.drawPath(minor_path)
-        painter.setPen(major)
-        painter.drawPath(major_path)
+        self._draw_page_guide(painter, page)
         painter.restore()
 
         # 页边距参考线（帮助对齐纸内区域）
@@ -415,6 +390,104 @@ class CanvasView(QGraphicsView):
         painter.setPen(border)
         painter.setBrush(Qt.NoBrush)
         painter.drawRect(page_rect)
+
+    def _draw_page_guide(self, painter: QPainter, page) -> None:
+        """按页面辅助线样式绘制网格、横线或双横线（仅画布可见，不进导出）。"""
+        g = normalized_guide(getattr(page, "guide", None)) or default_guide()
+        style = g["style"]
+        if style == GUIDE_NONE:
+            return
+        if style in (GUIDE_LINES, GUIDE_DOUBLE_LINES):
+            self._draw_ruled_lines(painter, page, g, double=(style == GUIDE_DOUBLE_LINES))
+            return
+
+        # 默认与自定义横纵向网格
+        step_x = max(1.0, float(g.get("grid_x", 10.0) or 10.0))
+        step_y = max(1.0, float(g.get("grid_y", 10.0) or 10.0))
+        while page.width / step_x > 160.0:
+            step_x *= 2.0
+        while page.height / step_y > 160.0:
+            step_y *= 2.0
+
+        minor = QPen(COLOR_GRID_MINOR)
+        minor.setCosmetic(True)
+        minor.setWidthF(1.0)
+        major = QPen(COLOR_GRID_MAJOR)
+        major.setCosmetic(True)
+        major.setWidthF(1.0)
+
+        minor_path = QPainterPath()
+        major_path = QPainterPath()
+
+        ix = 0
+        while ix * step_x <= page.width + 1e-6:
+            x = ix * step_x
+            path = major_path if (ix % 5 == 0) else minor_path
+            path.moveTo(x, 0.0)
+            path.lineTo(x, page.height)
+            ix += 1
+
+        iy = 0
+        while iy * step_y <= page.height + 1e-6:
+            y = iy * step_y
+            path = major_path if (iy % 5 == 0) else minor_path
+            path.moveTo(0.0, y)
+            path.lineTo(page.width, y)
+            iy += 1
+
+        painter.setPen(minor)
+        painter.drawPath(minor_path)
+        painter.setPen(major)
+        painter.drawPath(major_path)
+
+    def _draw_ruled_lines(self, painter: QPainter, page, g: dict, *, double: bool) -> None:
+        """按四向留白在纸张区域内绘制水平横线或双横线（不受页边距虚线框限制，Y 向上）。"""
+        spacing = max(2.0, float(g.get("line_spacing", 8.0) or 8.0))
+        top_m = max(0.0, float(g.get("top_margin", 20.0) if g.get("top_margin") is not None else 20.0))
+        bot_m = max(0.0, float(g.get("bottom_margin", 15.0) if g.get("bottom_margin") is not None else 15.0))
+        left_m = max(0.0, float(g.get("left_margin", 10.0) if g.get("left_margin") is not None else 10.0))
+        right_m = max(0.0, float(g.get("right_margin", 10.0) if g.get("right_margin") is not None else 10.0))
+        double_gap = max(0.5, float(g.get("double_gap", 2.0) or 2.0))
+
+        x0 = max(0.0, min(left_m, page.width))
+        x1 = max(0.0, min(page.width - right_m, page.width))
+        if x1 <= x0 + 1e-6:
+            return
+
+        main_path = QPainterPath()
+        sub_path = QPainterPath()
+        y_head = page.height - top_m
+        y_min = bot_m - 1e-6
+
+        if y_head >= y_min:
+            main_path.moveTo(x0, y_head)
+            main_path.lineTo(x1, y_head)
+        k = 1
+        while True:
+            y = y_head - k * spacing
+            if y < y_min:
+                break
+            main_path.moveTo(x0, y)
+            main_path.lineTo(x1, y)
+            if double and double_gap < spacing - 0.4:
+                y_sub = y + double_gap
+                sub_path.moveTo(x0, y_sub)
+                sub_path.lineTo(x1, y_sub)
+            k += 1
+
+        if not sub_path.isEmpty():
+            sp = QPen(COLOR_GUIDE_SUBLINE)
+            sp.setCosmetic(True)
+            sp.setWidthF(1.0)
+            sp.setStyle(Qt.DotLine)
+            painter.setPen(sp)
+            painter.drawPath(sub_path)
+        if not main_path.isEmpty():
+            mp = QPen(COLOR_GUIDE_LINE)
+            mp.setCosmetic(True)
+            mp.setWidthF(1.1)
+            painter.setPen(mp)
+            painter.drawPath(main_path)
 
     # --------------------------------------------------------------- 前景
     def drawForeground(self, painter: QPainter, rect: QRectF) -> None:

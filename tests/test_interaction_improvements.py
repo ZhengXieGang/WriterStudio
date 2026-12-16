@@ -887,13 +887,13 @@ def test_canvas_middle_button_pans(qapp):
 
 
 def test_text_dialog_multifont_controls(qapp):
-    """文本对话框应提供权重、随机、兜底字体，并能往返保存。"""
+    """文本对话框应提供权重、随机，并将旧兜底字体兼容并入字体链。"""
     from writerstudio.fonts.builder import TextSpec
     from writerstudio.ui.text_dialog import TextEditDialog
     w = _win(qapp)
     specs = ["futural", "scripts"]
-    spec = TextSpec(text="AB", font_names=specs, size=10,
-                    font_weights={specs[0]: 2.0, specs[1]: 1.0},
+    spec = TextSpec(text="AB", font_names=["futural"], size=10,
+                    font_weights={specs[0]: 2.0},
                     random_fonts=True, fallback_font="scripts", font_seed=42)
     dlg = TextEditDialog(spec, w.font_manager, w)
     dlg.chain_list.setCurrentRow(0)
@@ -901,8 +901,10 @@ def test_text_dialog_multifont_controls(qapp):
     assert dlg.random_check.isChecked() is True
     out = dlg.result_spec()
     assert out.font_weights[specs[0]] == pytest.approx(2.0)
+    assert out.font_weights["scripts"] == pytest.approx(0.0)
     assert out.random_fonts is True
-    assert out.fallback_font == "scripts"
+    assert out.font_names == ["futural", "scripts"]
+    assert out.fallback_font == ""
     assert out.font_seed == 42
     dlg.close()
     w.close()
@@ -946,6 +948,8 @@ def test_page_setup_action_on_toolbar(qapp):
                                     fromlist=["QToolBar"]).QToolBar)
     acts = [a for tb in tbs for a in tb.actions()]
     assert w.act_page_setup in acts
+    idx = acts.index(w.act_page_setup)
+    assert acts[idx + 1] is w.act_new_page
     w.close()
 
 
