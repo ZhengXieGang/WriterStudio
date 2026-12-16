@@ -8,8 +8,10 @@
 
 from __future__ import annotations
 
+from typing import Sequence
+
 from . import _native as native_mod
-from .core.document import Document
+from .core.document import Document, PageData
 
 #: 笔迹线宽（mm）：与 G-code 实际书写、AI 预览的观感一致
 STROKE_WIDTH_MM = 0.35
@@ -29,14 +31,30 @@ def _iter_strokes(doc: Document):
                 yield s
 
 
+def single_page_document(doc: Document, page_index: int) -> Document:
+    """构造仅包含指定页的轻量 Document 视图，供逐页导出调用而不改动原文档。"""
+    if 0 <= int(page_index) < len(doc.pages):
+        pg = doc.pages[int(page_index)]
+    else:
+        pg = doc.active_page
+    return Document(
+        pages=[PageData(page=pg.page, objects=pg.objects, references=pg.references, name=pg.name, id=pg.id)],
+        current_page_index=0,
+        duplex_rotate_mode=doc.duplex_rotate_mode,
+        metadata=doc.metadata,
+    )
+
+
 def render_page_image(doc: Document, dpi: float = DEFAULT_DPI,
-                      transparent: bool = False):
+                      transparent: bool = False,
+                      stroke_width_mm: float = STROKE_WIDTH_MM):
     """把页面渲染为黑线的 ``QImage``（默认白底，可选透明底）。"""
     from PySide6.QtCore import Qt
     from PySide6.QtGui import QColor, QImage, QPainter, QPainterPath, QPen
 
     page = doc.page
     scale = dpi / _MM_PER_INCH                     # px / mm
+    lw = max(0.05, float(stroke_width_mm))
     w = max(1, round(page.width * scale))
     h = max(1, round(page.height * scale))
     # 透明底必须用带 alpha 的格式：RGB32 没有 alpha 通道，画成透明也存不出
@@ -58,7 +76,7 @@ def render_page_image(doc: Document, dpi: float = DEFAULT_DPI,
                     mesh,
                     img,
                     (scale, 0.0, 0.0, -scale, 0.0, page.height * scale),
-                    max(1.0, STROKE_WIDTH_MM * scale),
+                    max(1.0, lw * scale),
                     (17, 17, 17, 255),
                     clear_mode=1 if transparent else 2,
                     bg_rgb=(255, 255, 255),
@@ -68,7 +86,7 @@ def render_page_image(doc: Document, dpi: float = DEFAULT_DPI,
 
     painter = QPainter(img)
     painter.setRenderHint(QPainter.Antialiasing)
-    pen = QPen(QColor("#111111"), max(1.0, STROKE_WIDTH_MM * scale))
+    pen = QPen(QColor("#111111"), max(1.0, lw * scale))
     pen.setCapStyle(Qt.RoundCap)
     pen.setJoinStyle(Qt.RoundJoin)
     painter.setPen(pen)
@@ -90,9 +108,11 @@ def render_page_image(doc: Document, dpi: float = DEFAULT_DPI,
 
 
 def save_page_png(doc: Document, path: str, dpi: float = DEFAULT_DPI,
-                  transparent: bool = False) -> tuple[int, int]:
+                  transparent: bool = False,
+                  stroke_width_mm: float = STROKE_WIDTH_MM) -> tuple[int, int]:
     """导出 PNG，返回 (宽, 高) 像素。"""
-    img = render_page_image(doc, dpi, transparent=transparent)
+    img = render_page_image(doc, dpi, transparent=transparent,
+                            stroke_width_mm=stroke_width_mm)
     if not img.save(str(path), "PNG"):
         raise OSError(f"PNG 写入失败：{path}")
     return img.width(), img.height()
@@ -172,10 +192,9 @@ def _pdf_num(v: float) -> str:
     return "0" if s in ("", "-0") else s
 
 
-def page_to_pdf(doc: Document, stroke_width_mm: float = STROKE_WIDTH_MM,
-                transparent: bool = False) -> bytes:
-    """页面 → 纯 Python PDF 1.4 矢量字节流（1:1 物理 mm，默认白底可选透明）。"""
-    page = doc.page
+def _page_pdf_stream(pg: PageData, stroke_width_mm: float = STROKE_WIDTH_MM,
+                     transparent: bool = False) -> tuple[float, float, bytes]:
+    page = pg.page
     w_pt = max(1.0, page.width * _MM_TO_PT)
     h_pt = max(1.0, page.height * _MM_TO_PT)
     lw_pt = max(0.1, float(stroke_width_mm) * _MM_TO_PT)
@@ -185,7 +204,7 @@ def page_to_pdf(doc: Document, stroke_width_mm: float = STROKE_WIDTH_MM,
         lines.append(f"1 1 1 rg 0 0 {_pdf_num(w_pt)} {_pdf_num(h_pt)} re f")
     lines.append(f"0.0667 0.0667 0.0667 RG {_pdf_num(lw_pt)} w 1 J 1 j")
 
-    for obj in doc.objects:
+    for obj in pg.objects:
         if not obj.visible:
             continue
         for s in obj.world_strokes():
@@ -202,15 +221,43 @@ def page_to_pdf(doc: Document, stroke_width_mm: float = STROKE_WIDTH_MM,
                     f"{_pdf_num(pts[0][0] * _MM_TO_PT)} {_pdf_num(pts[0][1] * _MM_TO_PT)} l"
                 )
             lines.append("h S" if s.closed else "S")
+    return w_pt, h_pt, ("\n".join(lines) + "\n").encode("ascii")
 
-    stream = ("\n".join(lines) + "\n").encode("ascii")
-    objs = [
+
+def pages_to_pdf(doc: Document, page_indices: Sequence[int],
+                 stroke_width_mm: float = STROKE_WIDTH_MM,
+                 transparent: bool = False) -> bytes:
+    """将指定页面序号导出为单文件单页或多页 PDF 1.4 矢量字节流（1:1 物理 mm）。"""
+    indices = [int(i) for i in page_indices if 0 <= int(i) < len(doc.pages)]
+    if not indices:
+        indices = [doc.current_page_index]
+
+    page_objs: list[bytes] = []
+    content_objs: list[bytes] = []
+    kids: list[str] = []
+    for k, idx in enumerate(indices):
+        pg = doc.pages[idx]
+        w_pt, h_pt, stream = _page_pdf_stream(
+            pg, stroke_width_mm=stroke_width_mm, transparent=transparent)
+        page_num = 3 + 2 * k
+        content_num = 4 + 2 * k
+        kids.append(f"{page_num} 0 R")
+        page_objs.append(
+            (f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {_pdf_num(w_pt)} {_pdf_num(h_pt)}] "
+             f"/Resources << >> /Contents {content_num} 0 R >>").encode("ascii")
+        )
+        content_objs.append(
+            f"<< /Length {len(stream)} >>\nstream\n".encode("ascii") + stream + b"endstream"
+        )
+
+    objs: list[bytes] = [
         b"<< /Type /Catalog /Pages 2 0 R >>",
-        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
-        (f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {_pdf_num(w_pt)} {_pdf_num(h_pt)}] "
-         "/Resources << >> /Contents 4 0 R >>").encode("ascii"),
-        f"<< /Length {len(stream)} >>\nstream\n".encode("ascii") + stream + b"endstream",
+        f"<< /Type /Pages /Kids [{' '.join(kids)}] /Count {len(indices)} >>".encode("ascii"),
     ]
+    for p_obj, c_obj in zip(page_objs, content_objs):
+        objs.append(p_obj)
+        objs.append(c_obj)
+
     buf = bytearray(b"%PDF-1.4\n")
     offsets = [0]
     for idx, body in enumerate(objs, 1):
@@ -228,6 +275,37 @@ def page_to_pdf(doc: Document, stroke_width_mm: float = STROKE_WIDTH_MM,
          f"startxref\n{xref_pos}\n%%EOF\n").encode("ascii")
     )
     return bytes(buf)
+
+
+def page_to_pdf(doc: Document, stroke_width_mm: float = STROKE_WIDTH_MM,
+                transparent: bool = False) -> bytes:
+    """页面 → 纯 Python PDF 1.4 矢量字节流（1:1 物理 mm，默认白底可选透明）。"""
+    return pages_to_pdf(doc, [doc.current_page_index],
+                        stroke_width_mm=stroke_width_mm,
+                        transparent=transparent)
+
+
+def save_pages_pdf(doc: Document, path: str, page_indices: Sequence[int],
+                   stroke_width_mm: float = STROKE_WIDTH_MM,
+                   transparent: bool = False) -> tuple[int, int]:
+    """将指定页面合集导出为单个 PDF 文件，返回 ``(导出页数, 可见对象数)``。"""
+    indices = [int(i) for i in page_indices if 0 <= int(i) < len(doc.pages)]
+    if not indices:
+        indices = [doc.current_page_index]
+    data = pages_to_pdf(doc, indices, stroke_width_mm=stroke_width_mm,
+                        transparent=transparent)
+    try:
+        with open(path, "wb") as f:
+            f.write(data)
+    except OSError as exc:
+        raise OSError(f"PDF 写入失败：{exc}") from exc
+    obj_count = sum(
+        1
+        for i in indices
+        for obj in doc.pages[i].objects
+        if obj.visible and any(s.points for s in obj.world_strokes())
+    )
+    return len(indices), obj_count
 
 
 def save_page_pdf(doc: Document, path: str,

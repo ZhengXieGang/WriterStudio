@@ -55,7 +55,17 @@ from pathlib import Path
 from typing import Any, Optional, Sequence
 
 from .i18n import tr, trf
-from .core.document import Document, DocumentObject, PageSpec, SourceSpec
+from .core.document import (
+    DUPLEX_NONE,
+    Document,
+    DocumentObject,
+    PageData,
+    PageSpec,
+    SourceSpec,
+    VALID_DUPLEX_MODES,
+    is_default_guide,
+    normalized_guide,
+)
 from .core.geometry import AffineTransform
 from .core.reference import ReferenceItem
 from .core.strokes import Stroke
@@ -183,11 +193,35 @@ def _compact_pool(pool: Sequence[Optional[str]]
     return texts, remap
 
 
+def _collect_entry_pool_indices(entry: dict[str, Any]) -> list[int]:
+    """收集单条历史快照引用的全部对象池下标（含单页顶层与多页列表）。"""
+    idxs: list[int] = []
+    for key in ("objects", "references"):
+        idxs.extend(i for i in (entry.get(key) or []) if isinstance(i, int))
+    for pg in entry.get("pages") or []:
+        if not isinstance(pg, dict):
+            continue
+        for key in ("objects", "references"):
+            idxs.extend(i for i in (pg.get(key) or []) if isinstance(i, int))
+    return idxs
+
+
 def _remap_entry(entry: dict[str, Any], remap: dict[int, int]) -> dict[str, Any]:
     """按下标映射复制一条历史条目（不改动原条目——撤销栈还在用它）。"""
     out = dict(entry)
     for key in ("objects", "references"):
-        out[key] = [remap[i] for i in entry.get(key) or [] if i in remap]
+        if key in entry:
+            out[key] = [remap[i] for i in entry.get(key) or [] if i in remap]
+    if isinstance(entry.get("pages"), list):
+        new_pages = []
+        for pg in entry["pages"]:
+            if not isinstance(pg, dict):
+                continue
+            pg_out = dict(pg)
+            for key in ("objects", "references"):
+                pg_out[key] = [remap[i] for i in pg.get(key) or [] if i in remap]
+            new_pages.append(pg_out)
+        out["pages"] = new_pages
     return out
 
 
@@ -253,9 +287,7 @@ class SnapshotPool:
         条目对象）统统改写一遍，改漏或改两遍都会让撤销恢复到错误状态。
         留洞只多几个空指针，返回释放的条目数。
         """
-        keep = {i for e in entries
-                for i in (e.get("objects") or []) + (e.get("references") or [])
-                if isinstance(i, int)}
+        keep = {i for e in entries for i in _collect_entry_pool_indices(e)}
         freed = 0
         index = self._index
         for i, text in enumerate(self._items):
@@ -268,16 +300,58 @@ class SnapshotPool:
 
 
 def page_to_data(page: PageSpec) -> dict[str, Any]:
-    return {
+    d: dict[str, Any] = {
         "width": page.width,
         "height": page.height,
         "margin": page.margin,
         "preset_name": page.preset_name,
     }
+    g = normalized_guide(page.guide)
+    if g is not None and not is_default_guide(g):
+        d["guide"] = g
+    return d
+
+
+def _page_spec_from_data(page_d: Any, fallback: Optional[PageSpec] = None) -> PageSpec:
+    fb = fallback or PageSpec()
+    if not isinstance(page_d, dict):
+        return fb.clone()
+    raw_g = page_d.get("guide") if "guide" in page_d else page_d.get("notebook")
+    return PageSpec(
+        width=float(page_d.get("width", fb.width)),
+        height=float(page_d.get("height", fb.height)),
+        margin=float(page_d.get("margin", fb.margin)),
+        preset_name=str(page_d.get("preset_name", "") or ""),
+        guide=normalized_guide(raw_g),
+    )
+
+
+def _is_multi_page_payload(doc: Document) -> bool:
+    return (
+        len(doc.pages) > 1
+        or doc.duplex_rotate_mode != DUPLEX_NONE
+        or bool(doc.pages and doc.pages[0].name)
+    )
 
 
 def snapshot_entry(doc: Document, pool: SnapshotPool) -> dict[str, Any]:
     """当前文档的一条**池化**快照（撤销日志用；不复制整份文档）。"""
+    if _is_multi_page_payload(doc):
+        return {
+            "pages": [
+                {
+                    "id": pg.id,
+                    "name": pg.name,
+                    "page": page_to_data(pg.page),
+                    "objects": [pool.ref(object_to_data(o)) for o in pg.objects],
+                    "references": [pool.ref(r.to_data()) for r in pg.references],
+                }
+                for pg in doc.pages
+            ],
+            "current_page_index": doc.current_page_index,
+            "duplex_rotate_mode": doc.duplex_rotate_mode,
+            "metadata": dict(doc.metadata),
+        }
     return {
         "page": page_to_data(doc.page),
         "objects": [pool.ref(object_to_data(o)) for o in doc.objects],
@@ -297,6 +371,29 @@ def history_entry_doc(entry: dict[str, Any],
     doc = entry.get("doc")
     if isinstance(doc, dict):
         return doc
+    if isinstance(entry.get("pages"), list):
+        out_pages = []
+        for pg in entry["pages"]:
+            if not isinstance(pg, dict):
+                continue
+            pg_out: dict[str, Any] = {
+                "id": str(pg.get("id", "") or ""),
+                "name": str(pg.get("name", "") or ""),
+                "page": dict(pg.get("page") or {}),
+                "objects": [],
+                "references": [],
+            }
+            for key, target in (("objects", pg_out["objects"]), ("references", pg_out["references"])):
+                for i in pg.get(key) or []:
+                    if isinstance(i, int) and 0 <= i < len(pool) and pool[i] is not None:
+                        target.append(json.loads(pool[i]))
+            out_pages.append(pg_out)
+        return {
+            "pages": out_pages,
+            "current_page_index": int(entry.get("current_page_index", 0) or 0),
+            "duplex_rotate_mode": str(entry.get("duplex_rotate_mode", DUPLEX_NONE) or DUPLEX_NONE),
+            "metadata": dict(entry.get("metadata") or {}),
+        }
     out: dict[str, Any] = {
         "page": entry.get("page") or {},
         "objects": [],
@@ -340,34 +437,104 @@ def _history_pool_pack(entries: list[dict[str, Any]]
     packed: list[dict[str, Any]] = []
     for e in entries:
         doc = e.get("doc") or {}
-        packed.append({
-            "text": str(e.get("text", "")),
-            "page": doc.get("page", {}),
-            "objects": [pool.ref(o) for o in doc.get("objects", [])],
-            "references": [pool.ref(r) for r in doc.get("references", [])],
-            "metadata": doc.get("metadata", {}),
-        })
+        if isinstance(doc.get("pages"), list):
+            packed.append({
+                "text": str(e.get("text", "")),
+                "pages": [
+                    {
+                        "id": str(pg.get("id", "") or ""),
+                        "name": str(pg.get("name", "") or ""),
+                        "page": pg.get("page", {}),
+                        "objects": [pool.ref(o) for o in pg.get("objects", [])],
+                        "references": [pool.ref(r) for r in pg.get("references", [])],
+                    }
+                    for pg in doc["pages"] if isinstance(pg, dict)
+                ],
+                "current_page_index": int(doc.get("current_page_index", 0) or 0),
+                "duplex_rotate_mode": str(doc.get("duplex_rotate_mode", DUPLEX_NONE) or DUPLEX_NONE),
+                "metadata": doc.get("metadata", {}),
+            })
+        else:
+            packed.append({
+                "text": str(e.get("text", "")),
+                "page": doc.get("page", {}),
+                "objects": [pool.ref(o) for o in doc.get("objects", [])],
+                "references": [pool.ref(r) for r in doc.get("references", [])],
+                "metadata": doc.get("metadata", {}),
+            })
     return packed, history_pool_to_data(pool.items)
 
 
 def doc_to_data(doc: Document) -> dict:
     """文档（页面 + 对象 + 参考层 + 元数据）的快照——也是项目文件的主体。"""
-    return {
-        "page": page_to_data(doc.page),
-        "objects": [object_to_data(o) for o in doc.objects],
-        "references": [r.to_data() for r in doc.references],
+    p0 = doc.pages[0] if doc.pages else doc.active_page
+    data: dict[str, Any] = {
+        "page": page_to_data(p0.page),
+        "objects": [object_to_data(o) for o in p0.objects],
+        "references": [r.to_data() for r in p0.references],
         "metadata": dict(doc.metadata),
     }
+    if _is_multi_page_payload(doc):
+        data["pages"] = [
+            {
+                "id": pg.id,
+                "name": pg.name,
+                "page": page_to_data(pg.page),
+                "objects": [object_to_data(o) for o in pg.objects],
+                "references": [r.to_data() for r in pg.references],
+            }
+            for pg in doc.pages
+        ]
+        data["current_page_index"] = int(doc.current_page_index)
+        data["duplex_rotate_mode"] = str(doc.duplex_rotate_mode)
+    return data
+
+
+def _build_page_data(pg_d: dict[str, Any]) -> PageData:
+    objs: list[DocumentObject] = []
+    for od in pg_d.get("objects", []):
+        try:
+            objs.append(object_from_data(od))
+        except Exception:
+            continue
+    refs: list[ReferenceItem] = []
+    for rd in pg_d.get("references", []):
+        try:
+            refs.append(ReferenceItem.from_data(rd))
+        except Exception:
+            continue
+    kw: dict[str, Any] = {
+        "page": _page_spec_from_data(pg_d.get("page", {})),
+        "objects": objs,
+        "references": refs,
+        "name": str(pg_d.get("name", "") or ""),
+    }
+    pid = str(pg_d.get("id", "") or "")
+    if pid:
+        kw["id"] = pid
+    return PageData(**kw)
 
 
 def doc_from_data(data: dict) -> Document:
-    page_d = data.get("page", {})
-    doc = Document(page=PageSpec(
-        width=float(page_d.get("width", 297.0)),
-        height=float(page_d.get("height", 210.0)),
-        margin=float(page_d.get("margin", 10.0)),
-        preset_name=str(page_d.get("preset_name", "") or ""),
-    ))
+    raw_pages = data.get("pages")
+    mode = str(data.get("duplex_rotate_mode", DUPLEX_NONE) or DUPLEX_NONE)
+    if mode not in VALID_DUPLEX_MODES:
+        mode = DUPLEX_NONE
+    if isinstance(raw_pages, list) and len(raw_pages) > 0:
+        pages = [_build_page_data(pg) for pg in raw_pages if isinstance(pg, dict)]
+        if pages:
+            cur_idx = int(data.get("current_page_index", 0) or 0)
+            return Document(
+                metadata=dict(data.get("metadata", {})),
+                pages=pages,
+                current_page_index=cur_idx,
+                duplex_rotate_mode=mode,
+            )
+
+    doc = Document(
+        page=_page_spec_from_data(data.get("page", {})),
+        duplex_rotate_mode=mode,
+    )
     doc.metadata = dict(data.get("metadata", {}))
     # 单个对象损坏（坏点坐标/transform 长度不对等）只跳过该对象，
     # 不让整个项目打不开——与 references 的容错策略一致
@@ -390,12 +557,31 @@ def apply_document_data(doc: Document, data: dict) -> None:
     对象/参考图整体替换（新实例）；页面参数逐字段写入。异常逐项吞掉，
     保证重建过程不会半途抛出。
     """
+    mode = str(data.get("duplex_rotate_mode", DUPLEX_NONE) or DUPLEX_NONE)
+    doc.duplex_rotate_mode = mode if mode in VALID_DUPLEX_MODES else DUPLEX_NONE
+    raw_pages = data.get("pages")
+    if isinstance(raw_pages, list) and len(raw_pages) > 0:
+        pages = [_build_page_data(pg) for pg in raw_pages if isinstance(pg, dict)]
+        if pages:
+            doc.pages = pages
+            cur_idx = int(data.get("current_page_index", 0) or 0)
+            doc.current_page_index = max(0, min(cur_idx, len(pages) - 1))
+            doc.metadata = dict(data.get("metadata", {}))
+            return
+
+    if not doc.pages:
+        doc.pages = [PageData()]
+    doc.pages = [doc.pages[0]]
+    doc.current_page_index = 0
+    doc.pages[0].name = ""
     page_d = data.get("page", {})
     try:
         doc.page.width = float(page_d.get("width", doc.page.width))
         doc.page.height = float(page_d.get("height", doc.page.height))
         doc.page.margin = float(page_d.get("margin", doc.page.margin))
         doc.page.preset_name = str(page_d.get("preset_name", "") or "")
+        raw_g = page_d.get("guide") if "guide" in page_d else page_d.get("notebook")
+        doc.page.guide = normalized_guide(raw_g)
     except Exception:
         pass
     objects: list[DocumentObject] = []
@@ -617,9 +803,10 @@ def regenerate_all(project: ProjectData, font_manager,
     """
     from .content.builder import regenerate_content_object
     from .fonts.builder import regenerate_text_object
+    from .fonts.flow import collect_all_flow_ids, reflow_flow_chain
 
     count = 0
-    for obj in project.document.objects:
+    for _, obj in project.document.iter_all_objects():
         kind = obj.source.kind
         if only_missing and obj.local_strokes:
             if kind == "text" and "layout_box" in obj.source.data:
@@ -652,4 +839,10 @@ def regenerate_all(project: ProjectData, font_manager,
             _restore_render_state(obj, before_meta, before_boxes)
             continue
         count += 1
+    if not only_missing:
+        for fid in collect_all_flow_ids(project.document):
+            try:
+                reflow_flow_chain(project.document, fid, font_manager)
+            except Exception:
+                continue
     return count

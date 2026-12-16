@@ -15,12 +15,89 @@ from __future__ import annotations
 
 import copy
 import itertools
+import uuid
 from dataclasses import dataclass, field
 from typing import Any, Iterator, Optional
 
 from .geometry import AffineTransform, BBox, Vec2
 from .reference import ReferenceItem
 from .strokes import Stroke, strokes_bbox, total_length
+
+DUPLEX_NONE = "none"
+DUPLEX_EVEN = "even"
+DUPLEX_ODD = "odd"
+VALID_DUPLEX_MODES = (DUPLEX_NONE, DUPLEX_EVEN, DUPLEX_ODD)
+
+
+GUIDE_GRID = "grid"
+GUIDE_LINES = "lines"
+GUIDE_DOUBLE_LINES = "double_lines"
+GUIDE_NONE = "none"
+VALID_GUIDE_STYLES = (GUIDE_GRID, GUIDE_LINES, GUIDE_DOUBLE_LINES, GUIDE_NONE)
+
+
+def default_guide() -> dict[str, Any]:
+    """返回默认页面辅助线配置（10×10 mm 网格）。"""
+    return {
+        "style": GUIDE_GRID,
+        "grid_x": 10.0,
+        "grid_y": 10.0,
+        "line_spacing": 8.0,
+        "double_gap": 2.0,
+        "top_margin": 20.0,
+        "bottom_margin": 15.0,
+        "left_margin": 10.0,
+        "right_margin": 10.0,
+        "baseline_offset": 0.0,
+    }
+
+
+def _clamp_float(raw: dict[str, Any], key: str, default: float, lo: float, hi: float) -> float:
+    try:
+        return max(lo, min(hi, float(raw.get(key, default))))
+    except (TypeError, ValueError):
+        return default
+
+
+def normalized_guide(raw: Any) -> Optional[dict[str, Any]]:
+    """规范化页面辅助线配置，并向下兼容旧 notebook 字典格式。"""
+    if not isinstance(raw, dict):
+        return None
+    if "enabled" in raw and "grid_x" not in raw and not raw.get("enabled", False):
+        return None
+    style_raw = str(raw.get("style", GUIDE_GRID) or GUIDE_GRID)
+    if style_raw == "ruled":
+        style = GUIDE_LINES
+    elif style_raw == "double":
+        style = GUIDE_DOUBLE_LINES
+    elif style_raw in VALID_GUIDE_STYLES:
+        style = style_raw
+    else:
+        style = GUIDE_GRID
+    return {
+        "style": style,
+        "grid_x": _clamp_float(raw, "grid_x", 10.0, 1.0, 500.0),
+        "grid_y": _clamp_float(raw, "grid_y", 10.0, 1.0, 500.0),
+        "line_spacing": _clamp_float(raw, "line_spacing", 8.0, 2.0, 100.0),
+        "double_gap": _clamp_float(raw, "double_gap", 2.0, 0.5, 20.0),
+        "top_margin": _clamp_float(raw, "top_margin", 20.0, 0.0, 200.0),
+        "bottom_margin": _clamp_float(raw, "bottom_margin", 15.0, 0.0, 200.0),
+        "left_margin": _clamp_float(raw, "left_margin", 10.0, 0.0, 200.0),
+        "right_margin": _clamp_float(raw, "right_margin", 10.0, 0.0, 200.0),
+        "baseline_offset": _clamp_float(raw, "baseline_offset", 0.0, -20.0, 20.0),
+    }
+
+
+def is_default_guide(guide: Optional[dict[str, Any]]) -> bool:
+    """判断配置是否等价于默认 10×10 mm 网格，用于保持单页存档零冗余。"""
+    g = normalized_guide(guide)
+    if g is None:
+        return True
+    return (
+        g["style"] == GUIDE_GRID
+        and abs(g["grid_x"] - 10.0) < 1e-6
+        and abs(g["grid_y"] - 10.0) < 1e-6
+    )
 
 _id_counter = itertools.count(1)
 
@@ -148,6 +225,16 @@ class PageSpec:
     height: float = 210.0
     margin: float = 10.0
     preset_name: str = ""       # 最近应用的纸张预设名（仅作显示/回填用）
+    guide: Optional[dict[str, Any]] = None  # 页面辅助线配置，仅在画布视图绘制
+
+    def clone(self) -> "PageSpec":
+        return PageSpec(
+            self.width,
+            self.height,
+            self.margin,
+            self.preset_name,
+            dict(self.guide) if isinstance(self.guide, dict) else None,
+        )
 
     def bbox(self) -> BBox:
         return BBox(0.0, 0.0, self.width, self.height)
@@ -160,7 +247,10 @@ class PageSpec:
     def rotated(self, direction: str) -> PageSpec:
         """返回旋转后的页面尺寸（90° 会交换宽高，180° 不变）。"""
         _, w, h = page_rotation(direction, self.width, self.height)
-        return PageSpec(w, h, self.margin, self.preset_name)
+        return PageSpec(
+            w, h, self.margin, self.preset_name,
+            dict(self.guide) if isinstance(self.guide, dict) else None,
+        )
 
 
 # -- 纸张旋转 ---------------------------------------------------------------
@@ -196,13 +286,157 @@ def page_rotation(direction: str, width: float, height: float
 
 
 @dataclass
-class Document:
-    """一个写字机作业文档：页面 + 若干对象 + 参考层。"""
+class PageData:
+    """文档中的单页数据：纸张设置 + 书写对象列表 + 参考层列表。"""
 
     page: PageSpec = field(default_factory=PageSpec)
     objects: list[DocumentObject] = field(default_factory=list)
     references: list[ReferenceItem] = field(default_factory=list)
-    metadata: dict[str, Any] = field(default_factory=dict)
+    name: str = ""
+    id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])
+
+
+class Document:
+    """一个写字机作业文档：支持多页纸张、双面奇偶 180° 导出以及单页向后兼容代理。"""
+
+    def __init__(
+        self,
+        page: Optional[PageSpec] = None,
+        objects: Optional[list[DocumentObject]] = None,
+        references: Optional[list[ReferenceItem]] = None,
+        metadata: Optional[dict[str, Any]] = None,
+        *,
+        pages: Optional[list[PageData]] = None,
+        current_page_index: int = 0,
+        duplex_rotate_mode: str = DUPLEX_NONE,
+    ) -> None:
+        if pages is not None and len(pages) > 0:
+            self.pages: list[PageData] = list(pages)
+        else:
+            self.pages = [
+                PageData(
+                    page=page if page is not None else PageSpec(),
+                    objects=list(objects or ()),
+                    references=list(references or ()),
+                )
+            ]
+        self.current_page_index: int = max(0, min(int(current_page_index), len(self.pages) - 1))
+        mode = str(duplex_rotate_mode or DUPLEX_NONE)
+        self.duplex_rotate_mode: str = mode if mode in VALID_DUPLEX_MODES else DUPLEX_NONE
+        self.metadata: dict[str, Any] = dict(metadata or {})
+
+    # -- 多页管理与向后兼容代理 -------------------------------------------
+    @property
+    def active_page(self) -> PageData:
+        if not self.pages:
+            self.pages.append(PageData())
+            self.current_page_index = 0
+        if self.current_page_index < 0 or self.current_page_index >= len(self.pages):
+            self.current_page_index = max(0, min(self.current_page_index, len(self.pages) - 1))
+        return self.pages[self.current_page_index]
+
+    @property
+    def page_count(self) -> int:
+        return len(self.pages)
+
+    @property
+    def page(self) -> PageSpec:
+        return self.active_page.page
+
+    @page.setter
+    def page(self, value: PageSpec) -> None:
+        self.active_page.page = value
+
+    @property
+    def objects(self) -> list[DocumentObject]:
+        return self.active_page.objects
+
+    @objects.setter
+    def objects(self, value: list[DocumentObject]) -> None:
+        self.active_page.objects = value
+
+    @property
+    def references(self) -> list[ReferenceItem]:
+        return self.active_page.references
+
+    @references.setter
+    def references(self, value: list[ReferenceItem]) -> None:
+        self.active_page.references = value
+
+    def page_label(self, index: Optional[int] = None) -> str:
+        """返回页面可读标签（优先显示用户自定义页名，否则为「第 N 页」）。"""
+        idx = self.current_page_index if index is None else int(index)
+        if 0 <= idx < len(self.pages):
+            name = (self.pages[idx].name or "").strip()
+            if name:
+                return name
+        return f"第 {idx + 1} 页"
+
+    def switch_page(self, index: int) -> PageData:
+        if not self.pages:
+            self.pages.append(PageData())
+        idx = max(0, min(int(index), len(self.pages) - 1))
+        self.current_page_index = idx
+        return self.pages[idx]
+
+    def add_page(
+        self,
+        page_spec: Optional[PageSpec] = None,
+        *,
+        name: str = "",
+        index: Optional[int] = None,
+        switch: bool = True,
+    ) -> PageData:
+        spec = page_spec.clone() if page_spec is not None else self.page.clone()
+        pg = PageData(page=spec, name=str(name or ""))
+        if index is None:
+            self.pages.append(pg)
+            pos = len(self.pages) - 1
+        else:
+            pos = max(0, min(int(index), len(self.pages)))
+            self.pages.insert(pos, pg)
+            if pos <= self.current_page_index and not switch:
+                self.current_page_index += 1
+        if switch:
+            self.current_page_index = pos
+        return pg
+
+    def remove_page(self, index: int) -> PageData:
+        if len(self.pages) <= 1:
+            raise ValueError("文档至少需要保留一页")
+        idx = max(0, min(int(index), len(self.pages) - 1))
+        removed = self.pages.pop(idx)
+        if self.current_page_index >= len(self.pages):
+            self.current_page_index = len(self.pages) - 1
+        elif idx < self.current_page_index:
+            self.current_page_index -= 1
+        return removed
+
+    def should_rotate_page_180(self, page_index: Optional[int] = None) -> bool:
+        """判断指定页（1 起始页码）在导出/预览 G-code 时是否自动旋转 180°。"""
+        if len(self.pages) <= 1 or self.duplex_rotate_mode == DUPLEX_NONE:
+            return False
+        idx = self.current_page_index if page_index is None else int(page_index)
+        page_no = idx + 1
+        if self.duplex_rotate_mode == DUPLEX_EVEN:
+            return page_no % 2 == 0
+        if self.duplex_rotate_mode == DUPLEX_ODD:
+            return page_no % 2 == 1
+        return False
+
+    def iter_all_objects(self) -> Iterator[tuple[int, DocumentObject]]:
+        """遍历全文档所有页面的 ``(页下标, 对象)``。"""
+        for p_idx, pg in enumerate(self.pages):
+            for obj in pg.objects:
+                yield p_idx, obj
+
+    def find_any(self, obj_id: str) -> Optional[tuple[int, DocumentObject]]:
+        """跨所有页面按 ``id`` 查找对象，返回 ``(页下标, 对象)`` 或 ``None``。"""
+        for p_idx, pg in enumerate(self.pages):
+            for o in pg.objects:
+                if o.id == obj_id:
+                    return p_idx, o
+        return None
 
     # -- 对象管理 -----------------------------------------------------------
     def add(self, obj: DocumentObject, index: Optional[int] = None) -> DocumentObject:

@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from typing import Iterable, Optional, Sequence
 
 from .. import _native as native_mod
-from ..core.document import Document, DocumentObject
+from ..core.document import ROTATE_180, Document, DocumentObject, page_rotation
 from ..core.geometry import rdp_simplify
 from ..core.strokes import Stroke
 from ..i18n import trf
@@ -334,15 +334,37 @@ def generate_gcode(strokes: Sequence[Stroke], config: Optional[GCodeConfig] = No
 def generate_from_document(doc: Document, config: Optional[GCodeConfig] = None,
                            optimize: bool = True,
                            start_point: Optional[tuple[float, float]] = None,
-                           start_offset: tuple[float, float] = (0.0, 0.0)
+                           start_offset: tuple[float, float] = (0.0, 0.0),
+                           *,
+                           rotate_180: Optional[bool] = None,
+                           page_index: Optional[int] = None,
                            ) -> GCodeResult:
-    strokes, groups = collect_grouped_strokes(doc.objects)
-    if config is not None:
-        config = config.clone()          # 不改调用方的配置（如 page_size）
-        if config.page_size is None:
-            # 坐标轴映射（原点角落）需要纸张尺寸
-            config.page_size = (doc.page.width, doc.page.height)
-    return generate_gcode(strokes, config, doc, optimize, start_point,
+    """从 Document 生成指定页（默认当前活跃页）G-code。
+
+    若 ``rotate_180`` 为 ``None``，自动查询 ``doc.should_rotate_page_180(page_index)``；
+    开启 180° 导出旋转时仅对导出笔画副本与起点执行旋转，绝不修改文档本体。
+    """
+    if page_index is not None and 0 <= int(page_index) < len(doc.pages):
+        target_idx = int(page_index)
+        pg = doc.pages[target_idx]
+    else:
+        target_idx = doc.current_page_index
+        pg = doc.active_page
+
+    strokes, groups = collect_grouped_strokes(pg.objects)
+    do_rot = (doc.should_rotate_page_180(target_idx)
+              if rotate_180 is None else bool(rotate_180))
+    if do_rot:
+        xf, _, _ = page_rotation(ROTATE_180, pg.page.width, pg.page.height)
+        strokes = [s.transformed(xf) for s in strokes]
+        if start_point is not None:
+            start_point = xf.apply(start_point[0], start_point[1])
+
+    cfg = config.clone() if config is not None else GCodeConfig()
+    if cfg.page_size is None:
+        # 坐标轴映射（原点角落）需要纸张尺寸
+        cfg.page_size = (pg.page.width, pg.page.height)
+    return generate_gcode(strokes, cfg, doc, optimize, start_point,
                           groups=groups, start_offset=start_offset)
 
 

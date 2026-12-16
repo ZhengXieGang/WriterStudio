@@ -63,11 +63,17 @@ class TextStyle:
     word_space_random: float = 0.0
     # 文本框宽度(mm)：>0 时按此宽度自动换行；0 = 不限宽（按 \n 手动换行）
     frame_width: float = 0.0
+    # 绝对固定行距(mm)：>0 时直接以此固定基线间距排版，覆盖 line_spacing（适合对齐笔记本横线）
+    fixed_line_height: float = 0.0
+    # 文本框高度上限(mm)：>0 时超出此高度的后续行自动截断并记录溢出位置
+    frame_height: float = 0.0
     # 逐字符字体覆盖：字符 → {"font": 字体名, "scale": 可选缩放}
     # 用于「为指定字符设置另一套字体」（如个别符号用符号字体）。
     char_overrides: dict[str, dict] = field(default_factory=dict)
 
     def line_height(self, font: FontFamily) -> float:
+        if self.fixed_line_height > 0:
+            return float(self.fixed_line_height)
         return font.line_height(self.size, self.line_spacing)
 
     def weight_of(self, font: FontFamily) -> float:
@@ -127,6 +133,9 @@ class TextLayout:
     style: Optional[TextStyle] = None
     # 回退链中没有任何字体可绘制、被跳过并留空的字符（按首次出现顺序去重）
     missing: list[str] = field(default_factory=list)
+    # 若设置 frame_height > 0 且发生溢出：记录归一化源文本的溢出起始索引与剩余文本
+    overflow_index: Optional[int] = None
+    overflow_text: str = ""
 
     @property
     def chars(self) -> list[CharPlacement]:
@@ -261,7 +270,9 @@ def _symbol_fallback(ch: str, size: float) -> Optional[
 
 
 def _line_height(fonts: Sequence[FontFamily], style: TextStyle) -> float:
-    """以链首字体为准计算行高（保证行距稳定，不随字符变化跳动）。"""
+    """以链首字体为准计算行高；设置 fixed_line_height 时直接采用固定 mm 值。"""
+    if style.fixed_line_height > 0:
+        return float(style.fixed_line_height)
     if not fonts:
         return style.size * style.line_spacing
     return fonts[0].line_height(style.size, style.line_spacing)
@@ -435,13 +446,27 @@ def _layout_horizontal(text: str,
 
     raw_lines = text.split("\n")
     lh = _line_height(fonts, style)
+    sc0 = fonts[0].scale_for_size(style.size)
+    row_span = (fonts[0].ascent - fonts[0].descent) * sc0
+    if row_span <= 0:
+        row_span = style.size * 1.05
+    max_h = style.frame_height if style.frame_height > 0 else 0.0
     wrap_w = style.frame_width
     missing: list[str] = []
     missing_seen: set[str] = set()
     text_pos = 0            # 当前 raw 行首字符在整段文本中的绝对下标
     row_index = 0           # 视觉行号（换行/自动换行统一递增）
+    truncated = False
 
     for raw in raw_lines:
+        if truncated:
+            break
+        if max_h > 0 and row_index > 0 and (row_span + row_index * lh) > max_h + 1e-6:
+            if text_pos < len(text):
+                result.overflow_index = text_pos
+                result.overflow_text = text[text_pos:]
+            truncated = True
+            break
         # -- 第一遍：沿一条基线累积候选字符（x 为行内相对位置），不断行 --
         cand: list[tuple[CharPlacement, float]] = []
         x = 0.0
@@ -502,6 +527,13 @@ def _layout_horizontal(text: str,
         groups = _split_wrapped(cand, raw, text_pos, wrap_w) \
             if wrap_w > 0 and cand else [list(range(len(cand)))]
         for idxs in groups:
+            if max_h > 0 and row_index > 0 and (row_span + row_index * lh) > max_h + 1e-6:
+                ov_idx = cand[idxs[0]][0].text_index if idxs else text_pos
+                if ov_idx < len(text):
+                    result.overflow_index = ov_idx
+                    result.overflow_text = text[ov_idx:]
+                truncated = True
+                break
             baseline_y = origin_y - row_index * lh
             line = LineLayout(text="", baseline_y=baseline_y, width=0.0,
                               text_start=text_pos)
@@ -679,15 +711,21 @@ def frame_box(lay: TextLayout,
 
     Y 轴向上，故 ``y_top > y_bottom``。x0 恒为 0（排版起点）；x1 在
     设了 ``style.frame_width`` 时就是换行边界宽度，否则取排版实际宽度。
-    行带按每行首字符所属字体的上伸/下延估算，缺字体时退化为
-    0.8/0.25 倍字号。无行时返回 None。
+    当设定 ``style.frame_height > 0`` 时，底缘至少延伸至 ``y_top - frame_height``，
+    即便暂无文本（如串联接力末尾空框）也会给出固定宽高边界。
     """
-    if not lay.lines:
-        return None
-    fonts_by_name = fonts_by_name or {}
     style = lay.style
     size = style.size if style is not None else 10.0
     fw = style.frame_width if style is not None else 0.0
+    fh = float(getattr(style, "frame_height", 0.0) or 0.0)
+    if not lay.lines:
+        if fw > 0 or fh > 0:
+            asc, desc = size * 0.8, size * 0.25
+            y_top = asc
+            y_bottom = (y_top - fh) if fh > 0 else -desc
+            return (0.0, y_top, fw if fw > 0 else size * 2.0, y_bottom)
+        return None
+    fonts_by_name = fonts_by_name or {}
     y_top = -1e9
     y_bottom = 1e9
     x1 = 0.0
@@ -702,6 +740,8 @@ def frame_box(lay: TextLayout,
         y_top = max(y_top, ln.baseline_y + asc)
         y_bottom = min(y_bottom, ln.baseline_y - desc)
         x1 = max(x1, ln.x_start + ln.width)
+    if fh > 0:
+        y_bottom = min(y_bottom, y_top - fh)
     if fw > 0:
         return (0.0, y_top, fw, y_bottom)
     return (0.0, y_top, max(x1, size * 0.5), y_bottom)

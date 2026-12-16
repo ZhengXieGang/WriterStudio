@@ -6,10 +6,21 @@ from .builder import (
     make_text_object,
     regenerate_text_object,
     render_text,
+    render_text_slice,
     render_text_strokes,
     resolve_fonts,
     set_perturb,
     update_text_object,
+)
+from .flow import (
+    apply_flow_text_edit,
+    collect_all_flow_ids,
+    collect_flow_chain,
+    detach_flow_clone,
+    find_empty_tail_flow_pages,
+    paginate_notebook_text,
+    reflow_flow_chain,
+    sync_flow_style,
 )
 from .gcode_lib import parse_gcode_char, parse_gcode_char_dir
 from .gfont import (
@@ -71,7 +82,16 @@ __all__ = [
     "set_perturb",
     "resolve_fonts",
     "render_text",
+    "render_text_slice",
     "render_text_strokes",
+    "collect_flow_chain",
+    "collect_all_flow_ids",
+    "detach_flow_clone",
+    "reflow_flow_chain",
+    "sync_flow_style",
+    "find_empty_tail_flow_pages",
+    "apply_flow_text_edit",
+    "paginate_notebook_text",
     "parse_hershey_jhf",
     "parse_stroke_json",
     "parse_truetype",

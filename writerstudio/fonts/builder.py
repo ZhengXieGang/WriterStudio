@@ -75,6 +75,13 @@ class TextSpec:
     # 文本框宽度(mm)：>0 时按宽度自动换行；0 = 不限宽。画布上的文本框
     # 右缘手柄与属性面板都会改这个值。
     frame_width: float = 0.0
+    # 绝对固定行距(mm)：>0 时直接按该固定基线间距排版，覆盖 line_spacing
+    fixed_line_height: float = 0.0
+    # 文本框高度上限(mm)：>0 时超出高度截断并记录溢出位置
+    frame_height: float = 0.0
+    # 文本框串联接力链 ID 与序号（同 ID 节点按 flow_index 顺序接力排版）
+    flow_id: str = ""
+    flow_index: int = 0
     # 逐字符字体覆盖：字符 → {"font": 字体名, "scale": 可选缩放}。
     # 为指定字符设置另一套字体（如个别符号用符号字体），排版时最优先。
     char_overrides: dict[str, dict] = field(default_factory=dict)
@@ -88,6 +95,8 @@ class TextSpec:
                          word_space=self.word_space,
                          word_space_random=self.word_space_random,
                          frame_width=self.frame_width,
+                         fixed_line_height=self.fixed_line_height,
+                         frame_height=self.frame_height,
                          char_overrides={k: dict(v)
                                          for k, v in self.char_overrides.items()})
 
@@ -110,6 +119,10 @@ class TextSpec:
             word_space=self.word_space,
             word_space_random=self.word_space_random,
             frame_width=self.frame_width,
+            fixed_line_height=self.fixed_line_height,
+            frame_height=self.frame_height,
+            flow_id=self.flow_id,
+            flow_index=self.flow_index,
             char_overrides={k: dict(v) for k, v in self.char_overrides.items()},
         )
 
@@ -127,6 +140,10 @@ class TextSpec:
             "word_space": float(self.word_space),
             "word_space_random": float(self.word_space_random),
             "frame_width": float(self.frame_width),
+            "fixed_line_height": float(self.fixed_line_height),
+            "frame_height": float(self.frame_height),
+            "flow_id": str(self.flow_id),
+            "flow_index": int(self.flow_index),
             "char_overrides": {k: dict(v)
                                for k, v in self.char_overrides.items()},
         }
@@ -163,6 +180,10 @@ class TextSpec:
             word_space=float(data.get("word_space", 100.0)),
             word_space_random=float(data.get("word_space_random", 0.0)),
             frame_width=float(data.get("frame_width", 0.0) or 0.0),
+            fixed_line_height=float(data.get("fixed_line_height", 0.0) or 0.0),
+            frame_height=float(data.get("frame_height", 0.0) or 0.0),
+            flow_id=str(data.get("flow_id", "") or ""),
+            flow_index=int(data.get("flow_index", 0) or 0),
             char_overrides=overrides,
         )
 
@@ -197,32 +218,47 @@ def render_text(spec: TextSpec, fonts: Sequence[FontFamily]) -> TextLayout:
                        seed=spec.font_seed)
 
 
-def render_text_strokes(spec: TextSpec, fonts: Sequence[FontFamily]
-                        ) -> tuple[list[Stroke], TextLayout, Optional[PerturbResult]]:
-    """排版 + 扰动，返回 (笔画, 排版结果, 扰动结果)。"""
-    lay = render_text(spec, fonts)
+def render_text_slice(spec: TextSpec, fonts: Sequence[FontFamily],
+                      text_override: Optional[str] = None
+                      ) -> tuple[list[Stroke], TextLayout, Optional[PerturbResult]]:
+    """按指定文本切片（默认 spec.text）排版 + 扰动，返回 (笔画, 排版结果, 扰动结果)。"""
+    text = spec.text if text_override is None else text_override
+    lay = layout_text(text, fonts, spec.to_style(), origin=(0.0, 0.0),
+                      seed=spec.font_seed)
     if spec.perturb.is_active():
         pr = perturb_layout(lay, spec.perturb)
         return pr.strokes, lay, pr
     return lay.strokes(), lay, None
 
 
+def render_text_strokes(spec: TextSpec, fonts: Sequence[FontFamily]
+                        ) -> tuple[list[Stroke], TextLayout, Optional[PerturbResult]]:
+    """排版 + 扰动，返回 (笔画, 排版结果, 扰动结果)。"""
+    return render_text_slice(spec, fonts)
+
+
 def _apply_render(obj: DocumentObject, spec: TextSpec,
-                  fonts: Sequence[FontFamily]) -> None:
-    strokes, lay, pr = render_text_strokes(spec, fonts)
+                  fonts: Sequence[FontFamily],
+                  text_override: Optional[str] = None) -> TextLayout:
+    strokes, lay, pr = render_text_slice(spec, fonts, text_override=text_override)
     # 手工删除/改动的笔画记录在 source.data 的编辑层里，重排版后需重新施加，
     # 否则一改扰动参数被删的笔画又冒出来（详见 content/stroke_edits.py）
     from ..content.stroke_edits import apply_edits
     obj.local_strokes = apply_edits(strokes, obj.source.data)
     obj.meta["layout"] = lay
     obj.meta["perturb"] = pr
+    obj.meta["overflow_index"] = lay.overflow_index
+    obj.meta["overflow_text"] = lay.overflow_text
+    obj.meta["has_overflow"] = (lay.overflow_index is not None)
     # 文本框几何持久化进 source.data（参与序列化）：meta 不入库，重开文档
     # 时若重新生成失败（缺字体等），画布的文本框/调整框仍能恢复原大小，
-    # 不会塌到「无排版结果」的兜底框。渲染失败产出空笔画时保留旧值。
-    if obj.local_strokes:
-        f = frame_box(lay)
-        if f is not None:
-            obj.source.data["layout_box"] = [float(v) for v in f]
+    # 不会塌到「无排版结果」的兜底框。与 items.py 保持一致不传 fonts_by_name。
+    f = frame_box(lay)
+    if f is not None:
+        obj.source.data["layout_box"] = [float(v) for v in f]
+    else:
+        obj.source.data.pop("layout_box", None)
+    return lay
 
 
 def make_text_object(spec: TextSpec, manager: FontManager,
