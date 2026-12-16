@@ -28,6 +28,7 @@ from PySide6.QtWidgets import (
     QFormLayout,
     QFrame,
     QGridLayout,
+    QGroupBox,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -418,6 +419,17 @@ class ContentDialog(QDialog):
         fit_dialog_to_screen(self, 780, 720)
 
     @staticmethod
+    def _make_param_form() -> QFormLayout:
+        """构造右对齐标签、等宽伸缩输入域的参数表单。"""
+        form = QFormLayout()
+        form.setContentsMargins(0, 0, 0, 0)
+        form.setHorizontalSpacing(10)
+        form.setVerticalSpacing(8)
+        form.setLabelAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        form.setFieldGrowthPolicy(QFormLayout.ExpandingFieldsGrow)
+        return form
+
+    @staticmethod
     def _scroll_page(page: QWidget, *, allow_horizontal: bool = False) -> QScrollArea:
         """把页签内容放进滚动区：窗口变矮时滚动，而不是把对话框顶出屏幕。"""
         area = QScrollArea()
@@ -506,24 +518,26 @@ class ContentDialog(QDialog):
 
     # -- Markdown 页 -------------------------------------------------------
     def _build_markdown_page(self) -> None:
-        # 拆为「内容 / 参数」与「手写扰动」双页签，彻底消除 QScrollArea 双层嵌套
         tabs = QTabWidget()
-        page = QWidget()
-        lay = QVBoxLayout(page)
+
+        content_page = QWidget()
+        clay = QVBoxLayout(content_page)
         md_hint = QLabel(tr("Markdown 内容："))
         md_hint.setToolTip(tr("支持标题、列表、引用、代码块、表格与 $公式$。"))
-        lay.addWidget(md_hint)
+        clay.addWidget(md_hint)
         self.md_edit = QTextEdit()
         self.md_edit.setMinimumHeight(235)   # 至少 12 行，编辑/预览都够用
         self.md_edit.setPlainText(_MD_SAMPLE)
         self.md_edit.setFont(self._mono())
         self.md_edit.textChanged.connect(self._update_preview)
-        lay.addWidget(self.md_edit, 1)
+        clay.addWidget(self.md_edit, 1)
+        tabs.addTab(content_page, tr("内容"))
 
-        # 两栏参数网格：取代单列 620px 超宽空条，减少垂直占用且对齐工整
-        grid = QGridLayout()
-        grid.setHorizontalSpacing(12)
-        grid.setVerticalSpacing(6)
+        layout_page = QWidget()
+        lay = QVBoxLayout(layout_page)
+        lay.setContentsMargins(8, 8, 8, 8)
+        lay.setSpacing(12)
+
         self.md_size = spin(1.0, 30.0, 4.0, " mm", 0.5)
         self.md_size.valueChanged.connect(self._on_md_size_changed)
         self.md_cs = spin(-5.0, 20.0, 0.0, " mm", 0.1)
@@ -557,27 +571,54 @@ class ContentDialog(QDialog):
                   self.md_tab_cj):
             w.valueChanged.connect(self._update_preview)
 
-        pairs = (
-            (tr("正文字号"), self.md_size, tr("字距"), self.md_cs),
-            (tr("换行宽度"), self.md_wrap, tr("表格宽度"), self.md_table_w),
-            (tr("线端偏移"), self.md_tab_ej, tr("线端出头"), self.md_tab_os),
-            (tr("行界抖动"), self.md_tab_rj, tr("列界抖动"), self.md_tab_cj),
-        )
-        for r, (l1, w1, l2, w2) in enumerate(pairs):
-            grid.addWidget(QLabel(l1), r, 0)
-            grid.addWidget(w1, r, 1)
-            grid.addWidget(QLabel(l2), r, 2)
-            grid.addWidget(w2, r, 3)
-        grid.setColumnStretch(1, 1)
-        grid.setColumnStretch(3, 1)
-        lay.addLayout(grid)
+        # 卡片 1：排版参数
+        param_group = QGroupBox(tr("排版参数"))
+        param_cols = QHBoxLayout(param_group)
+        param_cols.setSpacing(24)
+        form_pl = self._make_param_form()
+        form_pr = self._make_param_form()
+        form_pl.addRow(tr("正文字号"), self.md_size)
+        form_pr.addRow(tr("字距"), self.md_cs)
+        form_pl.addRow(tr("换行宽度"), self.md_wrap)
+        form_pr.addRow(tr("表格宽度"), self.md_table_w)
+        param_cols.addLayout(form_pl, 1)
+        param_cols.addLayout(form_pr, 1)
+        lay.addWidget(param_group)
 
-        self.md_fonts = _FontChainWidget(self.manager)
+        # 卡片 2：表格样式
+        tbl_group = QGroupBox(tr("表格样式"))
+        tbl_cols = QHBoxLayout(tbl_group)
+        tbl_cols.setSpacing(24)
+        form_tl = self._make_param_form()
+        form_tr = self._make_param_form()
+        form_tl.addRow(tr("线端偏移"), self.md_tab_ej)
+        form_tr.addRow(tr("线端出头"), self.md_tab_os)
+        form_tl.addRow(tr("行界抖动"), self.md_tab_rj)
+        form_tr.addRow(tr("列界抖动"), self.md_tab_cj)
+        tbl_cols.addLayout(form_tl, 1)
+        tbl_cols.addLayout(form_tr, 1)
+        lay.addWidget(tbl_group)
+
+        # 统一上下两张卡片左列和右列的标签列宽，保证输入框左边线垂直对齐
+        for col_forms in ((form_pl, form_tl), (form_pr, form_tr)):
+            lbls = []
+            for frm in col_forms:
+                for r in range(frm.rowCount()):
+                    item = frm.itemAt(r, QFormLayout.LabelRole)
+                    if item is not None and isinstance(item.widget(), QLabel):
+                        lbls.append(item.widget())
+            if lbls:
+                max_w = max(w.sizeHint().width() for w in lbls)
+                for w in lbls:
+                    w.setMinimumWidth(max_w)
+                    w.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+
+        self.md_fonts = _FontChainWidget(self.manager, expandable=True)
         if self._default_font_chain:
             self.md_fonts.set_names(self._default_font_chain)
         self.md_fonts.changed.connect(self._update_preview)
-        lay.addWidget(self.md_fonts)
-        tabs.addTab(self._scroll_page(page), tr("内容 / 参数"))
+        lay.addWidget(self.md_fonts, 1)
+        tabs.addTab(self._scroll_page(layout_page), tr("字体 / 排版"))
 
         self.md_perturb = PerturbPanel(
             size_hint=self.md_size.value(), columns=2, mode="all")
@@ -587,131 +628,154 @@ class ContentDialog(QDialog):
 
     # -- 公式页 ------------------------------------------------------------
     def _build_equation_page(self) -> None:
-        page = QWidget()
-        lay = QVBoxLayout(page)
-        lay.addWidget(QLabel(tr("LaTeX 公式：")))
+        tabs = QTabWidget()
+
+        content_page = QWidget()
+        clay = QVBoxLayout(content_page)
+        clay.addWidget(QLabel(tr("LaTeX 公式：")))
         self.eq_edit = QTextEdit()
         self.eq_edit.setMinimumHeight(140)
         self.eq_edit.setPlainText(_EQ_SAMPLE)
         self.eq_edit.setFont(self._mono())
         self.eq_edit.textChanged.connect(self._update_preview)
-        lay.addWidget(self.eq_edit, 2)
-
-        grid = QGridLayout()
-        grid.setHorizontalSpacing(12)
-        self.eq_size = spin(1.0, 60.0, 6.0, " mm", 0.5)
-        self.eq_size.valueChanged.connect(self._update_preview)
-        self.eq_text_scale = spin(0.2, 5.0, 1.0, " ×", 0.05)
-        self.eq_text_scale.setToolTip(tr("替换文字的字号微调"))
-        self.eq_text_scale.valueChanged.connect(self._update_preview)
-        grid.addWidget(QLabel(tr("公式字号")), 0, 0)
-        grid.addWidget(self.eq_size, 0, 1)
-        grid.addWidget(QLabel(tr("文字字号")), 0, 2)
-        grid.addWidget(self.eq_text_scale, 0, 3)
-        grid.setColumnStretch(1, 1)
-        grid.setColumnStretch(3, 1)
-        lay.addLayout(grid)
-
-        # 公式字体链：字母/数字等链上画得出的字符改用本软件字体（手写
-        # 字迹）重排，位置与字号由 mathtext 保证；链画不出的数学符号
-        # （∑ ∫ ≤ 等）与分式线保留 mathtext 轮廓。清空 = 全部用轮廓。
-        self.eq_fonts = _FontChainWidget(self.manager)
-        if self._default_font_chain:
-            self.eq_fonts.set_names(self._default_font_chain)
-        self.eq_fonts.changed.connect(self._update_preview)
-        lay.addWidget(self.eq_fonts)
-
+        clay.addWidget(self.eq_edit, 1)
         tips = QLabel(tr("示例：\\frac{a}{b}　\\sqrt{x^2+1}　\\sum_{i=1}^{n}　"
                       "\\int_0^\\infty　\\alpha \\beta \\gamma　x^{2}　a_{i}"))
         tips.setWordWrap(True)
         tips.setStyleSheet("font-size:11px;")
         set_role(tips, "muted")
-        lay.addWidget(tips)
-        lay.addStretch(1)
-        self.stack.addWidget(self._scroll_page(page))
+        clay.addWidget(tips)
+        tabs.addTab(content_page, tr("内容"))
+
+        layout_page = QWidget()
+        lay = QVBoxLayout(layout_page)
+        lay.setContentsMargins(8, 8, 8, 8)
+        lay.setSpacing(12)
+
+        param_group = QGroupBox(tr("排版参数"))
+        param_cols = QHBoxLayout(param_group)
+        param_cols.setSpacing(24)
+        form_l = self._make_param_form()
+        form_r = self._make_param_form()
+        self.eq_size = spin(1.0, 60.0, 6.0, " mm", 0.5)
+        self.eq_size.valueChanged.connect(self._update_preview)
+        self.eq_text_scale = spin(0.2, 5.0, 1.0, " ×", 0.05)
+        self.eq_text_scale.setToolTip(tr("替换文字的字号微调"))
+        self.eq_text_scale.valueChanged.connect(self._update_preview)
+        form_l.addRow(tr("公式字号"), self.eq_size)
+        form_r.addRow(tr("文字字号"), self.eq_text_scale)
+        param_cols.addLayout(form_l, 1)
+        param_cols.addLayout(form_r, 1)
+        lay.addWidget(param_group)
+
+        # 公式字体链：字母/数字等链上画得出的字符改用本软件字体（手写
+        # 字迹）重排，位置与字号由 mathtext 保证；链画不出的数学符号
+        # （∑ ∫ ≤ 等）与分式线保留 mathtext 轮廓。清空 = 全部用轮廓。
+        self.eq_fonts = _FontChainWidget(self.manager, expandable=True)
+        if self._default_font_chain:
+            self.eq_fonts.set_names(self._default_font_chain)
+        self.eq_fonts.changed.connect(self._update_preview)
+        lay.addWidget(self.eq_fonts, 1)
+        tabs.addTab(self._scroll_page(layout_page), tr("字体 / 排版"))
+        self.stack.addWidget(tabs)
 
     # -- LaTeX 文档页 ------------------------------------------------------
     def _build_latex_page(self) -> None:
-        page = QWidget()
-        lay = QVBoxLayout(page)
-        report = toolchain_report()
-        if report["ok"]:
-            note = tr("已检测到 TeX，将直接编译。")
-            role = "success"
-        else:
-            note = tr("未检测到 TeX，仅支持基础排版。安装 texlive 和 poppler 可启用完整编译。")
-            role = "danger"
-        lab = QLabel(note)
-        lab.setWordWrap(True)
-        set_role(lab, role)
-        lay.addWidget(lab)
+        tabs = QTabWidget()
 
-        lay.addWidget(QLabel(tr("LaTeX 源码：")))
+        content_page = QWidget()
+        clay = QVBoxLayout(content_page)
+        report = toolchain_report()
+        if not report["ok"]:
+            lab = QLabel(tr("未检测到 TeX，仅支持基础排版。安装 texlive 和 poppler 可启用完整编译。"))
+            lab.setWordWrap(True)
+            set_role(lab, "danger")
+            clay.addWidget(lab)
+
+        clay.addWidget(QLabel(tr("LaTeX 源码：")))
         self.tex_edit = QTextEdit()
         self.tex_edit.setMinimumHeight(240)
         self.tex_edit.setPlainText(_LATEX_SAMPLE)
         self.tex_edit.setFont(self._mono())
-        lay.addWidget(self.tex_edit, 1)
+        clay.addWidget(self.tex_edit, 1)
+        tabs.addTab(content_page, tr("内容"))
 
-        form = QFormLayout()
+        layout_page = QWidget()
+        lay = QVBoxLayout(layout_page)
+        lay.setContentsMargins(8, 8, 8, 8)
+        lay.setSpacing(12)
+
+        param_group = QGroupBox(tr("排版参数"))
+        param_cols = QHBoxLayout(param_group)
+        param_cols.setSpacing(24)
+        form = self._make_param_form()
         self.tex_width = spin(10.0, 500.0, 150.0, " mm", 5.0)
         form.addRow(tr("目标宽度"), self.tex_width)
-        lay.addLayout(form)
+        param_cols.addLayout(form, 1)
+        param_cols.addWidget(QWidget(), 1)  # 右侧占位使宽度与双列页一致，避免拉成长条
+        lay.addWidget(param_group)
         # 内置引擎回退路径用字体链渲染文字（TeX 编译路径忽略此项）
-        self.tex_fonts = _FontChainWidget(self.manager)
+        self.tex_fonts = _FontChainWidget(self.manager, expandable=True)
         if self._default_font_chain:
             self.tex_fonts.set_names(self._default_font_chain)
         self.tex_fonts.changed.connect(self._update_preview)
-        lay.addWidget(self.tex_fonts)
-        self.stack.addWidget(self._scroll_page(page))
+        lay.addWidget(self.tex_fonts, 1)
+        tabs.addTab(self._scroll_page(layout_page), tr("字体 / 排版"))
+        self.stack.addWidget(tabs)
 
     # -- TikZ 页 -----------------------------------------------------------
     def _build_tikz_page(self) -> None:
-        page = QWidget()
-        lay = QVBoxLayout(page)
+        tabs = QTabWidget()
+
+        content_page = QWidget()
+        clay = QVBoxLayout(content_page)
         rep = tikz_report()
-        if rep["ok"]:
-            note = tr("已检测到 TeX，坐标单位默认 1 cm。")
-            role = "success"
-        else:
+        if not rep["ok"]:
             note = tr("TikZ 不可用：") + tr("；").join(
                 tr(note) for note in rep["notes"])
-            role = "danger"
-        lab = QLabel(note)
-        lab.setWordWrap(True)
-        set_role(lab, role)
-        lay.addWidget(lab)
+            lab = QLabel(note)
+            lab.setWordWrap(True)
+            set_role(lab, "danger")
+            clay.addWidget(lab)
 
-        lay.addWidget(QLabel(tr("TikZ 源码：")))
+        clay.addWidget(QLabel(tr("TikZ 源码：")))
         self.tikz_edit = QTextEdit()
         self.tikz_edit.setMinimumHeight(240)
         self.tikz_edit.setPlainText(TIKZ_SAMPLE)
         self.tikz_edit.setFont(self._mono())
-        lay.addWidget(self.tikz_edit, 1)
+        clay.addWidget(self.tikz_edit, 1)
+        tabs.addTab(content_page, tr("内容"))
 
-        grid = QGridLayout()
-        grid.setHorizontalSpacing(12)
+        layout_page = QWidget()
+        lay = QVBoxLayout(layout_page)
+        lay.setContentsMargins(8, 8, 8, 8)
+        lay.setSpacing(12)
+
+        param_group = QGroupBox(tr("排版参数"))
+        param_cols = QHBoxLayout(param_group)
+        param_cols.setSpacing(24)
+        form_l = self._make_param_form()
+        form_r = self._make_param_form()
         self.tikz_width = self._make_target_width_spin(step=5.0, connect_preview=False)
         self.tikz_text_scale = spin(0.2, 5.0, 1.0, " ×", 0.05)
         self.tikz_text_scale.setToolTip(
             tr("替换文字的字号微调（相对 TeX 排版得到的字号）"))
-        grid.addWidget(QLabel(tr("目标宽度")), 0, 0)
-        grid.addWidget(self.tikz_width, 0, 1)
-        grid.addWidget(QLabel(tr("文字字号")), 0, 2)
-        grid.addWidget(self.tikz_text_scale, 0, 3)
-        grid.setColumnStretch(1, 1)
-        grid.setColumnStretch(3, 1)
-        lay.addLayout(grid)
+        form_l.addRow(tr("目标宽度"), self.tikz_width)
+        form_r.addRow(tr("文字字号"), self.tikz_text_scale)
+        param_cols.addLayout(form_l, 1)
+        param_cols.addLayout(form_r, 1)
+        lay.addWidget(param_group)
 
         # 文字字体：TikZ 节点/标注文字改用**本软件的字体**（如自己的手写真迹）
         # 重排——TeX 只负责把图形画准，文字笔画由本软件生成。
         # 图形线条与该设置无关。清空列表 = 保留 TeX 原生文字轮廓。
-        self.tikz_fonts = _FontChainWidget(self.manager)
+        self.tikz_fonts = _FontChainWidget(self.manager, expandable=True)
         if self._default_font_chain:
             self.tikz_fonts.set_names(self._default_font_chain)
         self.tikz_fonts.changed.connect(self._update_preview)
-        lay.addWidget(self.tikz_fonts)
-        self.stack.addWidget(self._scroll_page(page))
+        lay.addWidget(self.tikz_fonts, 1)
+        tabs.addTab(self._scroll_page(layout_page), tr("字体 / 排版"))
+        self.stack.addWidget(tabs)
 
     def _make_target_width_spin(
         self, *, step: float = 5.0, connect_preview: bool = True,
@@ -1064,7 +1128,7 @@ class ContentDialog(QDialog):
         from ..core.geometry import BBox
         b = BBox.from_points(p for s in strokes for p in s.points)
         if b.is_empty:
-            self.preview_label.setText(tr("（无内容）"))
+            self.preview_label.setText("")
         else:
             replaced = sum(1 for s in strokes if s.role == "glyph")
             self.preview_label.setText(
@@ -1520,40 +1584,69 @@ class ContentDialog(QDialog):
 
 
 class _FontChainWidget(QWidget):
-    """简化的字体回退链选择控件（下拉 + 顺序列表）。"""
+    """简化的字体回退链选择控件（下拉 + 顺序列表，可选卡片全高舒展模式）。"""
 
     changed = Signal()
 
-    def __init__(self, manager: FontManager, parent=None) -> None:
+    def __init__(self, manager: FontManager, parent=None, *, expandable: bool = False) -> None:
         super().__init__(parent)
         self.manager = manager
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(0, 0, 0, 0)
-        lay.addWidget(QLabel(tr("字体（按顺序回退）：")))
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
 
         self.list = QListWidget()
-        # 固定高度：只设 setMaximumHeight 会与 QListWidget 自带的
-        # minimumSizeHint(~87px) 冲突（min>max，布局未定义行为）
-        self.list.setFixedHeight(88)
         self.list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.list.setTextElideMode(Qt.ElideRight)
-        lay.addWidget(self.list)
 
-        row = QHBoxLayout()
         self.combo = QComboBox()
         self.combo.setSizeAdjustPolicy(
             QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.combo.setMinimumContentsLength(5)
         for e in manager.visible_entries():
             self.combo.addItem(f"{e.display_name}  [{e.kind}]", e.name)
-        row.addWidget(self.combo, 1)
+
         add = QPushButton(tr("添加"))
         add.clicked.connect(self._add)
         rm = QPushButton(tr("移除"))
         rm.clicked.connect(self._remove)
-        row.addWidget(add)
-        row.addWidget(rm)
-        lay.addLayout(row)
+
+        if expandable:
+            group = QGroupBox(tr("字体（按顺序回退）"))
+            lay = QVBoxLayout(group)
+            lay.setSpacing(8)
+            self.list.setMinimumHeight(140)
+            lay.addWidget(self.list, 1)
+
+            add_row = QHBoxLayout()
+            add_row.setSpacing(6)
+            add_row.addWidget(self.combo, 1)
+            add_row.addWidget(add)
+            lay.addLayout(add_row)
+
+            ops_row = QHBoxLayout()
+            ops_row.setSpacing(6)
+            up = QPushButton(tr("上移"))
+            up.clicked.connect(lambda: self._move(-1))
+            down = QPushButton(tr("下移"))
+            down.clicked.connect(lambda: self._move(1))
+            ops_row.addWidget(up)
+            ops_row.addWidget(down)
+            ops_row.addWidget(rm)
+            lay.addLayout(ops_row)
+            outer.addWidget(group, 1)
+        else:
+            outer.setSpacing(6)
+            outer.addWidget(QLabel(tr("字体（按顺序回退）：")))
+            self.list.setMinimumHeight(104)
+            self.list.setMaximumHeight(160)
+            outer.addWidget(self.list)
+
+            row = QHBoxLayout()
+            row.setSpacing(6)
+            row.addWidget(self.combo, 1)
+            row.addWidget(add)
+            row.addWidget(rm)
+            outer.addLayout(row)
 
         # 默认链
         for e in manager.entries():
@@ -1583,6 +1676,16 @@ class _FontChainWidget(QWidget):
         if r >= 0:
             self.list.takeItem(r)
             self.changed.emit()
+
+    def _move(self, delta: int) -> None:
+        row = self.list.currentRow()
+        new = row + delta
+        if row < 0 or new < 0 or new >= self.list.count():
+            return
+        item = self.list.takeItem(row)
+        self.list.insertItem(new, item)
+        self.list.setCurrentRow(new)
+        self.changed.emit()
 
     def names(self) -> list[str]:
         return [self.list.item(i).data(Qt.UserRole) for i in range(self.list.count())]

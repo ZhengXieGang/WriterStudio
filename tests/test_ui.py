@@ -160,6 +160,15 @@ def test_text_dialog_opens_without_squeeze(qapp):
     # 关键控件可用：字体链至少可见 4 项，文本框至少 10 行
     assert dlg.chain_list.height() >= 100
     assert dlg.text_edit.height() >= 230
+    # 切到「字体」与「排版」页签：列表高度充足且横向均不溢出视口
+    dlg.tabs.setCurrentIndex(1)
+    qapp.processEvents()
+    assert dlg.chain_list.height() >= 100
+    assert dlg.ov_list.height() >= 100
+    assert dlg._font_scroll.widget().width() <= dlg._font_scroll.viewport().width()
+    dlg.tabs.setCurrentIndex(2)
+    qapp.processEvents()
+    assert dlg._layout_scroll.widget().width() <= dlg._layout_scroll.viewport().width()
     dlg.close()
 
 

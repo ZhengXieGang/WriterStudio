@@ -27,13 +27,15 @@ from PySide6.QtWidgets import (
     QLabel,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QSlider,
+    QSpinBox,
     QVBoxLayout,
     QWidget,
 )
 
 
-from ..i18n import tr, trf
+from ..i18n import tr
 from ..perturb.params import LINE_PRESETS, PRESETS, PerturbParams
 from .icons import action_icon
 from .style import (fit_dialog_to_screen, localize_dialog_buttons, set_role,
@@ -152,9 +154,18 @@ class PerturbPanel(QWidget):
         top2.addWidget(self.reseed_btn)
         outer.addLayout(top2)
 
-        self.seed_label = QLabel()
+        seed_row = QHBoxLayout()
+        seed_row.setSpacing(6)
+        self.seed_label = QLabel(tr("随机种子:"))
         set_role(self.seed_label, "muted")
-        outer.addWidget(self.seed_label)
+        self.seed_spin = QSpinBox()
+        self.seed_spin.setRange(0, 2147483647)
+        self.seed_spin.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.seed_spin.setToolTip(tr("手动指定或直接修改随机数种子（整数）"))
+        self.seed_spin.valueChanged.connect(self._on_seed_changed)
+        seed_row.addWidget(self.seed_label)
+        seed_row.addWidget(self.seed_spin, 1)
+        outer.addLayout(seed_row)
 
         # 总强度（一条滑杆统一放大/缩小所有扰动）——矢量线条也靠它调强弱
         inten_row = QHBoxLayout()
@@ -418,6 +429,7 @@ class PerturbPanel(QWidget):
             sp.setValue(getattr(p, field))
         self.intensity_spin.setValue(p.intensity)
         self.intensity_slider.setValue(int(round(p.intensity * 100)))
+        self.seed_spin.setValue(int(p.seed))
         self._sync_preset_combos(p)
         self._loading = False
         self._update_seed_label()
@@ -466,7 +478,14 @@ class PerturbPanel(QWidget):
         for field, sp in self._spin.items():
             setattr(p, field, sp.value())
         p.intensity = self.intensity_spin.value()
+        p.seed = int(self.seed_spin.value())
         return p
+
+    def _on_seed_changed(self, value: int) -> None:
+        if self._loading:
+            return
+        self._params.seed = int(value)
+        self._debounce.start()
 
     def _on_changed(self, *args) -> None:
         if self._loading:
@@ -522,7 +541,9 @@ class PerturbPanel(QWidget):
         self.intensity_spin.setEnabled(active)
 
     def _update_seed_label(self) -> None:
-        self.seed_label.setText(trf('随机种子：{v0}', v0=self._params.seed))
+        self.seed_spin.blockSignals(True)
+        self.seed_spin.setValue(int(self._params.seed))
+        self.seed_spin.blockSignals(False)
 
     # --------------------------------------------------------------- 接口
     def params(self) -> PerturbParams:

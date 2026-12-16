@@ -141,6 +141,10 @@ def _role_qss(theme: str) -> str:
         f' padding: 1px 6px; border-radius: 4px; }}'
         f'QLabel[wsClickable="true"]:hover {{'
         f' background: {c["chip_hover"]}; color: {c["highlight"]}; }}'
+        f'QLabel[wsDuplexBadge="true"] {{'
+        f' padding: 2px 7px; border-radius: 4px;'
+        f' background: {c["highlight"]}; color: {c["highlight_text"]};'
+        f' font-size: 11px; font-weight: 600; }}'
         f'QToolBar::separator {{'
         f' background: {c["separator"]}; width: 1px; margin: 5px 5px; }}'
         f'QFrame[wsStatusSep="true"] {{'
@@ -156,6 +160,13 @@ def _role_qss(theme: str) -> str:
         f' border: 1px solid {c["field_disabled_border"]}; }}'
         f'{fields_focus} {{'
         f' border: 1px solid palette(highlight); }}'
+        # 统一 QTabBar 首/中/尾外边距，避免 qdarktheme 不对称 margin 在 moveTab() 后引发标题省略
+        'QTabBar::tab:top, QTabBar::tab:top:first, QTabBar::tab:top:last, QTabBar::tab:top:only-one,'
+        'QTabBar::tab:bottom, QTabBar::tab:bottom:first, QTabBar::tab:bottom:last, QTabBar::tab:bottom:only-one {'
+        ' margin-left: 3px; margin-right: 3px; }'
+        'QTabBar::tab:left, QTabBar::tab:left:first, QTabBar::tab:left:last, QTabBar::tab:left:only-one,'
+        'QTabBar::tab:right, QTabBar::tab:right:first, QTabBar::tab:right:last, QTabBar::tab:right:only-one {'
+        ' margin-top: 3px; margin-bottom: 3px; }'
     )
 
 

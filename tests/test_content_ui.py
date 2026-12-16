@@ -390,3 +390,29 @@ def test_reflow_text_syncs_single_object_not_full_scene(qapp, monkeypatch):
     item = win.canvas._items[tobj.id]
     assert item._path_rev == tobj.strokes_rev     # 目标对象已同步
     win.close()
+
+
+def test_content_dialog_font_layout_tab_expands_and_reorders(qapp):
+    """TikZ 与 Markdown 切到「字体 / 排版」页签时字体列表舒展不截断，且支持调整回退顺序。"""
+    from PySide6.QtWidgets import QTabWidget
+    from writerstudio.ui.content_dialog import KIND_TIKZ
+
+    win = MainWindow()
+    for kind, font_attr in ((KIND_TIKZ, "tikz_fonts"), (KIND_MARKDOWN, "md_fonts")):
+        dlg = ContentDialog(win.font_manager, initial_kind=kind)
+        try:
+            dlg.show()
+            cur = dlg.stack.currentWidget()
+            tabw = cur if isinstance(cur, QTabWidget) else cur.findChildren(QTabWidget)[0]
+            tabw.setCurrentIndex(1)
+            qapp.processEvents()
+            fw = getattr(dlg, font_attr)
+            assert fw.list.height() >= 140
+            names_before = fw.names()
+            if len(names_before) >= 2:
+                fw.list.setCurrentRow(0)
+                fw._move(1)
+                assert fw.names()[:2] == [names_before[1], names_before[0]]
+        finally:
+            dlg.close()
+    win.close()

@@ -74,6 +74,24 @@ class TextPropsPanel(QWidget):
             lambda _v: self._on_change("frame_width"))
         form.addRow(tr("文本框宽度"), self.fw_spin)
 
+        self.fixed_lh_spin = spin(0.0, 200.0, 0.0, " mm", step=0.5)
+        self.fixed_lh_spin.setSpecialValueText(tr("按倍数"))
+        self.fixed_lh_spin.setToolTip(
+            tr("绝对固定行距（mm）：大于 0 时直接按固定基线间距排版并忽略倍数行距，"
+            "调整字号仍可对齐横线。"))
+        self.fixed_lh_spin.valueChanged.connect(
+            lambda _v: self._on_change("fixed_line_height"))
+        form.addRow(tr("固定行距"), self.fixed_lh_spin)
+
+        self.fh_spin = spin(0.0, 2000.0, 0.0, " mm", step=5.0)
+        self.fh_spin.setSpecialValueText(tr("不限高"))
+        self.fh_spin.setToolTip(
+            tr("文本框高度上限（mm）：大于 0 时超框溢出并可点击右下角红色 + 自动续写。\n"
+            "也可以直接在画布上拖动文本框底缘手柄调整高度。"))
+        self.fh_spin.valueChanged.connect(
+            lambda _v: self._on_change("frame_height"))
+        form.addRow(tr("文本框高度"), self.fh_spin)
+
         v.addWidget(box)
         # 与同列的手写扰动面板同规格（min_width=80，避免英文长标签撑出横向滚动条）
         unify_inputs(self, min_width=80, button_height=30)
@@ -112,6 +130,8 @@ class TextPropsPanel(QWidget):
         self.cs_spin.setValue(spec.char_spacing)
         self.ls_spin.setValue(spec.line_spacing)
         self.fw_spin.setValue(float(getattr(spec, "frame_width", 0.0) or 0.0))
+        self.fixed_lh_spin.setValue(float(getattr(spec, "fixed_line_height", 0.0) or 0.0))
+        self.fh_spin.setValue(float(getattr(spec, "frame_height", 0.0) or 0.0))
         self._loading = False
         self._last_field = ""
 
@@ -120,7 +140,9 @@ class TextPropsPanel(QWidget):
                 "size": self.size_spin.value(),
                 "char_spacing": self.cs_spin.value(),
                 "line_spacing": self.ls_spin.value(),
-                "frame_width": self.fw_spin.value()}
+                "frame_width": self.fw_spin.value(),
+                "fixed_line_height": self.fixed_lh_spin.value(),
+                "frame_height": self.fh_spin.value()}
 
     @property
     def last_field(self) -> str:

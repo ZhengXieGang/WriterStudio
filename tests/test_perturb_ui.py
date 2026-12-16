@@ -65,10 +65,13 @@ def test_text_dialog_has_perturb_tab(qapp):
     win = MainWindow()
     dlg = TextEditDialog(TextSpec(text="AB", font_names=["futural"]),
                          win.font_manager)
-    assert dlg.tabs.count() == 2
-    assert dlg.tabs.tabText(1) == "手写扰动"
+    assert dlg.tabs.count() == 4
+    assert dlg.tabs.tabText(0) == "内容"
+    assert dlg.tabs.tabText(1) == "字体"
+    assert dlg.tabs.tabText(2) == "排版"
+    assert dlg.tabs.tabText(3) == "手写扰动"
     # 切到扰动页、启用并设参数，结果 spec 应携带
-    dlg.tabs.setCurrentIndex(1)
+    dlg.tabs.setCurrentWidget(dlg.perturb_panel)
     dlg.perturb_panel.enable_check.setChecked(True)
     dlg.perturb_panel._spin["size_sigma"].setValue(0.05)
     out = dlg.result_spec()

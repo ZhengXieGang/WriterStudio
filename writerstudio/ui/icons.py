@@ -76,6 +76,14 @@ ACTION_ICONS: dict[str, str] = {
     "chevron_right": "chevron-right",
     "chevron_down": "chevron-down",
     "rotate_page_cw": "custom:rotate-page-cw",
+    "notebook_wizard": "book-open",
+    "add_page": "file-circle-plus",
+    "link_text": "link",
+    "prev_page": "chevron-left",
+    "next_page": "chevron-right",
+    "duplicate_page": "clone",
+    "duplex_rotate": "rotate",
+    "export": "file-export",
 }
 
 

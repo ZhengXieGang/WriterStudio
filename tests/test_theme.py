@@ -202,3 +202,43 @@ def test_theme_menu_built(qapp):
     assert len(checked) == 1                    # 互斥且恰有一项选中
     qapp.setStyleSheet("")
     win.close()
+
+
+def test_movable_tabbar_move_keeps_full_titles(qapp):
+    """拖动重排停靠标签后，任意位置标签标题不得被省略截断。"""
+    if not available():
+        pytest.skip("qdarktheme 未安装")
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QStyle, QStyleOptionTab, QTabBar
+
+    for theme in (THEME_DARK, THEME_LIGHT):
+        assert apply_theme(qapp, theme) is True
+        tb = QTabBar()
+        try:
+            tb.setShape(QTabBar.RoundedSouth)
+            tb.setMovable(True)
+            tb.setElideMode(Qt.ElideRight)
+            tb.setExpanding(False)
+            tb.setUsesScrollButtons(True)
+            for title in ("字体库", "手写扰动", "参考层"):
+                tb.addTab(title)
+            tb.resize(268, 32)
+            tb.show()
+            qapp.processEvents()
+
+            for src, dst in ((1, 2), (2, 1), (0, 1), (0, 2), (2, 0)):
+                tb.moveTab(src, dst)
+                tb.setCurrentIndex(dst)
+                qapp.processEvents()
+                for i in range(tb.count()):
+                    opt = QStyleOptionTab()
+                    tb.initStyleOption(opt, i)
+                    text_rect = tb.style().subElementRect(
+                        QStyle.SE_TabBarTabText, opt, tb)
+                    assert opt.text == tb.tabText(i)
+                    assert tb.tabRect(i).width() == tb.tabSizeHint(i).width()
+                    assert text_rect.width() >= tb.fontMetrics().horizontalAdvance(
+                        tb.tabText(i))
+        finally:
+            tb.close()
+            qapp.setStyleSheet("")
