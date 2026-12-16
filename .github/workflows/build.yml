@@ -70,7 +70,8 @@ jobs:
     name: 构建（Linux x86_64）
     needs: preflight
     runs-on: ubuntu-latest
-    container: "ubuntu:22.04"
+    # 改用 mirror.gcr.io 公共缓存镜像，规避 GitHub 共享 IP 触发 Docker Hub 429 限流
+    container: "mirror.gcr.io/library/ubuntu:22.04"
     timeout-minutes: 45
     env:
       # 容器以 root 运行而 /github/home 属主是宿主机 runner，pip 默认会禁用缓存并刷警告；
@@ -185,7 +186,7 @@ jobs:
     name: 冒烟自检（干净 Linux 容器）
     needs: build-linux
     runs-on: ubuntu-latest
-    container: "ubuntu:22.04"
+    container: "mirror.gcr.io/library/ubuntu:22.04"
     timeout-minutes: 10
     steps:
       - uses: actions/download-artifact@v8
