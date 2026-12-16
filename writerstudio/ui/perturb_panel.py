@@ -139,7 +139,7 @@ class PerturbPanel(QWidget):
         self.preset_combo = QComboBox()
         self.preset_combo.setSizeAdjustPolicy(
             QComboBox.AdjustToMinimumContentsLengthWithIcon)
-        self.preset_combo.setMinimumContentsLength(5)
+        self.preset_combo.setMinimumContentsLength(4)
         for name in _PRESET_ORDER:
             # 显示文字翻译，但 userData 保留内部预设键（PRESETS 的键是中文）
             self.preset_combo.addItem(tr(name), name)
@@ -330,6 +330,7 @@ class PerturbPanel(QWidget):
         # 与机器控制面板同规格（用户要求各板块观感一致）：
         # 高度取全局 FIELD_HEIGHT、最小宽 80px、按钮最小高 30px
         unify_inputs(self, min_width=80, button_height=30)
+        self.preset_combo.setMinimumWidth(60)
 
     def _clear_layout_items(self, lay: QVBoxLayout) -> None:
         """从列布局中移除所有项（仅解除排布，不销毁子控件）。"""

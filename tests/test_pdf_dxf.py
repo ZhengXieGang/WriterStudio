@@ -862,16 +862,23 @@ def test_pdf_builtin_objstm_white_m_rect_and_single_pass_perf(qapp, tmp_path, mo
     assert r_b.width == pytest.approx(50.0, abs=0.4)
     assert r_b.height == pytest.approx(25.0, abs=0.4)
 
-    # 2) 当系统有 pdftotext 且 PDF 无文字层时，不再第二次调用 extract_pdf_text_spans_builtin
-    if shutil.which("pdftotext"):
-        calls = [0]
-        orig_bi = text_mod.extract_pdf_text_spans_builtin
+    # 2) 当 pdftotext 成功确认 PDF 无文字层时，不再第二次调用 extract_pdf_text_spans_builtin
+    calls = [0]
+    orig_bi = text_mod.extract_pdf_text_spans_builtin
 
-        def _counted_bi(*a, **kw):
-            calls[0] += 1
-            return orig_bi(*a, **kw)
+    def _counted_bi(*a, **kw):
+        calls[0] += 1
+        return orig_bi(*a, **kw)
 
-        monkeypatch.setattr(text_mod, "extract_pdf_text_spans_builtin", _counted_bi)
+    monkeypatch.setattr(text_mod, "extract_pdf_text_spans_builtin", _counted_bi)
+    with monkeypatch.context() as mp:
+        mp.setattr(text_mod.shutil, "which", lambda _name: "/usr/bin/pdftotext")
+        mp.setattr(text_mod, "_extract_pdftotext_spans", lambda _p, _idx: [])
+        assert text_mod.extract_pdf_text_spans(p15, 0) == []
+        assert calls[0] == 0
+
+    if shutil.which("pdftotext") and text_mod._extract_pdftotext_spans(p15, 0) is not None:
+        calls[0] = 0
         spans = text_mod.extract_pdf_text_spans(p15, 0)
         assert spans == []
         assert calls[0] == 0

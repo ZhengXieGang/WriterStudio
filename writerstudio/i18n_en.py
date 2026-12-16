@@ -991,7 +991,7 @@ TRANSLATIONS: dict[str, str] = {
     'PDF…': 'PDF…',
     '添加参考 PDF 文档（支持多页选页，不参与 G-code 输出）': 'Add reference PDF document (multi-page supported; excluded from G-code)',
     'PDF 文档': 'PDF',
-    '线条手绘（表格 / 图形）': 'Hand-drawn lines (tables / graphics)',
+    '线条手绘（表格 / 图形）': 'Hand-drawn lines',
     '只作用于图形线条（表格线/边框/矢量图/签名等），不影响文字笔画。': 'Applies only to graphic lines (table rules, frames, vector art, signatures), leaving text strokes unchanged.',
     '线条档位': 'Line preset',
     '关闭（直尺）': 'Off (ruled)',
