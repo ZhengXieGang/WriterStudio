@@ -30,9 +30,20 @@ from ..content.builder import (
     make_tikz_object,
 )
 from ..content.tikz import tikz_available
-from ..core.document import PageSpec
+from ..core.document import (
+    DUPLEX_EVEN,
+    DUPLEX_NONE,
+    DUPLEX_ODD,
+    GUIDE_DOUBLE_LINES,
+    GUIDE_LINES,
+    PageData,
+    PageSpec,
+    VALID_DUPLEX_MODES,
+    default_guide,
+    normalized_guide,
+)
 from ..core.geometry import AffineTransform, BBox
-from ..fonts.builder import TextSpec, update_text_object
+from ..fonts.builder import TextSpec, make_text_object, update_text_object
 from ..fonts.layout import ALIGN_CENTER, ALIGN_LEFT, ALIGN_RIGHT
 from ..perturb.params import PerturbParams
 from ..project import ExternalChangeError, save_project
@@ -452,19 +463,170 @@ class AiTools:
             "unit": "mm",
             "coords": "原点在页面左上角；x 向右、y 向下",
             "object_count": len(self._doc.objects),
+            "page_count": self._doc.page_count,
+            "current_page_index": self._doc.current_page_index,
+            "page_label": self._doc.page_label(),
+            "duplex_rotate_mode": self._doc.duplex_rotate_mode,
+            "rotate_180_on_export": self._doc.should_rotate_page_180(),
+            "guide": normalized_guide(p.guide) or default_guide(),
             "current_file": self.win.project_path,
+        }
+
+    def tool_list_pages(self, args: dict) -> dict:
+        doc = self._doc
+        pages = []
+        for idx, pg in enumerate(doc.pages):
+            p = pg.page
+            pages.append({
+                "index": idx,
+                "page_no": idx + 1,
+                "name": doc.page_label(idx),
+                "width_mm": p.width,
+                "height_mm": p.height,
+                "margin_mm": p.margin,
+                "preset_name": p.preset_name,
+                "object_count": len(pg.objects),
+                "reference_count": len(pg.references),
+                "guide": normalized_guide(p.guide) or default_guide(),
+                "rotate_180_on_export": doc.should_rotate_page_180(idx),
+            })
+        return {
+            "page_count": doc.page_count,
+            "current_page_index": doc.current_page_index,
+            "duplex_rotate_mode": doc.duplex_rotate_mode,
+            "pages": pages,
+        }
+
+    def tool_add_page(self, args: dict) -> dict:
+        doc = self._doc
+        cur = self._page
+        w = _num(args["width"], "width", lo=20, hi=2000) if args.get("width") is not None else cur.width
+        h = _num(args["height"], "height", lo=20, hi=2000) if args.get("height") is not None else cur.height
+        m = args.get("margin")
+        margin = _num(m, "margin", lo=0, hi=min(w, h) / 2) if m is not None else min(cur.margin, min(w, h) / 2)
+        if "guide" in args and args["guide"] is not None:
+            if not isinstance(args["guide"], dict):
+                raise ToolError("guide 必须是字典（含 style / grid_x / grid_y / line_spacing 等）")
+            guide = normalized_guide(args["guide"])
+        else:
+            guide = dict(cur.guide) if isinstance(cur.guide, dict) else None
+        spec = PageSpec(w, h, margin, cur.preset_name if (w == cur.width and h == cur.height) else "", guide=guide)
+        name = str(args.get("name") or "").strip()
+        index_arg = args.get("index")
+        pos = None
+        if index_arg is not None:
+            pos = int(_num(index_arg, "index", lo=0, hi=doc.page_count))
+        switch = bool(args.get("switch", True))
+        prev_idx = doc.current_page_index
+        pg = self.win.controller.add_page(spec, name=name, index=pos, text="AI：新建页面")
+        if not switch and doc.current_page_index != prev_idx:
+            # 未切换时恢复到调用前页下标（若插在当前页之前则顺移 +1）
+            restore = prev_idx + 1 if (pos is not None and pos <= prev_idx) else prev_idx
+            self.win.controller.switch_page(min(restore, doc.page_count - 1))
+        self.win._refresh_page_bar()
+        self.win.canvas.fit_page()
+        new_idx = doc.pages.index(pg) if pg in doc.pages else doc.current_page_index
+        return {
+            "ok": True,
+            "page_index": new_idx,
+            "page_no": new_idx + 1,
+            "page_count": doc.page_count,
+            "current_page_index": doc.current_page_index,
+            "name": doc.page_label(new_idx),
+            "width_mm": spec.width,
+            "height_mm": spec.height,
+        }
+
+    def tool_switch_page(self, args: dict) -> dict:
+        if args.get("page_index") is None:
+            raise ToolError("缺少 page_index 参数（0 起始页下标）")
+        doc = self._doc
+        idx = int(_num(args.get("page_index"), "page_index", lo=0, hi=max(0, doc.page_count - 1)))
+        self.win.controller.switch_page(idx)
+        self.win._refresh_page_bar()
+        self.win.canvas.fit_page()
+        info = self.tool_get_page_info({})
+        info["ok"] = True
+        return info
+
+    def tool_remove_page(self, args: dict) -> dict:
+        doc = self._doc
+        if doc.page_count <= 1:
+            raise ToolError("文档至少需要保留一页，无法继续删除")
+        idx_arg = args.get("page_index")
+        idx = doc.current_page_index if idx_arg is None else int(
+            _num(idx_arg, "page_index", lo=0, hi=doc.page_count - 1)
+        )
+        fids = []
+        for o in doc.pages[idx].objects:
+            if o.source.kind == "text":
+                fid = str(o.source.data.get("flow_id", "") or "").strip()
+                if fid and fid not in fids:
+                    fids.append(fid)
+        if fids:
+            stack = self.win.controller.undo_stack
+            stack.beginMacro("AI：删除页面")
+            try:
+                self.win.controller.remove_page(idx)
+                self.win._reflow_affected_flows_in_macro(fids)
+            finally:
+                stack.endMacro()
+            self.win.canvas.sync_scene()
+        else:
+            self.win.controller.remove_page(idx)
+        self.win._refresh_page_bar()
+        self.win.canvas.fit_page()
+        return {
+            "ok": True,
+            "removed_index": idx,
+            "page_count": doc.page_count,
+            "current_page_index": doc.current_page_index,
         }
 
     def tool_set_page(self, args: dict) -> dict:
         p = self._page
-        old = PageSpec(p.width, p.height, p.margin, p.preset_name)
-        w = _num(args.get("width"), "width", lo=20, hi=2000)
-        h = _num(args.get("height"), "height", lo=20, hi=2000)
+        old = p.clone()
+        w = _num(args["width"], "width", lo=20, hi=2000) if args.get("width") is not None else p.width
+        h = _num(args["height"], "height", lo=20, hi=2000) if args.get("height") is not None else p.height
         m = args.get("margin")
         margin = _num(m, "margin", lo=0, hi=min(w, h) / 2) if m is not None else p.margin
-        new = PageSpec(w, h, margin, "")
-        self.win.controller.set_page(old, new, "AI：页面设置")
-        return {"ok": True, "width_mm": w, "height_mm": h, "margin_mm": margin}
+        if "guide" in args and args["guide"] is not None:
+            if not isinstance(args["guide"], dict):
+                raise ToolError("guide 必须是字典（含 style / grid_x / grid_y / line_spacing 等）")
+            guide = normalized_guide(args["guide"])
+        else:
+            guide = dict(p.guide) if isinstance(p.guide, dict) else None
+        duplex_arg = args.get("duplex_rotate_mode")
+        if duplex_arg is not None:
+            duplex_str = str(duplex_arg).strip()
+            if duplex_str not in VALID_DUPLEX_MODES:
+                raise ToolError(f"duplex_rotate_mode 只能是 {sorted(VALID_DUPLEX_MODES)} 之一，收到：{duplex_arg!r}")
+        else:
+            duplex_str = None
+        new = PageSpec(w, h, margin, "", guide=guide)
+        page_changed = (old != new)
+        duplex_changed = (duplex_str is not None and duplex_str != self._doc.duplex_rotate_mode)
+        if page_changed and duplex_changed:
+            stack = self.win.controller.undo_stack
+            stack.beginMacro("AI：页面设置")
+            try:
+                self.win.controller.set_page(old, new, "AI：页面设置")
+                self.win.controller.set_duplex_rotate_mode(duplex_str)
+            finally:
+                stack.endMacro()
+        elif duplex_changed:
+            self.win.controller.set_duplex_rotate_mode(duplex_str)
+        elif page_changed or (args.get("width") is not None and args.get("height") is not None):
+            self.win.controller.set_page(old, new, "AI：页面设置")
+        self.win._refresh_page_bar()
+        return {
+            "ok": True,
+            "width_mm": w,
+            "height_mm": h,
+            "margin_mm": margin,
+            "duplex_rotate_mode": self._doc.duplex_rotate_mode,
+            "guide": normalized_guide(guide) or default_guide(),
+        }
 
     def tool_list_fonts(self, args: dict) -> dict:
         """列出可用字体；``filter`` 按名称子串过滤，``kind`` 按类型过滤。
@@ -618,6 +780,10 @@ class AiTools:
             align=self._parse_align(args.get("align")),
             frame_width=_num(args.get("frame_width", 0.0), "frame_width",
                              lo=0.0, hi=2000.0),
+            fixed_line_height=_num(args.get("fixed_line_height", 0.0),
+                                   "fixed_line_height", lo=0.0, hi=200.0),
+            frame_height=_num(args.get("frame_height", 0.0), "frame_height",
+                              lo=0.0, hi=2000.0),
             direction=self._parse_direction(args.get("direction")),
         )
         from ..fonts.builder import render_text, resolve_fonts
@@ -628,12 +794,18 @@ class AiTools:
         box = lay.bbox()
         lines = [{"text": ln.text if hasattr(ln, "text") else "",
                   "width_mm": round(ln.width, 3)} for ln in lay.lines]
+        ov_idx = getattr(lay, "overflow_index", None)
+        ov_txt = getattr(lay, "overflow_text", "") or ""
         out = {
             "ok": True,
             "width_mm": round(box.width, 3),
             "height_mm": round(box.height, 3),
             "line_count": len(lay.lines),
             "lines": lines,
+            "has_overflow": ov_idx is not None,
+            "overflow_index": ov_idx,
+            "overflow_count": len(ov_txt),
+            "overflow_text": ov_txt,
             # 内部坐标（左下原点）→ AI 语义（左上原点）：仅给相对量
             "first_baseline_from_top_mm": round(
                 (box.y1 - lay.lines[0].baseline_y) if lay.lines else 0.0, 3),
@@ -679,6 +851,13 @@ class AiTools:
             align=self._parse_align(args.get("align")),
             frame_width=_num(args.get("frame_width", 0.0), "frame_width",
                              lo=0.0, hi=2000.0),
+            fixed_line_height=_num(args.get("fixed_line_height", 0.0),
+                                   "fixed_line_height", lo=0.0, hi=200.0),
+            frame_height=_num(args.get("frame_height", 0.0), "frame_height",
+                              lo=0.0, hi=2000.0),
+            flow_id=str(args.get("flow_id") or "").strip(),
+            flow_index=int(_num(args.get("flow_index", 0), "flow_index",
+                                lo=0, hi=9999)),
             perturb=perturb,
             direction=self._parse_direction(args.get("direction")),
         )
@@ -688,18 +867,174 @@ class AiTools:
         if custom_name is not None and not isinstance(custom_name, str):
             raise ToolError("name 必须是字符串")
         obj = self._make_text(spec, name=custom_name)
-        if not obj.local_strokes:
+        if not obj.local_strokes and not spec.flow_id:
             fonts = self.win.font_manager.visible_entries()
             raise ToolError(
                 f"所选字体无法绘制该文本的任何字符（文本含 {len(spec.text)} 字符）。"
                 f"可用字体：{[e.name for e in fonts]}")
         self._place_and_add(obj, self._common_pos(args), "添加文本",
-                               anchor=self._common_anchor(args))
-        return self._added_result(obj, missing=self._missing_of(obj))
+                              anchor=self._common_anchor(args))
+        if spec.flow_id:
+            from ..fonts.flow import reflow_flow_chain
+            reflow_flow_chain(self._doc, spec.flow_id, self.win.font_manager)
+            self.win.canvas.sync_scene()
+        out = self._added_result(obj, missing=self._missing_of(obj))
+        out["has_overflow"] = bool(obj.meta.get("has_overflow"))
+        out["overflow_count"] = len(str(obj.meta.get("overflow_text") or ""))
+        if spec.flow_id:
+            out["flow_id"] = spec.flow_id
+            out["flow_index"] = int(spec.flow_index)
+        return out
 
     def _make_text(self, spec: TextSpec, name: Optional[str] = None):
-        from ..fonts.builder import make_text_object
         return make_text_object(spec, self.win.font_manager, name=name)
+
+    def tool_paginate_text(self, args: dict) -> dict:
+        """按当前页面尺寸/辅助横线/页边距自动折行分页并生成多页串联文本。"""
+        text = args.get("text")
+        if not isinstance(text, str) or not text.strip():
+            raise ToolError("text 必须是非空字符串")
+
+        doc = self._doc
+        cur = self._page
+        g = normalized_guide(cur.guide) or default_guide()
+        is_lined = g.get("style") in (GUIDE_LINES, GUIDE_DOUBLE_LINES)
+
+        font_names = self._fonts_by_names(args.get("font_names"))
+        if font_names is None:
+            font_names = self.win._default_font_chain()
+        size = _num(args.get("size", 5.0), "size", lo=1.0, hi=100.0)
+        char_spacing = _num(args.get("char_spacing", 0.0), "char_spacing", lo=-10.0, hi=50.0)
+        line_spacing = _num(args.get("line_spacing", 1.4), "line_spacing", lo=0.5, hi=5.0)
+        align = self._parse_align(args.get("align"))
+        seed = args.get("seed")
+        perturb = self._parse_perturb(args.get("perturb"), seed)
+        baseline_off = _num(args.get("baseline_offset", g.get("baseline_offset", 0.0)), "baseline_offset", lo=-20.0, hi=20.0)
+
+        if args.get("fixed_line_height") is not None:
+            fixed_lh = _num(args.get("fixed_line_height"), "fixed_line_height", lo=0.0, hi=200.0)
+        elif is_lined:
+            fixed_lh = float(g.get("line_spacing", 8.0) or 8.0)
+        else:
+            fixed_lh = 0.0
+
+        left_m = float(g.get("left_margin", cur.margin) if is_lined else cur.margin)
+        right_m = float(g.get("right_margin", cur.margin) if is_lined else cur.margin)
+        top_m = float(g.get("top_margin", cur.margin) if is_lined else cur.margin)
+        bot_m = float(g.get("bottom_margin", cur.margin) if is_lined else cur.margin)
+
+        x_mm = _num(args["x"], "x", lo=0.0, hi=cur.width) if args.get("x") is not None else left_m
+        if args.get("frame_width") is not None:
+            frame_w = _num(args.get("frame_width"), "frame_width", lo=5.0, hi=2000.0)
+        else:
+            frame_w = max(10.0, cur.width - x_mm - right_m)
+
+        if args.get("frame_height") is not None:
+            frame_h = _num(args.get("frame_height"), "frame_height", lo=5.0, hi=2000.0)
+        elif fixed_lh > 0.0:
+            avail_h = max(fixed_lh, cur.height - top_m - bot_m)
+            lines_per_page = max(1, int((avail_h + 1e-6) // fixed_lh))
+            frame_h = lines_per_page * fixed_lh
+        else:
+            frame_h = max(10.0, cur.height - top_m - bot_m)
+
+        if args.get("y") is not None:
+            y_top_mm = _num(args.get("y"), "y", lo=0.0, hi=cur.height)
+            y_baseline0 = cur.height - y_top_mm - (fixed_lh if fixed_lh > 0.0 else size * 0.8) + baseline_off
+        elif is_lined and fixed_lh > 0.0:
+            # 辅助横线第一条写字主线位于顶留白下方 1 个行距处
+            y_baseline0 = cur.height - top_m - fixed_lh + baseline_off
+        else:
+            step = fixed_lh if fixed_lh > 0.0 else size
+            y_baseline0 = cur.height - top_m - step + baseline_off
+
+        mode = str(args.get("mode") or "replace").strip().lower()
+        if mode not in ("replace", "append"):
+            raise ToolError("mode 只能是 replace 或 append")
+
+        duplex_arg = args.get("duplex_rotate_mode")
+        if duplex_arg is not None:
+            duplex_mode = str(duplex_arg).strip()
+            if duplex_mode not in VALID_DUPLEX_MODES:
+                raise ToolError(f"duplex_rotate_mode 只能是 {sorted(VALID_DUPLEX_MODES)} 之一")
+        else:
+            duplex_mode = doc.duplex_rotate_mode
+
+        fid = str(args.get("flow_id") or "").strip()
+        if not fid:
+            existing = {
+                str(o.source.data.get("flow_id", "") or "").strip()
+                for _, o in doc.iter_all_objects()
+                if o.source.kind == "text"
+            }
+            n = 1
+            while f"flow{n}" in existing:
+                n += 1
+            fid = f"flow{n}"
+
+        base_spec = TextSpec(
+            text="",
+            font_names=font_names,
+            size=size,
+            line_spacing=line_spacing,
+            char_spacing=char_spacing,
+            align=align,
+            frame_width=frame_w,
+            fixed_line_height=fixed_lh,
+            frame_height=frame_h,
+            perturb=perturb,
+        )
+        if seed is not None:
+            base_spec.font_seed = int(seed)
+
+        from ..fonts.flow import paginate_notebook_text, reflow_flow_chain
+        chunks = paginate_notebook_text(text, base_spec, self.win.font_manager, frame_w, frame_h)
+        new_pages: list[PageData] = []
+        created_objs = []
+        for idx_c, (_chunk_txt, _lay) in enumerate(chunks):
+            sp = base_spec.clone()
+            sp.text = text if idx_c == 0 else ""
+            sp.flow_id = fid
+            sp.flow_index = idx_c
+            obj = make_text_object(sp, self.win.font_manager)
+            obj.transform = AffineTransform.translate(x_mm, y_baseline0)
+            new_pages.append(PageData(page=cur.clone(), objects=[obj]))
+            created_objs.append(obj)
+
+        proxy = type("_AiPaginateProxy", (), {"pages": new_pages})()
+        reflow_flow_chain(proxy, fid, self.win.font_manager)
+
+        start_idx = doc.page_count if mode == "append" else 0
+        final_pages = (list(doc.pages) + new_pages) if mode == "append" else new_pages
+        self.win.controller.replace_pages(
+            final_pages,
+            active_index=start_idx,
+            duplex_rotate_mode=duplex_mode,
+            text="AI：长文自动分页",
+        )
+        self.win._refresh_page_bar()
+        self.win.canvas.fit_page()
+
+        page_summaries = []
+        for i_pg, obj in enumerate(created_objs):
+            lay = obj.meta.get("layout")
+            page_idx = start_idx + i_pg
+            page_summaries.append({
+                "page_index": page_idx,
+                "page_no": page_idx + 1,
+                "object_id": obj.id,
+                "line_count": len(lay.lines) if lay is not None else 0,
+                "char_count": len(str(obj.source.data.get("text") or "")),
+            })
+        return {
+            "ok": True,
+            "flow_id": fid,
+            "added_pages": len(new_pages),
+            "page_count": doc.page_count,
+            "current_page_index": doc.current_page_index,
+            "duplex_rotate_mode": doc.duplex_rotate_mode,
+            "pages": page_summaries,
+        }
 
     def tool_add_markdown(self, args: dict) -> dict:
         from ..content.markdown import MarkdownStyle
@@ -956,6 +1291,17 @@ class AiTools:
         if "frame_width" in args:
             spec.frame_width = _num(args["frame_width"], "frame_width",
                                     lo=0.0, hi=2000.0)
+        if "fixed_line_height" in args and args["fixed_line_height"] is not None:
+            spec.fixed_line_height = _num(args["fixed_line_height"],
+                                          "fixed_line_height", lo=0.0, hi=200.0)
+        if "frame_height" in args and args["frame_height"] is not None:
+            spec.frame_height = _num(args["frame_height"], "frame_height",
+                                     lo=0.0, hi=2000.0)
+        old_fid = str(spec.flow_id or "").strip()
+        if "flow_id" in args and args["flow_id"] is not None:
+            spec.flow_id = str(args["flow_id"]).strip()
+        if "flow_index" in args and args["flow_index"] is not None:
+            spec.flow_index = int(_num(args["flow_index"], "flow_index", lo=0, hi=9999))
         if "perturb" in args or "seed" in args:
             spec.perturb = self._parse_perturb(
                 args.get("perturb", spec.perturb.to_data()), args.get("seed"))
@@ -963,14 +1309,38 @@ class AiTools:
         if custom_name is not None and not isinstance(custom_name, str):
             raise ToolError("name 必须是字符串")
         from ..ui.controller import snapshot_object
-        old = snapshot_object(obj)
+        new_fid = str(spec.flow_id or "").strip()
+        rel = self.win._chain_objs_for(old_fid, new_fid)
+        if obj not in rel:
+            rel.append(obj)
+        pre = {id(o): snapshot_object(o) for o in rel}
         update_text_object(obj, spec, self.win.font_manager, name=custom_name)
+        sync_style = bool(args.get("sync_flow_style", False))
+        if new_fid:
+            from ..fonts.flow import reflow_flow_chain, sync_flow_style
+            if sync_style:
+                sync_flow_style(self._doc, new_fid, spec)
+            reflow_flow_chain(self._doc, new_fid, self.win.font_manager)
+        if old_fid and old_fid != new_fid:
+            from ..fonts.flow import reflow_flow_chain
+            reflow_flow_chain(self._doc, old_fid, self.win.font_manager)
+        entries = [(o, pre[id(o)], snapshot_object(o)) for o in rel]
         self.win.controller.replace_objects(
-            [(obj, old, snapshot_object(obj))], f"AI：修改文本（{obj.name}）")
+            entries, f"AI：修改文本（{obj.name}）")
         self.win.canvas.sync_scene()
-        return {"ok": True, "id": obj.id, "name": obj.name,
-                "bbox": _bbox_to_ai(self._page, self._world_bbox(obj)),
-                "missing": self._missing_of(obj)}
+        out = {
+            "ok": True,
+            "id": obj.id,
+            "name": obj.name,
+            "bbox": _bbox_to_ai(self._page, self._world_bbox(obj)),
+            "missing": self._missing_of(obj),
+            "has_overflow": bool(obj.meta.get("has_overflow")),
+            "overflow_count": len(str(obj.meta.get("overflow_text") or "")),
+        }
+        if new_fid:
+            out["flow_id"] = new_fid
+            out["flow_index"] = int(spec.flow_index)
+        return out
 
     def tool_move_object(self, args: dict) -> dict:
         obj = self._find(args.get("object_id"))
@@ -1023,14 +1393,41 @@ class AiTools:
 
     def tool_remove_object(self, args: dict) -> dict:
         obj = self._find(args.get("object_id"))
-        self.win.controller.remove_object(obj)
+        fid = str(obj.source.data.get("flow_id", "") or "").strip() if obj.source.kind == "text" else ""
+        if fid:
+            stack = self.win.controller.undo_stack
+            stack.beginMacro("AI：删除对象")
+            try:
+                self.win.controller.remove_object(obj)
+                self.win._reflow_affected_flows_in_macro([fid])
+            finally:
+                stack.endMacro()
+            self.win.canvas.sync_scene()
+        else:
+            self.win.controller.remove_object(obj)
         return {"ok": True}
 
     def tool_clear_page(self, args: dict) -> dict:
         objs = list(self._doc.objects)
         if not objs:
             return {"ok": True, "removed": 0}
-        self.win.controller.remove_objects(objs)
+        fids = []
+        for o in objs:
+            if o.source.kind == "text":
+                fid = str(o.source.data.get("flow_id", "") or "").strip()
+                if fid and fid not in fids:
+                    fids.append(fid)
+        if fids:
+            stack = self.win.controller.undo_stack
+            stack.beginMacro("AI：清空页面")
+            try:
+                self.win.controller.remove_objects(objs)
+                self.win._reflow_affected_flows_in_macro(fids)
+            finally:
+                stack.endMacro()
+            self.win.canvas.sync_scene()
+        else:
+            self.win.controller.remove_objects(objs)
         return {"ok": True, "removed": len(objs)}
 
     # ============================================================ 文件
@@ -1070,18 +1467,54 @@ class AiTools:
         return {"ok": True, "path": str(p),
                 "object_count": len(self._doc.objects)}
 
+    def _resolve_rotate_180(self, page_index: int, duplex_mode: str) -> bool:
+        doc = self._doc
+        mode = str(duplex_mode or "follow").strip()
+        if mode == "follow":
+            return doc.should_rotate_page_180(page_index)
+        if mode not in VALID_DUPLEX_MODES:
+            raise ToolError(f"duplex_mode 只能是 follow / {sorted(VALID_DUPLEX_MODES)} 之一")
+        if len(doc.pages) <= 1 or mode == DUPLEX_NONE:
+            return False
+        page_no = page_index + 1
+        if mode == DUPLEX_EVEN:
+            return page_no % 2 == 0
+        if mode == DUPLEX_ODD:
+            return page_no % 2 == 1
+        return False
+
     def tool_export_gcode(self, args: dict) -> dict:
         path = str(args.get("path") or "")
         if not path:
             raise ToolError("path 不能为空（.gcode 文件绝对路径）")
-        if not self._doc.objects:
-            raise ToolError("文档为空，没有可导出的内容")
-        result = self.win._build_gcode()
+        doc = self._doc
+        idx_arg = args.get("page_index")
+        page_index = (
+            doc.current_page_index if idx_arg is None
+            else int(_num(idx_arg, "page_index", lo=0, hi=max(0, doc.page_count - 1)))
+        )
+        target_pg = doc.pages[page_index]
+        if not target_pg.objects:
+            raise ToolError("目标页面为空，没有可导出的内容")
+        optimize = bool(args.get("optimize", True))
+        duplex_mode = str(args.get("duplex_mode") or "follow")
+        rotate_180 = self._resolve_rotate_180(page_index, duplex_mode)
+        self.win.global_perturb.flush()
+        cfg = self.win._machine_config()
+        anchor = self.win._start_anchor()
+        start, offset = anchor if anchor is not None else (None, (0.0, 0.0))
+        from ..machine.gcode_gen import generate_from_document
+        result = generate_from_document(
+            doc, cfg, optimize=optimize, start_point=start, start_offset=offset,
+            rotate_180=rotate_180, page_index=page_index,
+        )
         p = Path(path).expanduser().resolve()
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(result.text(), encoding="utf-8")
         return {
             "ok": True, "path": str(p),
+            "page_index": page_index,
+            "rotated_180": rotate_180,
             "lines": len(result.lines),
             "strokes": result.stroke_count,
             "draw_length_mm": round(result.draw_length, 1),
@@ -1091,24 +1524,102 @@ class AiTools:
                     "点「发送到机器」，发送前建议先用界面预览确认",
         }
 
+    def tool_export_pages_gcode(self, args: dict) -> dict:
+        """将多页文档按页批量导出为独立的 .gcode 文件，支持自定义命名与奇偶双面 180° 旋转。"""
+        out_dir = str(args.get("out_dir") or "").strip()
+        if not out_dir:
+            raise ToolError("out_dir 不能为空（输出文件夹绝对路径）")
+        doc = self._doc
+        pages_arg = args.get("pages")
+        if pages_arg is None:
+            indices = list(range(doc.page_count))
+        elif isinstance(pages_arg, list) and pages_arg:
+            indices = [int(_num(v, "pages[]", lo=0, hi=max(0, doc.page_count - 1))) for v in pages_arg]
+        else:
+            raise ToolError("pages 必须是非空的 0 起始页下标列表")
+
+        prefix = str(args.get("prefix") or "page").strip() or "page"
+        optimize = bool(args.get("optimize", True))
+        duplex_mode = str(args.get("duplex_mode") or "follow")
+        d = Path(out_dir).expanduser().resolve()
+        d.mkdir(parents=True, exist_ok=True)
+        self.win.global_perturb.flush()
+        cfg = self.win._machine_config()
+        anchor = self.win._start_anchor()
+        start, offset = anchor if anchor is not None else (None, (0.0, 0.0))
+        from ..machine.gcode_gen import generate_from_document
+
+        files = []
+        rotated_count = 0
+        for p_idx in indices:
+            if not doc.pages[p_idx].objects:
+                continue
+            rot = self._resolve_rotate_180(p_idx, duplex_mode)
+            if rot:
+                rotated_count += 1
+            res = generate_from_document(
+                doc, cfg, optimize=optimize, start_point=start, start_offset=offset,
+                rotate_180=rot, page_index=p_idx,
+            )
+            fp = d / f"{prefix}_{p_idx + 1:03d}.gcode"
+            fp.write_text(res.text(), encoding="utf-8")
+            files.append({
+                "page_index": p_idx,
+                "page_no": p_idx + 1,
+                "path": str(fp),
+                "strokes": res.stroke_count,
+                "rotated_180": rot,
+                "draw_length_mm": round(res.draw_length, 1),
+            })
+        if not files:
+            raise ToolError("所选页面均为空，没有可导出的内容")
+        return {
+            "ok": True,
+            "out_dir": str(d),
+            "exported_count": len(files),
+            "rotated_count": rotated_count,
+            "files": files,
+        }
+
     def tool_export_pdf(self, args: dict) -> dict:
-        """把当前页面导出为 1:1 物理尺寸的矢量 PDF 文档。"""
+        """把当前页面或指定多页合并导出为 1:1 物理尺寸的矢量 PDF 文档。"""
         path = str(args.get("path") or "").strip()
         if not path:
             raise ToolError("path 不能为空（.pdf 文件绝对路径）")
-        if not self._doc.objects:
-            raise ToolError("文档为空，没有可导出的内容")
+        doc = self._doc
+        pages_arg = args.get("pages")
+        all_pages = bool(args.get("all_pages", False))
+        if pages_arg is not None:
+            if not isinstance(pages_arg, list) or not pages_arg:
+                raise ToolError("pages 必须是非空的 0 起始页下标列表")
+            indices = [int(_num(v, "pages[]", lo=0, hi=max(0, doc.page_count - 1))) for v in pages_arg]
+        elif all_pages:
+            indices = list(range(doc.page_count))
+        else:
+            indices = [doc.current_page_index]
+
         p = Path(path).expanduser().resolve()
         if p.suffix.lower() != ".pdf":
             p = p.with_suffix(".pdf")
         p.parent.mkdir(parents=True, exist_ok=True)
         transparent = bool(args.get("transparent", False))
         self.win.global_perturb.flush()
-        from ..export import save_page_pdf
-        count = save_page_pdf(self._doc, str(p), transparent=transparent)
-        page = self._page
+        if len(indices) == 1:
+            idx0 = indices[0]
+            if not doc.pages[idx0].objects:
+                raise ToolError("目标页面为空，没有可导出的内容")
+            from ..export import save_pages_pdf
+            n_pages, count = save_pages_pdf(doc, str(p), [idx0], transparent=transparent)
+            page = doc.pages[idx0].page
+        else:
+            if not any(doc.pages[i].objects for i in indices):
+                raise ToolError("所选页面均为空，没有可导出的内容")
+            from ..export import save_pages_pdf
+            n_pages, count = save_pages_pdf(doc, str(p), indices, transparent=transparent)
+            page = doc.pages[indices[0]].page
         return {
             "ok": True, "path": str(p), "object_count": count,
+            "page_count": n_pages,
             "width_mm": page.width, "height_mm": page.height,
             "transparent": transparent,
         }

@@ -103,6 +103,7 @@ WriterStudio 写字机排版服务：通过工具直接在用户打开的 Writer
 * TikZ 报错先跑 check_tex：它会指出缺哪个宏包或哪个 texmf 路径没找到
   （隔离 HOME/TEXMFHOME 的常见坑）。
 * 对象 id（形如 obj-0042）在 list_objects 的返回里，update/move/remove 都用它。
+* 长文/笔记本抄写与多页作业：先用 set_page 配好纸张、横线辅助线和多页书写（duplex_rotate_mode），再调 paginate_text 自动折行分页并串联成多页，最后 export_pages_gcode 批量导出每页 G-code（或 export_pdf(all_pages=true)）；逐页精细控制可用 list_pages / add_page / switch_page / remove_page。
 * 生成前确认页数尺寸与用户要求一致（set_page 可改）。
 """
 
@@ -260,15 +261,70 @@ def _build_server(port: int):
     # -------------------------------------------------------------- 查询
     @mcp.tool()
     def get_page_info() -> str:
-        """获取当前页面信息：宽高/边距(mm)、坐标约定、对象数、当前文件路径。"""
+        """获取当前页面信息：宽高/边距(mm)、坐标约定、对象数、总页数与当前页下标、当前文件路径。"""
         return json.dumps(rpc("get_page_info", {}), ensure_ascii=False)
 
     @mcp.tool()
-    def set_page(width: float, height: float, margin: float = 10.0) -> str:
-        """设置页面尺寸与页边距（mm）。例：A4 纵向 width=210, height=297。"""
-        return json.dumps(
-            rpc("set_page", {"width": width, "height": height,
-                             "margin": margin}), ensure_ascii=False)
+    def list_pages() -> str:
+        """列出文档全部页面：总页数、当前页下标、多页书写模式与每页详情。"""
+        return json.dumps(rpc("list_pages", {}), ensure_ascii=False)
+
+    @mcp.tool()
+    def add_page(width: Optional[float] = None, height: Optional[float] = None,
+                 margin: Optional[float] = None, name: str = "",
+                 guide: Optional[dict] = None, index: Optional[int] = None,
+                 switch: bool = True) -> str:
+        """新增一页并可选立即切换过去（省略尺寸/边距/辅助线则沿用当前页）。"""
+        payload: dict = {"name": name, "switch": switch}
+        if width is not None:
+            payload["width"] = width
+        if height is not None:
+            payload["height"] = height
+        if margin is not None:
+            payload["margin"] = margin
+        if guide is not None:
+            payload["guide"] = guide
+        if index is not None:
+            payload["index"] = index
+        return json.dumps(rpc("add_page", payload), ensure_ascii=False)
+
+    @mcp.tool()
+    def switch_page(page_index: int) -> str:
+        """切换当前编辑与操作的目标页面（page_index 从 0 开始）。"""
+        return json.dumps(rpc("switch_page", {"page_index": page_index}),
+                          ensure_ascii=False)
+
+    @mcp.tool()
+    def remove_page(page_index: Optional[int] = None) -> str:
+        """删除指定页（省略则删当前页；至少保留 1 页）。"""
+        return json.dumps(rpc("remove_page", {"page_index": page_index}),
+                          ensure_ascii=False)
+
+    @mcp.tool()
+    def set_page(width: Optional[float] = None, height: Optional[float] = None,
+                 margin: Optional[float] = None,
+                 guide: Optional[dict] = None,
+                 duplex_rotate_mode: Optional[str] = None) -> str:
+        """设置页面尺寸、页边距(mm)、辅助线配置以及多页书写模式（none / even / odd）。
+
+        例：A4 纵向 width=210, height=297；宽高省略时保留当前页尺寸；
+        guide 示例：{"style": "grid", "grid_x": 8, "grid_y": 12} 或
+        {"style": "lines", "line_spacing": 8, "top_margin": 20, "bottom_margin": 15, "left_margin": 10, "right_margin": 10} 或
+        {"style": "double_lines", "line_spacing": 8, "double_gap": 2} 或
+        {"style": "none"}。
+        """
+        payload: dict = {}
+        if width is not None:
+            payload["width"] = width
+        if height is not None:
+            payload["height"] = height
+        if margin is not None:
+            payload["margin"] = margin
+        if guide is not None:
+            payload["guide"] = guide
+        if duplex_rotate_mode is not None:
+            payload["duplex_rotate_mode"] = duplex_rotate_mode
+        return json.dumps(rpc("set_page", payload), ensure_ascii=False)
 
     @mcp.tool()
     def list_fonts(filter: Optional[str] = None,
@@ -308,6 +364,10 @@ def _build_server(port: int):
                  size: float = 10.0, line_spacing: float = 1.4,
                  char_spacing: float = 0.0, align: str = "left",
                  frame_width: float = 0.0,
+                 fixed_line_height: float = 0.0,
+                 frame_height: float = 0.0,
+                 flow_id: Optional[str] = None,
+                 flow_index: int = 0,
                  perturb: Optional[dict] = None,
                  seed: Optional[int] = None,
                  direction: str = "h",
@@ -316,6 +376,9 @@ def _build_server(port: int):
         """添加文本对象（手写字迹）。
 
         text: 内容，\\n 换行；frame_width>0 时按该宽度自动换行(0=不换行)；
+        fixed_line_height>0: 绝对固定行距(mm，覆盖 line_spacing，用于对齐横线)；
+        frame_height>0: 文本框高度上限(mm，超出截断并配合 flow_id 串联接力)；
+        flow_id/flow_index: 多框串联链 ID 及顺位序号（0 为首框）；
         align: left/center/right；size: 字号 mm（正文 5~8、标题 8~14）；
         x/y: 包围盒左上角落点(mm，页面左上原点)，省略则自动错开放置；
         font_names: 字体回退链(第一款中文+一款英文即可混排)，省略用当前默认；
@@ -331,12 +394,71 @@ def _build_server(port: int):
             "text": text, "x": x, "y": y, "font_names": font_names,
             "size": size, "line_spacing": line_spacing,
             "char_spacing": char_spacing, "align": align,
-            "frame_width": frame_width, "perturb": perturb, "seed": seed,
+            "frame_width": frame_width,
+            "fixed_line_height": fixed_line_height,
+            "frame_height": frame_height,
+            "flow_index": flow_index,
+            "perturb": perturb, "seed": seed,
             "direction": direction, "anchor": anchor,
         }
+        if flow_id is not None:
+            payload["flow_id"] = flow_id
         if name is not None:
             payload["name"] = name
         return json.dumps(rpc("add_text", payload), ensure_ascii=False)
+
+    @mcp.tool()
+    def paginate_text(text: str,
+                      font_names: Optional[list[str]] = None,
+                      size: float = 5.0,
+                      line_spacing: float = 1.4,
+                      char_spacing: float = 0.0,
+                      fixed_line_height: Optional[float] = None,
+                      x: Optional[float] = None,
+                      y: Optional[float] = None,
+                      frame_width: Optional[float] = None,
+                      frame_height: Optional[float] = None,
+                      baseline_offset: Optional[float] = None,
+                      align: str = "left",
+                      perturb: Optional[dict] = None,
+                      seed: Optional[int] = None,
+                      mode: str = "replace",
+                      duplex_rotate_mode: Optional[str] = None,
+                      flow_id: Optional[str] = None) -> str:
+        """长文自动分页与多页串联排版（一步生成整套多页手写文档，支持单步撤销）。
+
+        自动读取当前页面尺寸、页边距与辅助横线参数；若当前辅助线为 lines/double_lines，
+        省略 fixed_line_height 时自动取横线行距并自动将首行基线对齐第一条横线。
+        mode: replace（默认，替换全文档）或 append（追加到当前文档末尾）。
+        """
+        payload: dict = {
+            "text": text,
+            "font_names": font_names,
+            "size": size,
+            "line_spacing": line_spacing,
+            "char_spacing": char_spacing,
+            "align": align,
+            "perturb": perturb,
+            "seed": seed,
+            "mode": mode,
+        }
+        if fixed_line_height is not None:
+            payload["fixed_line_height"] = fixed_line_height
+        if x is not None:
+            payload["x"] = x
+        if y is not None:
+            payload["y"] = y
+        if frame_width is not None:
+            payload["frame_width"] = frame_width
+        if frame_height is not None:
+            payload["frame_height"] = frame_height
+        if baseline_offset is not None:
+            payload["baseline_offset"] = baseline_offset
+        if duplex_rotate_mode is not None:
+            payload["duplex_rotate_mode"] = duplex_rotate_mode
+        if flow_id is not None:
+            payload["flow_id"] = flow_id
+        return json.dumps(rpc("paginate_text", payload), ensure_ascii=False)
 
     @mcp.tool()
     def add_markdown(markdown: str, x: Optional[float] = None,
@@ -453,16 +575,28 @@ def _build_server(port: int):
                     char_spacing: Optional[float] = None,
                     align: Optional[str] = None,
                     frame_width: Optional[float] = None,
+                    fixed_line_height: Optional[float] = None,
+                    frame_height: Optional[float] = None,
+                    flow_id: Optional[str] = None,
+                    flow_index: Optional[int] = None,
+                    sync_flow_style: bool = False,
                     perturb: Optional[dict] = None,
                     name: Optional[str] = None) -> str:
-        """修改文本对象内容/字体/字号/对象名等（只给要改的字段），重新排版。
+        """修改文本对象内容/字体/字号/固定行距/框高/串联/对象名等（只给要改的字段），重新排版。
+        sync_flow_style=true 时把新字体/字号/字距/行距同步给同一串联链的所有接力框。
         name 传空字符串 "" 可清除自定义名称并恢复按正文自动生成。
-        返回新的 bbox 与缺字列表。"""
+        返回新的 bbox、缺字列表及溢出/串联状态。"""
         payload = {
             "object_id": object_id, "text": text, "font_names": font_names,
             "size": size, "line_spacing": line_spacing,
             "char_spacing": char_spacing, "align": align,
-            "frame_width": frame_width, "perturb": perturb,
+            "frame_width": frame_width,
+            "fixed_line_height": fixed_line_height,
+            "frame_height": frame_height,
+            "flow_id": flow_id,
+            "flow_index": flow_index,
+            "sync_flow_style": sync_flow_style,
+            "perturb": perturb,
         }
         if name is not None:
             payload["name"] = name
@@ -514,18 +648,45 @@ def _build_server(port: int):
                           ensure_ascii=False)
 
     @mcp.tool()
-    def export_gcode(path: str) -> str:
-        """把当前页面导出为 G-code 文件（.gcode 绝对路径）。实际发送到
-        写字机由用户在软件界面操作。"""
-        return json.dumps(rpc("export_gcode", {"path": path}),
-                          ensure_ascii=False)
+    def export_gcode(path: str,
+                     page_index: Optional[int] = None,
+                     optimize: bool = True,
+                     duplex_mode: str = "follow") -> str:
+        """把当前页面（或指定 page_index 页）导出为 G-code 文件（.gcode 绝对路径）。
+        duplex_mode: follow（跟随多页书写设置）/ none / even / odd。"""
+        payload: dict = {"path": path, "optimize": optimize, "duplex_mode": duplex_mode}
+        if page_index is not None:
+            payload["page_index"] = page_index
+        return json.dumps(rpc("export_gcode", payload), ensure_ascii=False)
 
     @mcp.tool()
-    def export_pdf(path: str, transparent: bool = False) -> str:
-        """把当前页面导出为 1:1 物理尺寸的矢量 PDF 文档（.pdf 绝对路径）。"""
-        return json.dumps(rpc("export_pdf", {
-            "path": path, "transparent": transparent,
-        }), ensure_ascii=False)
+    def export_pages_gcode(out_dir: str,
+                           prefix: str = "page",
+                           pages: Optional[list[int]] = None,
+                           optimize: bool = True,
+                           duplex_mode: str = "follow") -> str:
+        """将全部或指定页面逐页批量导出为 {prefix}_001.gcode ... 到输出目录。"""
+        payload: dict = {
+            "out_dir": out_dir,
+            "prefix": prefix,
+            "optimize": optimize,
+            "duplex_mode": duplex_mode,
+        }
+        if pages is not None:
+            payload["pages"] = pages
+        return json.dumps(rpc("export_pages_gcode", payload), ensure_ascii=False)
+
+    @mcp.tool()
+    def export_pdf(path: str, transparent: bool = False,
+                   all_pages: bool = False,
+                   pages: Optional[list[int]] = None) -> str:
+        """导出 1:1 物理尺寸的矢量 PDF 文档（all_pages=true 或传 pages 列表可合并多页）。"""
+        payload: dict = {
+            "path": path, "transparent": transparent, "all_pages": all_pages,
+        }
+        if pages is not None:
+            payload["pages"] = pages
+        return json.dumps(rpc("export_pdf", payload), ensure_ascii=False)
 
     @mcp.tool()
     def export_dxf(path: str) -> str:
@@ -709,14 +870,18 @@ def _build_server(port: int):
                      font_names: Optional[list[str]] = None,
                      line_spacing: float = 1.4, char_spacing: float = 0.0,
                      align: str = "left", frame_width: float = 0.0,
+                     fixed_line_height: float = 0.0,
+                     frame_height: float = 0.0,
                      direction: str = "h") -> str:
         """干跑测量：只算尺寸，不往文档里加东西（比先 add 再 remove 省事，
-        也不弄脏撤销历史）。返回 width_mm/height_mm/行数与缺字列表——
-        排版前先用它确认「放得下吗、该放哪儿」。"""
+        也不弄脏撤销历史）。传 frame_height>0 时还会返回 has_overflow / overflow_index /
+        overflow_text，方便直接判断一页能放多少字与分页切分。"""
         return json.dumps(rpc("measure_text", {
             "text": text, "size": size, "font_names": font_names,
             "line_spacing": line_spacing, "char_spacing": char_spacing,
             "align": align, "frame_width": frame_width,
+            "fixed_line_height": fixed_line_height,
+            "frame_height": frame_height,
             "direction": direction,
         }), ensure_ascii=False)
 

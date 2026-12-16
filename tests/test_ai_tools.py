@@ -753,3 +753,113 @@ def test_rescan_fonts_hot_reload_and_regenerate(tools, win, tmp_path):
     finally:
         fm.user_dir = orig_user_dir
         win.font_panel._rescan()
+
+
+def test_ai_multipage_paginate_and_batch_export(tools, win, tmp_path):
+    # 1. 多页基础操作：list_pages / add_page / switch_page / remove_page
+    lp0 = tools.call("list_pages", {})
+    assert lp0["page_count"] == 1
+    assert lp0["current_page_index"] == 0
+
+    ap = tools.call("add_page", {"name": "附页", "width": 148.0, "height": 210.0})
+    assert ap["ok"] is True
+    assert ap["page_count"] == 2
+    assert ap["current_page_index"] == 1
+
+    sp = tools.call("switch_page", {"page_index": 0})
+    assert sp["ok"] is True
+    assert sp["current_page_index"] == 0
+
+    rp = tools.call("remove_page", {"page_index": 1})
+    assert rp["ok"] is True
+    assert rp["page_count"] == 1
+
+    # 单页不能再删除
+    with pytest.raises(ToolError):
+        tools.call("remove_page", {})
+
+    # 2. set_page 支持设置辅助线与多页书写模式
+    sp_res = tools.call("set_page", {
+        "width": 148.0,
+        "height": 210.0,
+        "margin": 12.0,
+        "duplex_rotate_mode": "even",
+        "guide": {
+            "style": "lines",
+            "line_spacing": 8.0,
+            "top_margin": 18.0,
+            "bottom_margin": 14.0,
+            "left_margin": 10.0,
+            "right_margin": 10.0,
+        },
+    })
+    assert sp_res["duplex_rotate_mode"] == "even"
+    assert sp_res["guide"]["style"] == "lines"
+
+    # 3. measure_text 支持 fixed_line_height 与 frame_height 并返回溢出切片
+    long_txt = "\n".join(f"Line {i:02d} hello world" for i in range(1, 45))
+    mt = tools.call("measure_text", {
+        "text": long_txt,
+        "size": 4.8,
+        "frame_width": 120.0,
+        "fixed_line_height": 8.0,
+        "frame_height": 24.0,
+    })
+    assert mt["has_overflow"] is True
+    assert mt["overflow_index"] > 0
+    assert mt["overflow_count"] > 0
+    assert mt["overflow_text"]
+
+    # 4. paginate_text 自动结合横线辅助线分多页生成串联文档
+    pg = tools.call("paginate_text", {
+        "text": long_txt,
+        "size": 4.8,
+    })
+    assert pg["ok"] is True
+    assert pg["page_count"] >= 2
+    assert pg["added_pages"] == pg["page_count"]
+    assert pg["duplex_rotate_mode"] == "even"
+    first_oid = pg["pages"][0]["object_id"]
+
+    # update_text 支持 sync_flow_style=True 同步全链字号
+    up = tools.call("update_text", {
+        "object_id": first_oid,
+        "size": 5.2,
+        "sync_flow_style": True,
+    })
+    assert up["ok"] is True
+    assert win.controller.doc.pages[1].objects[0].source.data["size"] == pytest.approx(5.2)
+
+    # 5. export_gcode 支持 page_index / duplex_mode；export_pages_gcode 批量导出多页 G-code
+    out_g2 = tmp_path / "p2.gcode"
+    eg = tools.call("export_gcode", {"path": str(out_g2), "page_index": 1, "duplex_mode": "follow"})
+    assert eg["ok"] is True
+    assert eg["rotated_180"] is True
+    assert out_g2.exists()
+
+    batch_dir = tmp_path / "batch_gcode"
+    bg = tools.call("export_pages_gcode", {"out_dir": str(batch_dir), "prefix": "note"})
+    assert bg["ok"] is True
+    assert bg["exported_count"] == pg["page_count"]
+    assert bg["rotated_count"] >= 1
+    assert (batch_dir / "note_001.gcode").exists()
+    assert (batch_dir / "note_002.gcode").exists()
+
+    # 6. export_pdf 支持 all_pages=True 导出合并多页矢量 PDF
+    pdf_all = tmp_path / "all_pages.pdf"
+    ep = tools.call("export_pdf", {"path": str(pdf_all), "all_pages": True})
+    assert ep["ok"] is True
+    assert ep["page_count"] == pg["page_count"]
+    assert f"/Count {pg['page_count']}".encode("ascii") in pdf_all.read_bytes()
+
+    # 7. remove_page / remove_object 删除末尾接力页/框后，前一页应立刻恢复 has_overflow=True
+    last_idx = pg["page_count"] - 1
+    tools.call("remove_page", {"page_index": last_idx})
+    prev_tail = win.controller.doc.pages[last_idx - 1].objects[0]
+    assert prev_tail.meta.get("has_overflow") is True
+
+    win.controller.undo()
+    tools.call("switch_page", {"page_index": last_idx})
+    last_obj_id = win.controller.doc.pages[last_idx].objects[0].id
+    tools.call("remove_object", {"object_id": last_obj_id})
+    assert win.controller.doc.pages[last_idx - 1].objects[0].meta.get("has_overflow") is True
