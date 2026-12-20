@@ -27,10 +27,13 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import QGraphicsScene, QGraphicsView
 
 from ..core.document import (
+    DEFAULT_GUIDE_LINE_WIDTH,
     GUIDE_DOUBLE_LINES,
+    GUIDE_GRID,
     GUIDE_LINES,
     GUIDE_NONE,
     default_guide,
+    normalize_guide_color,
     normalized_guide,
 )
 from .controller import DocumentController
@@ -50,11 +53,29 @@ def _bg_color() -> QColor:
     return QColor(semantic_color("canvas_bg"))
 COLOR_PAPER = QColor(255, 255, 255)
 COLOR_PAGE_BORDER = QColor(70, 70, 78)
-COLOR_GRID_MINOR = QColor(0, 0, 0, 16)
-COLOR_GRID_MAJOR = QColor(0, 0, 0, 40)
+COLOR_GRID_MINOR = QColor(0, 0, 0, 32)
+COLOR_GRID_MAJOR = QColor(0, 0, 0, 72)
 COLOR_GUIDE = QColor(0, 150, 170, 150)
-COLOR_GUIDE_LINE = QColor(65, 125, 195, 115)
-COLOR_GUIDE_SUBLINE = QColor(65, 125, 195, 65)
+COLOR_GUIDE_LINE = QColor(65, 125, 195, 155)
+COLOR_GUIDE_SUBLINE = QColor(65, 125, 195, 95)
+
+
+def _resolve_guide_colors(style: str, color_hex: str) -> tuple[QColor, QColor]:
+    """按辅助线样式与自定义颜色返回 (主/次线条颜色) 对。
+
+    * 网格模式返回 (次网格色, 5 格主网格色)；
+    * 横线/双横线模式返回 (主横线色, 副横线色)。
+    """
+    norm = normalize_guide_color(color_hex)
+    if not norm:
+        if style == GUIDE_GRID:
+            return COLOR_GRID_MINOR, COLOR_GRID_MAJOR
+        return COLOR_GUIDE_LINE, COLOR_GUIDE_SUBLINE
+    base = QColor(norm)
+    r, g, b = base.red(), base.green(), base.blue()
+    if style == GUIDE_GRID:
+        return QColor(r, g, b, 120), QColor(r, g, b, 210)
+    return QColor(r, g, b, 210), QColor(r, g, b, 130)
 COLOR_ORIGIN = QColor(30, 90, 220)     # 机械原点圆圈
 COLOR_AXIS_X = QColor(214, 48, 49)     # X 轴（红）
 COLOR_AXIS_Y = QColor(0, 153, 68)      # Y 轴（绿）
@@ -258,9 +279,11 @@ class CanvasView(QGraphicsView):
         page = self.controller.doc.page
         pad = 40.0
         self.setSceneRect(QRectF(-pad, -pad, page.width + 2 * pad, page.height + 2 * pad))
-        # 页面几何（尺寸/边距）变了 → 画进背景缓存的纸框/参考线已过期。
-        # setSceneRect 相同值时 Qt 不会失效缓存，边距单独改必须这里兜底。
-        key = (page.width, page.height, page.margin)
+        # 页面几何（尺寸/边距）或辅助线配置变了 → 画进背景缓存的纸框/辅助线已过期。
+        # setSceneRect 相同值时 Qt 不会失效缓存，边距或辅助线单独改必须这里兜底。
+        guide_cfg = normalized_guide(page.guide) or default_guide()
+        guide_key = tuple(sorted(guide_cfg.items()))
+        key = (page.width, page.height, page.margin, guide_key)
         if key != self._bg_page_key:
             self._bg_page_key = key
             self.resetCachedContent()
@@ -402,6 +425,8 @@ class CanvasView(QGraphicsView):
             return
 
         # 默认与自定义横纵向网格
+        line_w = max(0.5, min(6.0, float(g.get("line_width", DEFAULT_GUIDE_LINE_WIDTH))))
+        minor_col, major_col = _resolve_guide_colors(GUIDE_GRID, str(g.get("color", "") or ""))
         step_x = max(1.0, float(g.get("grid_x", 10.0) or 10.0))
         step_y = max(1.0, float(g.get("grid_y", 10.0) or 10.0))
         while page.width / step_x > 160.0:
@@ -409,12 +434,12 @@ class CanvasView(QGraphicsView):
         while page.height / step_y > 160.0:
             step_y *= 2.0
 
-        minor = QPen(COLOR_GRID_MINOR)
+        minor = QPen(minor_col)
         minor.setCosmetic(True)
-        minor.setWidthF(1.0)
-        major = QPen(COLOR_GRID_MAJOR)
+        minor.setWidthF(line_w)
+        major = QPen(major_col)
         major.setCosmetic(True)
-        major.setWidthF(1.0)
+        major.setWidthF(min(line_w * 1.25, line_w + 0.6))
 
         minor_path = QPainterPath()
         major_path = QPainterPath()
@@ -475,17 +500,21 @@ class CanvasView(QGraphicsView):
                 sub_path.lineTo(x1, y_sub)
             k += 1
 
+        line_w = max(0.5, min(6.0, float(g.get("line_width", DEFAULT_GUIDE_LINE_WIDTH))))
+        style = GUIDE_DOUBLE_LINES if double else GUIDE_LINES
+        main_col, sub_col = _resolve_guide_colors(style, str(g.get("color", "") or ""))
+
         if not sub_path.isEmpty():
-            sp = QPen(COLOR_GUIDE_SUBLINE)
+            sp = QPen(sub_col)
             sp.setCosmetic(True)
-            sp.setWidthF(1.0)
+            sp.setWidthF(max(0.6, line_w * 0.75))
             sp.setStyle(Qt.DotLine)
             painter.setPen(sp)
             painter.drawPath(sub_path)
         if not main_path.isEmpty():
-            mp = QPen(COLOR_GUIDE_LINE)
+            mp = QPen(main_col)
             mp.setCosmetic(True)
-            mp.setWidthF(1.1)
+            mp.setWidthF(line_w)
             painter.setPen(mp)
             painter.drawPath(main_path)
 

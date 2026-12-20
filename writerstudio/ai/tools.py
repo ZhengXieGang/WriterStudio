@@ -506,7 +506,7 @@ class AiTools:
         margin = _num(m, "margin", lo=0, hi=min(w, h) / 2) if m is not None else min(cur.margin, min(w, h) / 2)
         if "guide" in args and args["guide"] is not None:
             if not isinstance(args["guide"], dict):
-                raise ToolError("guide 必须是字典（含 style / grid_x / grid_y / line_spacing 等）")
+                raise ToolError("guide 必须是字典（含 style / grid_x / grid_y / line_spacing / line_width / color 等）")
             guide = normalized_guide(args["guide"])
         else:
             guide = dict(cur.guide) if isinstance(cur.guide, dict) else None
@@ -592,7 +592,7 @@ class AiTools:
         margin = _num(m, "margin", lo=0, hi=min(w, h) / 2) if m is not None else p.margin
         if "guide" in args and args["guide"] is not None:
             if not isinstance(args["guide"], dict):
-                raise ToolError("guide 必须是字典（含 style / grid_x / grid_y / line_spacing 等）")
+                raise ToolError("guide 必须是字典（含 style / grid_x / grid_y / line_spacing / line_width / color 等）")
             guide = normalized_guide(args["guide"])
         else:
             guide = dict(p.guide) if isinstance(p.guide, dict) else None
@@ -647,8 +647,16 @@ class AiTools:
             if needle and needle not in e.name.lower() \
                     and needle not in (e.display_name or "").lower():
                 continue
-            fonts.append({"name": e.name, "kind": e.kind,
-                          "display_name": e.display_name})
+            try:
+                count = e.hint_glyph_count()
+            except Exception:
+                count = -1
+            fonts.append({
+                "name": e.name,
+                "kind": e.kind,
+                "display_name": e.display_name,
+                "glyph_count": count if count >= 0 else None,
+            })
         out = {"fonts": fonts, "total": total, "matched": len(fonts),
                "kinds": sorted({e.kind for e in entries}),
                "note": "font_names 是按优先级排列的回退链；一款中文字体"
@@ -700,8 +708,16 @@ class AiTools:
             if needle and needle not in e.name.lower() \
                     and needle not in (e.display_name or "").lower():
                 continue
-            fonts.append({"name": e.name, "kind": e.kind,
-                          "display_name": e.display_name})
+            try:
+                count = e.hint_glyph_count()
+            except Exception:
+                count = -1
+            fonts.append({
+                "name": e.name,
+                "kind": e.kind,
+                "display_name": e.display_name,
+                "glyph_count": count if count >= 0 else None,
+            })
 
         out: dict[str, Any] = {
             "ok": True,

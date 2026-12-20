@@ -60,7 +60,16 @@ def test_list_fonts_names_valid(tools, win):
     r = tools.call("list_fonts", {})
     names = [f["name"] for f in r["fonts"]]
     assert names
-    assert set(names) <= {e.name for e in win.font_manager.visible_entries()}
+    visible = {e.name: e for e in win.font_manager.visible_entries()}
+    assert set(names) <= set(visible)
+    has_positive = False
+    for f in r["fonts"]:
+        assert "glyph_count" in f
+        expected = visible[f["name"]].hint_glyph_count()
+        assert f["glyph_count"] == (expected if expected >= 0 else None)
+        if isinstance(f["glyph_count"], int) and f["glyph_count"] > 0:
+            has_positive = True
+    assert has_positive
 
 
 # --------------------------------------------------------------- 文本

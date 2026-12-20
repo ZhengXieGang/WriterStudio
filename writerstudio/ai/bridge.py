@@ -311,7 +311,8 @@ def _build_server(port: int):
         guide 示例：{"style": "grid", "grid_x": 8, "grid_y": 12} 或
         {"style": "lines", "line_spacing": 8, "top_margin": 20, "bottom_margin": 15, "left_margin": 10, "right_margin": 10} 或
         {"style": "double_lines", "line_spacing": 8, "double_gap": 2} 或
-        {"style": "none"}。
+        {"style": "none"}；
+        可选附加 "line_width"（线宽 px，0.5~6.0）与 "color"（"#rrggbb"，空为默认）。
         """
         payload: dict = {}
         if width is not None:
@@ -331,6 +332,7 @@ def _build_server(port: int):
                    kind: Optional[str] = None) -> str:
         """列出可用的手写字体（用户字迹）。font_names 参数需要这里的 name。
 
+        每条记录附带轻量获取的 glyph_count（字形总数，不可得时为 null）。
         filter: 按名称子串过滤（用户可能装着上百款字体，全量返回很占上下文）；
         kind: 按类型过滤（如 hershey / stroke-json / truetype / gfont / gcode）。
         """
@@ -874,7 +876,8 @@ def _build_server(port: int):
                      frame_height: float = 0.0,
                      direction: str = "h") -> str:
         """干跑测量：只算尺寸，不往文档里加东西（比先 add 再 remove 省事，
-        也不弄脏撤销历史）。传 frame_height>0 时还会返回 has_overflow / overflow_index /
+        也不弄脏撤销历史）。存在当前字体链画不出的字符时，会直接返回 missing
+        缺失字清单；传 frame_height>0 时还会返回 has_overflow / overflow_index /
         overflow_text，方便直接判断一页能放多少字与分页切分。"""
         return json.dumps(rpc("measure_text", {
             "text": text, "size": size, "font_names": font_names,

@@ -12,8 +12,10 @@ from __future__ import annotations
 from typing import Optional
 
 from PySide6.QtCore import Qt
+from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QCheckBox,
+    QColorDialog,
     QComboBox,
     QDialog,
     QDialogButtonBox,
@@ -33,6 +35,7 @@ from PySide6.QtWidgets import (
 
 from ..i18n import tr, trf
 from ..core.document import (
+    DEFAULT_GUIDE_LINE_WIDTH,
     DUPLEX_EVEN,
     DUPLEX_NONE,
     DUPLEX_ODD,
@@ -42,6 +45,7 @@ from ..core.document import (
     GUIDE_NONE,
     PageSpec,
     default_guide,
+    normalize_guide_color,
     normalized_guide,
 )
 from ..page_presets import PagePreset, PagePresetStore
@@ -330,6 +334,30 @@ class PageSetupDialog(QDialog):
         lr_lay.addWidget(self.line_right_spin, 1)
         self._guide_form.addRow(tr("左右留白"), self._lr_margins_row_widget)
 
+        # 辅助线粗细与颜色（仅画布显示）
+        self._appearance_row_widget = QWidget()
+        app_lay = QHBoxLayout(self._appearance_row_widget)
+        app_lay.setContentsMargins(0, 0, 0, 0)
+        app_lay.setSpacing(6)
+        self.guide_width_spin = spin(
+            0.5, 6.0,
+            float(g.get("line_width", DEFAULT_GUIDE_LINE_WIDTH)),
+            suffix=" px", step=0.2, decimals=1,
+        )
+        self._guide_color: str = normalize_guide_color(g.get("color", ""))
+        self.guide_color_btn = QPushButton()
+        self.guide_color_btn.setToolTip(tr("选择辅助线颜色"))
+        self.guide_color_btn.clicked.connect(self._pick_guide_color)
+        self.guide_color_reset_btn = QPushButton(tr("重置"))
+        self.guide_color_reset_btn.clicked.connect(lambda: self.set_guide_color(""))
+        app_lay.addWidget(_sub_lbl(tr("粗细")))
+        app_lay.addWidget(self.guide_width_spin, 1)
+        app_lay.addWidget(_sub_lbl(tr("颜色")))
+        app_lay.addWidget(self.guide_color_btn, 1)
+        app_lay.addWidget(self.guide_color_reset_btn)
+        self._guide_form.addRow(tr("线条"), self._appearance_row_widget)
+        self._update_guide_color_button()
+
         # 对齐上下两组表单的标签列宽度，以及成对输入控件的内嵌标签宽度
         form_labels: list[QLabel] = []
         for frm in (form, self._guide_form):
@@ -435,6 +463,37 @@ class PageSetupDialog(QDialog):
         self.info.setText(
             trf('{v0:.1f} × {v1:.1f} mm   （{v2:.2f} × {v3:.2f} 英寸）', v0=w, v1=h, v2=w / 25.4, v3=h / 25.4))
 
+    def _guide_preview_hex(self) -> str:
+        """返回当前辅助线色块预览使用的颜色（未自定义时按样式取默认色）。"""
+        if self._guide_color:
+            return self._guide_color
+        style = str(self.guide_style_combo.currentData() or GUIDE_GRID)
+        return "#7a7a7a" if style == GUIDE_GRID else "#417dc3"
+
+    def _update_guide_color_button(self) -> None:
+        """刷新辅助线颜色按钮色块图标、文案及重置按钮可用状态。"""
+        pm = QPixmap(14, 14)
+        pm.fill(Qt.transparent)
+        p = QPainter(pm)
+        p.fillRect(1, 1, 12, 12, QColor(self._guide_preview_hex()))
+        p.setPen(QColor(128, 128, 128, 180))
+        p.drawRect(0, 0, 13, 13)
+        p.end()
+        self.guide_color_btn.setIcon(QIcon(pm))
+        self.guide_color_btn.setText(self._guide_color if self._guide_color else tr("默认"))
+        self.guide_color_reset_btn.setEnabled(bool(self._guide_color))
+
+    def set_guide_color(self, color: str) -> None:
+        """设置自定义辅助线颜色（空串表示恢复样式默认色）。"""
+        self._guide_color = normalize_guide_color(color)
+        self._update_guide_color_button()
+
+    def _pick_guide_color(self) -> None:
+        initial = QColor(self._guide_preview_hex())
+        col = QColorDialog.getColor(initial, self, tr("选择辅助线颜色"))
+        if col.isValid():
+            self.set_guide_color(col.name())
+
     def _sync_guide_rows(self) -> None:
         style = str(self.guide_style_combo.currentData() or GUIDE_GRID)
         is_grid = (style == GUIDE_GRID)
@@ -445,6 +504,7 @@ class PageSetupDialog(QDialog):
             (self._lines_row_widget, is_lines),
             (self._margins_row_widget, is_lines),
             (self._lr_margins_row_widget, is_lines),
+            (self._appearance_row_widget, style != GUIDE_NONE),
         )
         # 先隐藏再显示，避免切换中途两套控件同时撑高布局
         for widget, vis in rows:
@@ -455,6 +515,7 @@ class PageSetupDialog(QDialog):
         for widget, vis in rows:
             if vis:
                 self._guide_form.setRowVisible(widget, True)
+        self._update_guide_color_button()
         self._guide_form.invalidate()
         self._guide_form.activate()
         self._guide_box.updateGeometry()
@@ -555,4 +616,6 @@ class PageSetupDialog(QDialog):
             "right_margin": self.line_right_spin.value(),
             "double_gap": self.double_gap_spin.value(),
             "baseline_offset": float((self._page.guide or {}).get("baseline_offset", 0.0)),
+            "line_width": self.guide_width_spin.value(),
+            "color": self._guide_color,
         })

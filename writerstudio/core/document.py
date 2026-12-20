@@ -34,6 +34,22 @@ GUIDE_LINES = "lines"
 GUIDE_DOUBLE_LINES = "double_lines"
 GUIDE_NONE = "none"
 VALID_GUIDE_STYLES = (GUIDE_GRID, GUIDE_LINES, GUIDE_DOUBLE_LINES, GUIDE_NONE)
+DEFAULT_GUIDE_LINE_WIDTH = 1.2
+
+
+def normalize_guide_color(raw: Any) -> str:
+    """规范化辅助线十六进制颜色（空串表示使用默认色，支持 #RGB / #RRGGBB）。"""
+    if raw is None:
+        return ""
+    s = str(raw).strip().lower()
+    if not s or not s.startswith("#"):
+        return ""
+    hex_part = s[1:]
+    if len(hex_part) == 3 and all(c in "0123456789abcdef" for c in hex_part):
+        hex_part = "".join(c * 2 for c in hex_part)
+    if len(hex_part) == 6 and all(c in "0123456789abcdef" for c in hex_part):
+        return f"#{hex_part}"
+    return ""
 
 
 def default_guide() -> dict[str, Any]:
@@ -49,6 +65,8 @@ def default_guide() -> dict[str, Any]:
         "left_margin": 10.0,
         "right_margin": 10.0,
         "baseline_offset": 0.0,
+        "line_width": DEFAULT_GUIDE_LINE_WIDTH,
+        "color": "",
     }
 
 
@@ -85,6 +103,8 @@ def normalized_guide(raw: Any) -> Optional[dict[str, Any]]:
         "left_margin": _clamp_float(raw, "left_margin", 10.0, 0.0, 200.0),
         "right_margin": _clamp_float(raw, "right_margin", 10.0, 0.0, 200.0),
         "baseline_offset": _clamp_float(raw, "baseline_offset", 0.0, -20.0, 20.0),
+        "line_width": _clamp_float(raw, "line_width", DEFAULT_GUIDE_LINE_WIDTH, 0.5, 6.0),
+        "color": normalize_guide_color(raw.get("color", "")),
     }
 
 
@@ -97,6 +117,8 @@ def is_default_guide(guide: Optional[dict[str, Any]]) -> bool:
         g["style"] == GUIDE_GRID
         and abs(g["grid_x"] - 10.0) < 1e-6
         and abs(g["grid_y"] - 10.0) < 1e-6
+        and abs(g["line_width"] - DEFAULT_GUIDE_LINE_WIDTH) < 1e-6
+        and g["color"] == ""
     )
 
 _id_counter = itertools.count(1)

@@ -59,6 +59,7 @@ class FontEntry:
     display_name: str = ""
     _loaded: Optional[FontFamily] = field(default=None, repr=False)
     _error: Optional[str] = field(default=None, repr=False)
+    _glyph_count: Optional[int] = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         if not self.display_name:
@@ -78,21 +79,29 @@ class FontEntry:
         return self._error
 
     def hint_glyph_count(self) -> int:
-        """字形数的**轻量**获取（不建字形对象）；拿不到时返回 -1。
+        """字形数的**轻量**获取（不建字形对象，结果按条目缓存）；拿不到时返回 -1。
 
         字体列表只需要「多少个字」：gfont 读 ZIP 目录、stroke-json 扫键、
         TrueType 读 cmap，都只碰元数据。全量解析一款 8 MB 的中文库要 1 秒
         和上百兆内存，靠它就能免掉——启动时不再逐款预热整个字库。
         Hershey/gcode 库本身很小（几十 KB），直接解析。
         """
+        if self._glyph_count is not None:
+            return self._glyph_count
+        if self._loaded is not None:
+            self._glyph_count = self._loaded.coverage()
+            return self._glyph_count
         if self.kind == KIND_GFONT:
-            return count_gfont_glyphs(self.path)
-        if self.kind == KIND_STROKE_JSON:
-            return count_stroke_json_glyphs(self.path)
-        if self.kind == KIND_TRUETYPE:
-            return count_truetype_glyphs(self.path)
-        fam = self.try_load()
-        return -1 if fam is None else fam.coverage()
+            count = count_gfont_glyphs(self.path)
+        elif self.kind == KIND_STROKE_JSON:
+            count = count_stroke_json_glyphs(self.path)
+        elif self.kind == KIND_TRUETYPE:
+            count = count_truetype_glyphs(self.path)
+        else:
+            fam = self.try_load()
+            count = -1 if fam is None else fam.coverage()
+        self._glyph_count = count
+        return count
 
     def load(self) -> FontFamily:
         """解析并缓存字体；失败时抛出异常并记录。"""
@@ -109,6 +118,7 @@ class FontEntry:
             # 而 entry.error 仍报错
             self._error = None
             self._loaded = fam
+            self._glyph_count = fam.coverage()
             return fam
         except Exception as exc:  # 记录失败原因，便于界面上报
             self._error = str(exc)

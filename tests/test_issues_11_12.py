@@ -29,6 +29,7 @@ from PySide6.QtGui import QImage, QPainter  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from writerstudio.core.document import (  # noqa: E402
+    DEFAULT_GUIDE_LINE_WIDTH,
     DUPLEX_EVEN,
     DUPLEX_NONE,
     DUPLEX_ODD,
@@ -39,7 +40,9 @@ from writerstudio.core.document import (  # noqa: E402
     Document,
     PageData,
     PageSpec,
+    is_default_guide,
     make_static_object,
+    normalized_guide,
 )
 from writerstudio.ai.tools import AiTools  # noqa: E402
 from writerstudio.core.strokes import Stroke  # noqa: E402
@@ -1032,5 +1035,131 @@ def test_blast_radius_flow_clone_delete_and_reload_undo(qapp, tmp_path: Path):
         apply_flow_text_edit(win.controller.doc, p1_o, "Line 5 edited\nLine 6", win.font_manager)
         assert "Line 5 edited" in str(p0_o.source.data["text"])
         assert str(p0_o.source.data["text"]).count("Line 1") == 1
+    finally:
+        win.close()
+
+
+def test_guide_line_width_and_color_issue_15(qapp, tmp_path: Path):
+    # 1. 数据规范化与默认判断（仅改粗细或颜色也必须判定为非默认，避免存盘丢失）
+    g_short = normalized_guide({"style": GUIDE_GRID, "line_width": 9.9, "color": "#F0a"})
+    assert g_short["line_width"] == pytest.approx(6.0)
+    assert g_short["color"] == "#ff00aa"
+    assert not is_default_guide(g_short)
+
+    g_low = normalized_guide({"style": GUIDE_GRID, "line_width": 0.1, "color": "not-a-color"})
+    assert g_low["line_width"] == pytest.approx(0.5)
+    assert g_low["color"] == ""
+    assert not is_default_guide(g_low)
+
+    assert is_default_guide({"style": GUIDE_GRID, "grid_x": 10.0, "grid_y": 10.0})
+    assert not is_default_guide({"style": GUIDE_GRID, "grid_x": 10.0, "grid_y": 10.0, "color": "#224466"})
+    assert not is_default_guide({
+        "style": GUIDE_GRID, "grid_x": 10.0, "grid_y": 10.0,
+        "line_width": DEFAULT_GUIDE_LINE_WIDTH + 0.8,
+    })
+
+    # 仅修改颜色的默认网格也必须通过 .wsproj 持久化往返
+    pfile = tmp_path / "guide_style.wsproj"
+    doc = Document(page=PageSpec(148.0, 210.0, 12.0, guide={
+        "style": GUIDE_GRID, "grid_x": 10.0, "grid_y": 10.0,
+        "line_width": 2.4, "color": "#1155aa",
+    }))
+    save_project(pfile, ProjectData(document=doc))
+    loaded = load_project(pfile)
+    lg = loaded.document.page.guide
+    assert lg is not None
+    assert lg["line_width"] == pytest.approx(2.4)
+    assert lg["color"] == "#1155aa"
+
+    # 2. PageSetupDialog 读写粗细与颜色、重置按钮、切至「无」自动隐藏
+    dlg = PageSetupDialog(doc.page, PagePresetStore())
+    try:
+        assert not dlg._appearance_row_widget.isHidden()
+        assert dlg.guide_width_spin.value() == pytest.approx(2.4)
+        assert dlg.guide_color_btn.text() == "#1155aa"
+        assert dlg.guide_color_reset_btn.isEnabled()
+
+        dlg.guide_width_spin.setValue(3.2)
+        dlg.set_guide_color("#CC3300")
+        rg = dlg.result_guide()
+        assert rg["line_width"] == pytest.approx(3.2)
+        assert rg["color"] == "#cc3300"
+
+        dlg.guide_color_reset_btn.click()
+        assert dlg.result_guide()["color"] == ""
+        assert not dlg.guide_color_reset_btn.isEnabled()
+
+        dlg.guide_style_combo.setCurrentIndex(dlg.guide_style_combo.findData(GUIDE_NONE))
+        assert dlg._appearance_row_widget.isHidden()
+    finally:
+        dlg.close()
+
+    # 3. 画布离屏绘制验证：自定义颜色生效、线宽加粗生效、仅改 guide 时缓存键更新
+    win = MainWindow(settings=Settings(backend=_MemoryBackend()))
+    win.confirm_on_close = False
+    try:
+        win.controller.set_document(Document(page=PageSpec(100.0, 100.0, 0.0, guide={
+            "style": GUIDE_LINES, "line_spacing": 20.0,
+            "top_margin": 50.0, "bottom_margin": 40.0,
+            "left_margin": 0.0, "right_margin": 0.0,
+            "line_width": 1.0, "color": "#ff0000",
+        })))
+        key_thin = win.canvas._bg_page_key
+        img_thin = QImage(100, 100, QImage.Format_ARGB32)
+        p = QPainter(img_thin)
+        win.canvas.drawBackground(p, QRectF(0, 0, 100, 100))
+        p.end()
+        col = img_thin.pixelColor(50, 50)
+        assert col.red() > col.blue() + 100 and col.red() > col.green() + 100
+        non_white_thin = sum(
+            1 for y in range(44, 57)
+            if img_thin.pixelColor(50, y).rgb() != 0xFFFFFFFF
+        )
+
+        # 仅改线宽与颜色（尺寸/边距完全不变）-> 背景缓存键必须更新
+        old_page = win.controller.doc.page.clone()
+        new_page = PageSpec(100.0, 100.0, 0.0, guide={
+            "style": GUIDE_LINES, "line_spacing": 20.0,
+            "top_margin": 50.0, "bottom_margin": 40.0,
+            "left_margin": 0.0, "right_margin": 0.0,
+            "line_width": 4.0, "color": "#ff0000",
+        })
+        win.controller.set_page(old_page, new_page)
+        assert win.canvas._bg_page_key != key_thin
+        img_thick = QImage(100, 100, QImage.Format_ARGB32)
+        p = QPainter(img_thick)
+        win.canvas.drawBackground(p, QRectF(0, 0, 100, 100))
+        p.end()
+        non_white_thick = sum(
+            1 for y in range(44, 57)
+            if img_thick.pixelColor(50, y).rgb() != 0xFFFFFFFF
+        )
+        assert non_white_thick > non_white_thin
+
+        # 网格自定义颜色验证（x=20 为垂直网格线）
+        win.controller.set_document(Document(page=PageSpec(100.0, 100.0, 0.0, guide={
+            "style": GUIDE_GRID, "grid_x": 20.0, "grid_y": 20.0,
+            "line_width": 2.0, "color": "#ff0000",
+        })))
+        img_grid = QImage(100, 100, QImage.Format_ARGB32)
+        p = QPainter(img_grid)
+        win.canvas.drawBackground(p, QRectF(0, 0, 100, 100))
+        p.end()
+        gcol = img_grid.pixelColor(20, 50)
+        assert gcol.red() > gcol.blue() + 50 and gcol.red() > gcol.green() + 50
+
+        # 4. AI 工具往返验证
+        tools = AiTools(win)
+        res = tools.tool_set_page({
+            "guide": {
+                "style": GUIDE_GRID, "grid_x": 10.0, "grid_y": 10.0,
+                "line_width": 2.6, "color": "#0088cc",
+            }
+        })
+        assert res["guide"]["line_width"] == pytest.approx(2.6)
+        assert res["guide"]["color"] == "#0088cc"
+        info = tools.tool_get_page_info({})
+        assert info["guide"]["line_width"] == pytest.approx(2.6)
+        assert info["guide"]["color"] == "#0088cc"
     finally:
         win.close()

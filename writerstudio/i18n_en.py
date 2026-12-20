@@ -1197,4 +1197,9 @@ TRANSLATIONS: dict[str, str] = {
     '指定字符字体': 'Per-character font',
     '字符': 'Chars',
     '输入字符，如 ±×÷': 'Enter chars, e.g. ±×÷',
+    '线条': 'Line',
+    '粗细': 'Width',
+    '颜色': 'Color',
+    '默认': 'Default',
+    '选择辅助线颜色': 'Choose Guide Color',
 }
