@@ -35,6 +35,8 @@ Optional TeX toolchain (`xelatex` + `pdftocairo`).
 * **Markdown and tables.** Renders headings, lists, and tables with hand-drawn table rules and offset cell text.
 * **LaTeX and TikZ.** Formulas render with built-in `mathtext` without TeX. Full documents use a built-in subset engine without TeX and switch to `xelatex` plus `pdftocairo` when installed. TikZ requires TeX and can reflow node labels with your font chain.
 * **SVG, PDF, and DXF import.** Interactive preview with optional hand-drawn jitter. PDF extracts vectors or reflows text into handwriting fonts, and DXF supports layer filtering, block expansion, and unit scaling.
+* **Multi-page layout.** Supports multi-page documents, fixed line height, and linked fixed-height text boxes across pages or columns with synced styling, page-range batch export, and 180° odd/even duplex G-code rotation.
+* **Custom canvas guides.** Offers grid, single-ruled, and double-ruled guides with adjustable spacing, margins, line width, and color for on-screen alignment only (never exported).
 
 ### Editing and layout
 * Stroke editing tools: move/transform/bend/re-perturb/delete individual strokes
@@ -85,15 +87,15 @@ WriterStudio embeds a local TCP service on `127.0.0.1` using default port `8765`
 You can also set the port with the `WRITERSTUDIO_MCP_PORT` environment variable.
 
 <details>
-<summary><b>Available tools (27)</b></summary>
+<summary><b>Available tools (39)</b></summary>
 
 | Category | Tools | Summary |
 |----------|-------|---------|
-| Page and fonts | `get_page_info`, `set_page`, `list_fonts`, `rescan_fonts`, `list_objects` | Read or update page dimensions, filter fonts by name or type, hot-reload font directories with optional reflow, and list objects |
-| Content creation | `add_text`, `add_markdown`, `add_tikz`, `add_equation` | Add handwritten text, Markdown tables and paragraphs, TikZ diagrams, and math formulas with `anchor` alignment |
+| Page and fonts | `get_page_info`, `list_pages`, `add_page`, `switch_page`, `remove_page`, `set_page`, `list_fonts`, `rescan_fonts`, `list_objects` | Read or update page size/guides and multi-page layout, filter fonts with glyph counts, hot-reload font directories, and list objects |
+| Content creation | `add_text`, `paginate_text`, `add_markdown`, `add_tikz`, `add_equation`, `add_pdf`, `add_dxf` | Add handwritten text, auto-paginated long text, Markdown tables and paragraphs, TikZ diagrams, math formulas, PDF, and DXF with `anchor` alignment |
 | Object editing | `update_text`, `move_object`, `transform_object`, `remove_object`, `clear_page` | Update text content or style, move, scale, rotate, remove objects, or clear the page |
 | Reference layers | `list_references`, `add_reference_image`, `update_reference`, `remove_reference` | Manage non-printing underlay images for form alignment |
-| Calibration, checks, and output | `measure_text`, `check_layout`, `check_tex`, `render_preview`, `pen_test`, `set_start_origin`, `open_project`, `save_project`, `export_gcode` | Measure text without editing the page, detect bounds and overlap errors, check the TeX toolchain, render previews, run serial pen calibration, open or save projects, and export G-code |
+| Calibration, checks, and output | `measure_text`, `check_layout`, `check_tex`, `render_preview`, `pen_test`, `set_start_origin`, `get_machine_settings`, `set_machine_settings`, `open_project`, `save_project`, `export_gcode`, `export_pages_gcode`, `export_pdf`, `export_dxf` | Measure text and missing glyphs without editing the page, detect bounds/overlap errors, check TeX, render previews, run pen tests/origin calibration and machine settings, manage projects, and export G-code/PDF/DXF |
 
 Notes:
 
@@ -113,7 +115,7 @@ Common errors and fixes:
 * Port used by another program: the socket connects but sends no valid protocol response within 3 seconds. Change the port in **AI Service Settings…** and update the MCP configuration to match.
 * Request timed out: the operation may have finished inside WriterStudio. Call `list_objects` to inspect the page before retrying so you do not duplicate objects.
 
-Run the offline self-check to verify MCP dependencies and confirm that all 27 tools register:
+Run the offline self-check to verify MCP dependencies and confirm that all 39 tools register:
 
 ```bash
 python -m writerstudio.ai.bridge --self-check

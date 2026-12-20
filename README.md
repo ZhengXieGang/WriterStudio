@@ -36,6 +36,8 @@ GRBL 写字机上位机软件。文字、表格、LaTeX公式、TikZ、SVG矢量
 * **Markdown 表格。** 支持标题、列表与表格，表格线带手绘起伏，单元格文字跟随行线对齐。
 * **LaTeX 与 TikZ。** 公式用内置 `mathtext` 免 TeX 渲染，完整文档无 TeX 时走内置子集排版，装有 `xelatex` 和 `pdftocairo` 时自动忠实编译。TikZ 需外部 TeX，节点文字可用软件字体重排。
 * **SVG、PDF 与 DXF 导入。** 支持导入预览与手绘抖动。PDF 可提取矢量或重排文字，DXF 支持图层过滤、块展开与单位换算。
+* **多页排版。** 支持多页文档、固定行距与定高文本框跨页续写（也可同页分栏），整链样式联动；支持按页范围批量导出及双面奇偶页 180° 旋转 G-code。
+* **自定义辅助线。** 画布支持网格、单横线与双横线样式，可调间距、四向留白、线宽与颜色，仅作排版参考不参与导出。
 
 ### 编辑与排版
 * 笔画编辑工具：单笔画移动/变换/弯折/重扰动/删除
@@ -87,15 +89,15 @@ WriterStudio 内嵌一个仅监听 `127.0.0.1` 的本地 TCP 服务，默认端�
 也可以通过环境变量 `WRITERSTUDIO_MCP_PORT` 指定端口。
 
 <details>
-<summary><b>可用工具列表（27 个）</b></summary>
+<summary><b>可用工具列表（39 个）</b></summary>
 
 | 类别 | 工具名 | 说明 |
 |------|--------|------|
-| 页面与字库 | `get_page_info`, `set_page`, `list_fonts`, `rescan_fonts`, `list_objects` | 读取或修改页面尺寸，按名称或类型过滤字体，热重载外部字库并可选重排对象，列出当前页对象 |
-| 内容添加 | `add_text`, `add_markdown`, `add_tikz`, `add_equation` | 添加手写文本、Markdown 表格与段落、TikZ 图形和数学公式，支持 `anchor` 对齐格线 |
+| 页面与字库 | `get_page_info`, `list_pages`, `add_page`, `switch_page`, `remove_page`, `set_page`, `list_fonts`, `rescan_fonts`, `list_objects` | 读写页面尺寸/辅助线与多页管理，按名称或类型过滤字体并返回字形数，热重载外部字库，列出当前页对象 |
+| 内容添加 | `add_text`, `paginate_text`, `add_markdown`, `add_tikz`, `add_equation`, `add_pdf`, `add_dxf` | 添加手写文本、长文自动分页、Markdown 表格与段落、TikZ 图形、数学公式、PDF 和 DXF，支持 `anchor` 对齐格线 |
 | 对象编辑 | `update_text`, `move_object`, `transform_object`, `remove_object`, `clear_page` | 修改文本内容与样式，移动、缩放、旋转、删除对象或清空当前页 |
 | 参考底图 | `list_references`, `add_reference_image`, `update_reference`, `remove_reference` | 管理不参与输出的参考图层，用于表单套打对齐 |
-| 标定、检查与输出 | `measure_text`, `check_layout`, `check_tex`, `render_preview`, `pen_test`, `set_start_origin`, `open_project`, `save_project`, `export_gcode` | 无副作用测量文本尺寸，检查越界与重叠，检测 TeX 环境，渲染预览图，执行串口落笔测试与起点校准，读写项目并导出 G-code |
+| 标定、检查与输出 | `measure_text`, `check_layout`, `check_tex`, `render_preview`, `pen_test`, `set_start_origin`, `get_machine_settings`, `set_machine_settings`, `open_project`, `save_project`, `export_gcode`, `export_pages_gcode`, `export_pdf`, `export_dxf` | 无副作用测量文本尺寸与缺字，检查越界与重叠，检测 TeX 环境，渲染预览图，串口落笔测试/起点校准与机器参数读写，读写项目并导出 G-code/PDF/DXF |
 
 补充说明：
 
@@ -115,7 +117,7 @@ WriterStudio 内嵌一个仅监听 `127.0.0.1` 的本地 TCP 服务，默认端�
 * 提示端口被其他程序占用：3 秒内连上但无协议应答，说明该端口被其他进程占用。在 **AI 服务设置…** 更换端口，并同步更新 MCP 配置。
 * 提示回话超时：调用可能已在软件内执行完成。先调用 `list_objects` 核对当前文档，不要盲目重试以免重复添加内容。
 
-源码或打包环境下可运行离线自检，验证 MCP 依赖与 27 个工具注册状态：
+源码或打包环境下可运行离线自检，验证 MCP 依赖与 39 个工具注册状态：
 
 ```bash
 python -m writerstudio.ai.bridge --self-check
