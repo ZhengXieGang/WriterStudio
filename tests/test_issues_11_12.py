@@ -1163,3 +1163,147 @@ def test_guide_line_width_and_color_issue_15(qapp, tmp_path: Path):
         assert info["guide"]["color"] == "#0088cc"
     finally:
         win.close()
+
+
+def test_duplex_rotate_180_with_start_point_issue_17(qapp):
+    """Issue #17：双面奇数页 180° 旋转配合非空 start_point 导出与预览不再抛 TypeError。"""
+    import re
+    from writerstudio.machine.config import GCodeConfig
+    from writerstudio.machine.gcode_gen import generate_from_document
+    from writerstudio.machine.start_point import MODE_REGISTERED, StartPoint
+    from writerstudio.ui.main_window import MainWindow
+    from writerstudio.settings import Settings, _MemoryBackend
+
+    stroke_obj = make_static_object(
+        [Stroke([(10.0, 20.0), (30.0, 20.0)])],
+        name="s1",
+    )
+    doc = Document(
+        pages=[
+            PageData(page=PageSpec(121.0, 168.0, 0.0), objects=[stroke_obj]),
+            PageData(page=PageSpec(121.0, 168.0, 0.0), objects=[make_static_object([Stroke([(5.0, 5.0), (15.0, 5.0)])], name="s2")]),
+        ],
+        current_page_index=0,
+        duplex_rotate_mode=DUPLEX_ODD,
+    )
+    cfg = GCodeConfig(swap_xy=False, invert_x=False, invert_y=False)
+    # 旋转 180° 后 (10,20)->(111,148), (30,20)->(91,148)，start_point=(10,20)->(111,148)
+    res = generate_from_document(doc, cfg, start_point=(10.0, 20.0), rotate_180=True, page_index=0)
+    g_coords = [
+        (float(m.group(1)), float(m.group(2)))
+        for ln in res.lines
+        if (m := re.match(r"^G[01]\s+X([+-]?\d+(?:\.\d+)?)\s+Y([+-]?\d+(?:\.\d+)?)", ln))
+    ]
+    assert g_coords
+    assert g_coords[0] == pytest.approx((111.0, 20.0), abs=1e-2)
+    assert all(90.0 <= x <= 112.0 and 19.0 <= y <= 21.0 for x, y in g_coords)
+
+    # 验证 MainWindow._build_gcode 配合注册起点同样不报错且输出对齐
+    win = MainWindow(settings=Settings(backend=_MemoryBackend()))
+    win.confirm_on_close = False
+    try:
+        win.controller.set_document(doc)
+        win.machine_panel.start_point = StartPoint(
+            mode=MODE_REGISTERED, point=(-50.0, 10.0), pen_marker=(0.0, 0.0)
+        )
+        res_ui = win._build_gcode(optimize=True)
+        assert len(res_ui.lines) > 5
+    finally:
+        win.close()
+
+
+def test_rotate_page_preserves_and_rotates_guide_issue_18(qapp, tmp_path):
+    """Issue #18：旋转页面方向后保留并同步旋转辅助线，撤销可还原且像素方向正确。"""
+    from writerstudio.core.document import ROTATE_180, ROTATE_CCW, ROTATE_CW, rotated_guide
+    from writerstudio.project import ProjectData, load_project, save_project
+    from writerstudio.ui.main_window import MainWindow
+    from writerstudio.ui.page_dialog import PageSetupDialog
+    from writerstudio.page_presets import PagePresetStore
+    from writerstudio.settings import Settings, _MemoryBackend
+
+    # 1. 纯模型旋转逻辑：四次 CW 归零、CCW/180 角度正确、默认对称网格保持 None
+    assert rotated_guide(None, ROTATE_CW) is None
+    assert rotated_guide({"style": GUIDE_GRID, "grid_x": 10.0, "grid_y": 10.0}, ROTATE_CW) is None
+    g_none = rotated_guide({"style": GUIDE_NONE}, ROTATE_CW)
+    assert g_none is not None and g_none["style"] == GUIDE_NONE and g_none["rotation"] == 0
+
+    g0 = {
+        "style": GUIDE_LINES, "line_spacing": 8.4,
+        "top_margin": 5.0, "bottom_margin": 80.0,
+        "left_margin": 0.0, "right_margin": 0.0,
+        "line_width": 2.0, "color": "#ff0000",
+    }
+    p = PageSpec(100.0, 120.0, 0.0, guide=g0)
+    p1 = p.rotated(ROTATE_CW)
+    assert (p1.width, p1.height) == (120.0, 100.0)
+    assert p1.guide["rotation"] == 90
+    assert p1.guide["color"] == "#ff0000" and p1.guide["line_width"] == pytest.approx(2.0)
+    p2 = p1.rotated(ROTATE_180)
+    assert p2.guide["rotation"] == 270
+    p3 = p2.rotated(ROTATE_CCW)
+    assert p3.guide["rotation"] == 180
+    p4 = p3.rotated(ROTATE_180)
+    assert p4.guide["rotation"] == 0 and (p4.width, p4.height) == (100.0, 120.0)
+
+    # 2. .wsproj 持久化往返（仅旋转角非零的默认网格也不能丢）
+    proj_file = tmp_path / "rotated_guide.wsproj"
+    save_project(proj_file, ProjectData(document=Document(page=p1)))
+    loaded = load_project(proj_file)
+    assert loaded.document.page.guide["rotation"] == 90
+    assert loaded.document.page.guide["style"] == GUIDE_LINES
+
+    # 3. MainWindow 旋转、撤销、对话框联动与离屏像素方向校验
+    win = MainWindow(settings=Settings(backend=_MemoryBackend()))
+    win.confirm_on_close = False
+    try:
+        win.controller.set_document(Document(page=PageSpec(100.0, 100.0, 0.0, guide={
+            "style": GUIDE_LINES, "line_spacing": 10.0,
+            "top_margin": 5.0, "bottom_margin": 75.0,
+            "left_margin": 0.0, "right_margin": 0.0,
+            "line_width": 2.0, "color": "#ff0000",
+        })))
+
+        def _count_red(img: QImage, x0: int, x1: int, y0: int, y1: int) -> int:
+            cnt = 0
+            for y in range(y0, y1):
+                for x in range(x0, x1):
+                    c = img.pixelColor(x, y)
+                    if c.red() > c.blue() + 60 and c.red() > c.green() + 60:
+                        cnt += 1
+            return cnt
+
+        # 0°：横线集中在页面上半部 (y 属于 [50, 100))
+        img0 = QImage(100, 100, QImage.Format_ARGB32)
+        pa = QPainter(img0)
+        win.canvas.drawBackground(pa, QRectF(0, 0, 100, 100))
+        pa.end()
+        assert _count_red(img0, 0, 100, 50, 100) > 200
+        assert _count_red(img0, 0, 100, 0, 50) == 0
+
+        # 顺时针 90°：线条随页面转到右半部 (x 属于 [50, 100))
+        win._rotate_page(ROTATE_CW)
+        assert win.controller.doc.page.guide["rotation"] == 90
+        img90 = QImage(100, 100, QImage.Format_ARGB32)
+        pa = QPainter(img90)
+        win.canvas.drawBackground(pa, QRectF(0, 0, 100, 100))
+        pa.end()
+        assert _count_red(img90, 50, 100, 0, 100) > 200
+        assert _count_red(img90, 0, 50, 0, 100) == 0
+
+        # 撤销应完整还原 0° 辅助线
+        win.controller.undo_stack.undo()
+        assert (win.controller.doc.page.guide or {}).get("rotation", 0) == 0
+        assert win.controller.doc.page.guide["style"] == GUIDE_LINES
+        assert win.controller.doc.page.guide["color"] == "#ff0000"
+
+        # PageSetupDialog 内点击旋转应保留新角度，切换样式时归零
+        dlg = PageSetupDialog(win.controller.doc.page, PagePresetStore(), on_rotate=win._rotate_page)
+        try:
+            dlg._rotate(ROTATE_CW)
+            assert dlg.result_guide()["rotation"] == 90
+            dlg.guide_style_combo.setCurrentIndex(dlg.guide_style_combo.findData(GUIDE_DOUBLE_LINES))
+            assert dlg.result_guide()["rotation"] == 0
+        finally:
+            dlg.close()
+    finally:
+        win.close()

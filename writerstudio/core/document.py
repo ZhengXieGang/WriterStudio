@@ -67,7 +67,17 @@ def default_guide() -> dict[str, Any]:
         "baseline_offset": 0.0,
         "line_width": DEFAULT_GUIDE_LINE_WIDTH,
         "color": "",
+        "rotation": 0,
     }
+
+
+def _normalize_guide_rotation(raw: Any) -> int:
+    """规范化辅助线顺时针旋转角度（仅允许 0 / 90 / 180 / 270）。"""
+    try:
+        angle = int(round(float(raw))) % 360
+    except (TypeError, ValueError):
+        return 0
+    return angle if angle in (0, 90, 180, 270) else 0
 
 
 def _clamp_float(raw: dict[str, Any], key: str, default: float, lo: float, hi: float) -> float:
@@ -105,6 +115,7 @@ def normalized_guide(raw: Any) -> Optional[dict[str, Any]]:
         "baseline_offset": _clamp_float(raw, "baseline_offset", 0.0, -20.0, 20.0),
         "line_width": _clamp_float(raw, "line_width", DEFAULT_GUIDE_LINE_WIDTH, 0.5, 6.0),
         "color": normalize_guide_color(raw.get("color", "")),
+        "rotation": _normalize_guide_rotation(raw.get("rotation", 0)),
     }
 
 
@@ -119,7 +130,30 @@ def is_default_guide(guide: Optional[dict[str, Any]]) -> bool:
         and abs(g["grid_y"] - 10.0) < 1e-6
         and abs(g["line_width"] - DEFAULT_GUIDE_LINE_WIDTH) < 1e-6
         and g["color"] == ""
+        and g["rotation"] == 0
     )
+
+
+def rotated_guide(guide: Optional[dict[str, Any]], direction: str) -> Optional[dict[str, Any]]:
+    """按纸张旋转方向同步旋转辅助线配置，保留样式、粗细与颜色。"""
+    if direction == ROTATE_CW:
+        delta = 90
+    elif direction == ROTATE_CCW:
+        delta = 270
+    elif direction == ROTATE_180:
+        delta = 180
+    else:
+        raise ValueError(f"未知旋转方向：{direction}")
+    if guide is None or is_default_guide(guide):
+        return None
+    g = normalized_guide(guide)
+    if g is None:
+        return None
+    if g["style"] == GUIDE_NONE:
+        g["rotation"] = 0
+        return g
+    g["rotation"] = (int(g.get("rotation", 0)) + delta) % 360
+    return g
 
 _id_counter = itertools.count(1)
 
@@ -267,11 +301,11 @@ class PageSpec:
         return BBox(m, m, self.width - m, self.height - m)
 
     def rotated(self, direction: str) -> PageSpec:
-        """返回旋转后的页面尺寸（90° 会交换宽高，180° 不变）。"""
+        """返回旋转后的页面尺寸与同步旋转的辅助线（90° 会交换宽高，180° 不变）。"""
         _, w, h = page_rotation(direction, self.width, self.height)
         return PageSpec(
             w, h, self.margin, self.preset_name,
-            dict(self.guide) if isinstance(self.guide, dict) else None,
+            rotated_guide(self.guide, direction),
         )
 
 

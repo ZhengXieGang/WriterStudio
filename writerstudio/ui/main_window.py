@@ -3139,8 +3139,8 @@ class MainWindow(QMainWindow):
             self.controller.edit_reference(
                 r, tr("旋转纸张"), {"transform": rot @ r.transform})
         self.controller.set_page(
-            PageSpec(page.width, page.height, page.margin, page.preset_name),
-            PageSpec(new_w, new_h, page.margin, page.preset_name),
+            page.clone(),
+            page.rotated(direction),
             trf('旋转纸张（{v0}）', v0=label))
         self.controller.undo_stack.endMacro()
 

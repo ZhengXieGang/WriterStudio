@@ -358,7 +358,7 @@ def generate_from_document(doc: Document, config: Optional[GCodeConfig] = None,
         xf, _, _ = page_rotation(ROTATE_180, pg.page.width, pg.page.height)
         strokes = [s.transformed(xf) for s in strokes]
         if start_point is not None:
-            start_point = xf.apply(start_point[0], start_point[1])
+            start_point = xf.apply(start_point)
 
     cfg = config.clone() if config is not None else GCodeConfig()
     if cfg.page_size is None:

@@ -32,9 +32,13 @@ from ..core.document import (
     GUIDE_GRID,
     GUIDE_LINES,
     GUIDE_NONE,
+    ROTATE_180,
+    ROTATE_CCW,
+    ROTATE_CW,
     default_guide,
     normalize_guide_color,
     normalized_guide,
+    page_rotation,
 )
 from .controller import DocumentController
 from .items import (
@@ -415,58 +419,82 @@ class CanvasView(QGraphicsView):
         painter.drawRect(page_rect)
 
     def _draw_page_guide(self, painter: QPainter, page) -> None:
-        """按页面辅助线样式绘制网格、横线或双横线（仅画布可见，不进导出）。"""
+        """按页面辅助线样式与旋转角度绘制网格、横线或双横线（仅画布可见，不进导出）。"""
         g = normalized_guide(getattr(page, "guide", None)) or default_guide()
         style = g["style"]
         if style == GUIDE_NONE:
             return
-        if style in (GUIDE_LINES, GUIDE_DOUBLE_LINES):
-            self._draw_ruled_lines(painter, page, g, double=(style == GUIDE_DOUBLE_LINES))
-            return
+        rot = int(g.get("rotation", 0) or 0) % 360
+        if rot == 90:
+            src_w, src_h = page.height, page.width
+            xf, _, _ = page_rotation(ROTATE_CW, src_w, src_h)
+        elif rot == 180:
+            src_w, src_h = page.width, page.height
+            xf, _, _ = page_rotation(ROTATE_180, src_w, src_h)
+        elif rot == 270:
+            src_w, src_h = page.height, page.width
+            xf, _, _ = page_rotation(ROTATE_CCW, src_w, src_h)
+        else:
+            src_w, src_h = page.width, page.height
+            xf = None
 
-        # 默认与自定义横纵向网格
-        line_w = max(0.5, min(6.0, float(g.get("line_width", DEFAULT_GUIDE_LINE_WIDTH))))
-        minor_col, major_col = _resolve_guide_colors(GUIDE_GRID, str(g.get("color", "") or ""))
-        step_x = max(1.0, float(g.get("grid_x", 10.0) or 10.0))
-        step_y = max(1.0, float(g.get("grid_y", 10.0) or 10.0))
-        while page.width / step_x > 160.0:
-            step_x *= 2.0
-        while page.height / step_y > 160.0:
-            step_y *= 2.0
+        if xf is not None:
+            painter.save()
+            painter.setTransform(
+                QTransform(xf.a, xf.b, xf.c, xf.d, xf.e, xf.f), combine=True)
+        try:
+            if style in (GUIDE_LINES, GUIDE_DOUBLE_LINES):
+                self._draw_ruled_lines(
+                    painter, src_w, src_h, g, double=(style == GUIDE_DOUBLE_LINES))
+                return
 
-        minor = QPen(minor_col)
-        minor.setCosmetic(True)
-        minor.setWidthF(line_w)
-        major = QPen(major_col)
-        major.setCosmetic(True)
-        major.setWidthF(min(line_w * 1.25, line_w + 0.6))
+            # 默认与自定义横纵向网格
+            line_w = max(0.5, min(6.0, float(g.get("line_width", DEFAULT_GUIDE_LINE_WIDTH))))
+            minor_col, major_col = _resolve_guide_colors(GUIDE_GRID, str(g.get("color", "") or ""))
+            step_x = max(1.0, float(g.get("grid_x", 10.0) or 10.0))
+            step_y = max(1.0, float(g.get("grid_y", 10.0) or 10.0))
+            while src_w / step_x > 160.0:
+                step_x *= 2.0
+            while src_h / step_y > 160.0:
+                step_y *= 2.0
 
-        minor_path = QPainterPath()
-        major_path = QPainterPath()
+            minor = QPen(minor_col)
+            minor.setCosmetic(True)
+            minor.setWidthF(line_w)
+            major = QPen(major_col)
+            major.setCosmetic(True)
+            major.setWidthF(min(line_w * 1.25, line_w + 0.6))
 
-        ix = 0
-        while ix * step_x <= page.width + 1e-6:
-            x = ix * step_x
-            path = major_path if (ix % 5 == 0) else minor_path
-            path.moveTo(x, 0.0)
-            path.lineTo(x, page.height)
-            ix += 1
+            minor_path = QPainterPath()
+            major_path = QPainterPath()
 
-        iy = 0
-        while iy * step_y <= page.height + 1e-6:
-            y = iy * step_y
-            path = major_path if (iy % 5 == 0) else minor_path
-            path.moveTo(0.0, y)
-            path.lineTo(page.width, y)
-            iy += 1
+            ix = 0
+            while ix * step_x <= src_w + 1e-6:
+                x = ix * step_x
+                path = major_path if (ix % 5 == 0) else minor_path
+                path.moveTo(x, 0.0)
+                path.lineTo(x, src_h)
+                ix += 1
 
-        painter.setPen(minor)
-        painter.drawPath(minor_path)
-        painter.setPen(major)
-        painter.drawPath(major_path)
+            iy = 0
+            while iy * step_y <= src_h + 1e-6:
+                y = iy * step_y
+                path = major_path if (iy % 5 == 0) else minor_path
+                path.moveTo(0.0, y)
+                path.lineTo(src_w, y)
+                iy += 1
 
-    def _draw_ruled_lines(self, painter: QPainter, page, g: dict, *, double: bool) -> None:
-        """按四向留白在纸张区域内绘制水平横线或双横线（不受页边距虚线框限制，Y 向上）。"""
+            painter.setPen(minor)
+            painter.drawPath(minor_path)
+            painter.setPen(major)
+            painter.drawPath(major_path)
+        finally:
+            if xf is not None:
+                painter.restore()
+
+    def _draw_ruled_lines(self, painter: QPainter, page_w: float, page_h: float,
+                          g: dict, *, double: bool) -> None:
+        """按四向留白在源纸张坐标系内绘制水平横线或双横线（不受页边距虚线框限制，Y 向上）。"""
         spacing = max(2.0, float(g.get("line_spacing", 8.0) or 8.0))
         top_m = max(0.0, float(g.get("top_margin", 20.0) if g.get("top_margin") is not None else 20.0))
         bot_m = max(0.0, float(g.get("bottom_margin", 15.0) if g.get("bottom_margin") is not None else 15.0))
@@ -474,14 +502,14 @@ class CanvasView(QGraphicsView):
         right_m = max(0.0, float(g.get("right_margin", 10.0) if g.get("right_margin") is not None else 10.0))
         double_gap = max(0.5, float(g.get("double_gap", 2.0) or 2.0))
 
-        x0 = max(0.0, min(left_m, page.width))
-        x1 = max(0.0, min(page.width - right_m, page.width))
+        x0 = max(0.0, min(left_m, page_w))
+        x1 = max(0.0, min(page_w - right_m, page_w))
         if x1 <= x0 + 1e-6:
             return
 
         main_path = QPainterPath()
         sub_path = QPainterPath()
-        y_head = page.height - top_m
+        y_head = page_h - top_m
         y_min = bot_m - 1e-6
 
         if y_head >= y_min:

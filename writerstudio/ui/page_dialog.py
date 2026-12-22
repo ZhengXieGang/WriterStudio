@@ -261,6 +261,7 @@ class PageSetupDialog(QDialog):
 
         # ---- 辅助线设置分组 ----
         g = normalized_guide(page.guide) or default_guide()
+        self._guide_rotation: int = int(g.get("rotation", 0) or 0)
         guide_box = QGroupBox(tr("辅助线"))
         guide_box.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Maximum)
         self._guide_box = guide_box
@@ -377,7 +378,7 @@ class PageSetupDialog(QDialog):
             for w in sub_labels:
                 w.setMinimumWidth(sub_max_w)
 
-        self.guide_style_combo.currentIndexChanged.connect(lambda _i: self._sync_guide_rows())
+        self.guide_style_combo.currentIndexChanged.connect(self._on_guide_style_changed)
         root.addWidget(guide_box)
 
         btns = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
@@ -494,6 +495,11 @@ class PageSetupDialog(QDialog):
         if col.isValid():
             self.set_guide_color(col.name())
 
+    def _on_guide_style_changed(self, _index: int) -> None:
+        # 用户主动切换辅助线样式时复位旋转角，避免切到新样式仍沿用旧方向
+        self._guide_rotation = 0
+        self._sync_guide_rows()
+
     def _sync_guide_rows(self) -> None:
         style = str(self.guide_style_combo.currentData() or GUIDE_GRID)
         is_grid = (style == GUIDE_GRID)
@@ -530,8 +536,9 @@ class PageSetupDialog(QDialog):
         if self._on_rotate is None:
             return
         self._on_rotate(direction)
-        # 旋转后页面尺寸已变，刷新控件
+        # 旋转后页面尺寸与辅助线方向已变，刷新控件与缓存旋转角
         page = self._page
+        self._guide_rotation = int((normalized_guide(page.guide) or default_guide()).get("rotation", 0) or 0)
         self.width_spin.blockSignals(True)
         self.height_spin.blockSignals(True)
         self.width_spin.setValue(page.width)
@@ -618,4 +625,5 @@ class PageSetupDialog(QDialog):
             "baseline_offset": float((self._page.guide or {}).get("baseline_offset", 0.0)),
             "line_width": self.guide_width_spin.value(),
             "color": self._guide_color,
+            "rotation": self._guide_rotation,
         })
