@@ -323,29 +323,46 @@ def _can_break_before(prev: Optional[str], ch: str) -> bool:
 
 
 def _split_wrapped(cand: list[tuple[CharPlacement, float]], raw: str,
-                   line_text0: int, wrap_w: float) -> list[list[int]]:
+                   line_text0: int, wrap_w: float,
+                   char_spacing: float = 0.0) -> list[list[int]]:
     """把一行的候选字符（下标 + 行内 x）按宽度分成若干行。
 
-    贪心断行：越界的字符若之前存在合适断点则回退到断点，否则从它
-    之前硬断；单个字符比整行还宽时允许独占超宽一行。
-    返回每个「视觉行」的候选下标列表。
+    贪心断行：先登记当前字符之前的可断点，再判定当前字符是否越界——
+    这样越界时若当前字符前本身可断，会精确停在上一个放得下的字符后，
+    不会多回退一字造成右侧大块留白；单个字符比整行还宽时允许独占一行。
     """
+    trailing_cs = char_spacing if char_spacing > 0 else 0.0
+
+    def _breakable(idx: int) -> bool:
+        pl_cur = cand[idx][0]
+        t = pl_cur.text_index
+        if t <= line_text0:
+            return False
+        return _can_break_before(raw[t - 1 - line_text0], pl_cur.char)
+
     groups: list[list[int]] = []
     start = 0           # 当前视觉行首个候选下标
     last_break: Optional[int] = None    # 最近的可断位置（在该候选前断）
     for i, (pl, xi) in enumerate(cand):
-        while i > start and xi + pl.advance - cand[start][1] > wrap_w:
+        if i > start and _breakable(i):
+            last_break = i
+        # 行尾空白不占视觉行宽且不落行首，不应触发提前断行把前一个放得下的字挤到下一行
+        if pl.char in " \t":
+            continue
+        while (i > start
+               and (xi + pl.advance - trailing_cs - cand[start][1]) > wrap_w + 1e-6):
             bp = last_break if (last_break is not None
                                 and last_break > start) else i
             if bp <= start:
                 break       # 当前字符独占一行也放不下：允许超宽，防止死循环
             groups.append(list(range(start, bp)))
             start = bp
+            # 切行后重建 (start, i] 内的最近可断点，避免连续拆行时丢失中间断点
             last_break = None
-        t = pl.text_index
-        if t > line_text0:
-            if _can_break_before(raw[t - 1 - line_text0], pl.char):
-                last_break = i
+            for k in range(i, start, -1):
+                if _breakable(k):
+                    last_break = k
+                    break
     groups.append(list(range(start, len(cand))))
     return groups
 
@@ -524,7 +541,8 @@ def _layout_horizontal(text: str,
             x += adv
 
         # -- 第二遍：按文本框宽度分组（自动换行），逐行落基线与对齐 --
-        groups = _split_wrapped(cand, raw, text_pos, wrap_w) \
+        groups = _split_wrapped(cand, raw, text_pos, wrap_w,
+                                char_spacing=style.char_spacing) \
             if wrap_w > 0 and cand else [list(range(len(cand)))]
         for idxs in groups:
             if max_h > 0 and row_index > 0 and (row_span + row_index * lh) > max_h + 1e-6:
