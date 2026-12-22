@@ -14,17 +14,19 @@
 from __future__ import annotations
 
 import math
+import os
 import re
 import threading
 import time
 from collections import deque
 from dataclasses import dataclass
 from enum import Enum
+from pathlib import Path
 from typing import Any, Callable, Optional, Protocol
 
 from ..i18n import tr, trf
 from . import grbl
-from .checkpoint import JobCheckpoint
+from .checkpoint import JobCheckpoint, default_checkpoint_path
 from .config import (
     GCodeConfig,
     PEN_CUSTOM,
@@ -37,12 +39,41 @@ from .config import (
 from .profile import MachineProfile, motion_time
 
 RX_BUFFER_SIZE = 128          # GRBL 默认接收缓冲字节数
-STATUS_POLL_INTERVAL = 0.2    # 状态轮询间隔（秒）
-ACTIVE_STATUS_POLL_INTERVAL = 0.10  # 运行中/暂停排空期的高频轮询间隔（秒）
+STATUS_POLL_INTERVAL = 0.2    # 状态轮询间隔（秒），对齐 GRBL 上游推荐的 ≤ 5 Hz 上限
+ACTIVE_STATUS_POLL_INTERVAL = 0.2  # 运行中/暂停排空期同样限频 ≤ 5 Hz，避免高频 ? 拥塞固件/串口
 PROBE_MIN_SETTINGS = 4        # 收到这么多条 $N=… 才认定是一份 $$ 应答
 SERIAL_FLUSH_TIMEOUT = 0.5    # 断开时最多等待串口发送队列排空（秒）
 SERIAL_CLOSE_TIMEOUT = 0.5
 SERIAL_READER_JOIN_TIMEOUT = 1.0
+SERIAL_LOG_ENV = "WRITERSTUDIO_SERIAL_LOG"
+DEFAULT_SERIAL_LOG_FILENAME = "serial_debug.log"
+
+
+def _resolve_serial_log_env() -> Optional[Path]:
+    """解析环境变量 WRITERSTUDIO_SERIAL_LOG，未启用时返回 None。"""
+    raw = os.environ.get(SERIAL_LOG_ENV, "").strip()
+    if not raw or raw.lower() in ("0", "false", "off", "no"):
+        return None
+    if raw.lower() in ("1", "true", "on", "yes"):
+        return default_checkpoint_path().parent / DEFAULT_SERIAL_LOG_FILENAME
+    return Path(raw).expanduser()
+
+
+def _format_serial_bytes(data: bytes) -> str:
+    """将串口原始字节格式化为可读文本，实时控制字符显式标记。"""
+    if not data:
+        return ""
+    special = {
+        b"?": "?",
+        b"!": "!",
+        b"~": "~",
+        b"\x18": "<CTRL-X 0x18>",
+        b"\x85": "<JOG-CANCEL 0x85>",
+    }
+    if data in special:
+        return special[data]
+    text = data.decode("ascii", "replace")
+    return text.replace("\r", "\\r").replace("\n", "\\n")
 
 # 注入队列来源标签：区分清偏移、暂停抬笔、继续恢复与手动保序操作，支持自由反复暂停/继续
 _INJ_OFFSET = "offset"
@@ -369,10 +400,12 @@ class GrblLink:
         self.max_planner_queued: int = 4
         self._planner_capacity: int = 0
         self._est_planner_used: int = 0
+        self._bf_reported_used: int = 0
         self._motion_since_status: int = 0
-        self._probe_wait_until: float = 0.0
-        self._last_fast_poll: float = 0.0
         self._motion_queue_end_at: float = 0.0
+        # 串口原始收发调试日志（默认关闭，可通过 WRITERSTUDIO_SERIAL_LOG 开启）
+        self._serial_log_lock = threading.Lock()
+        self._serial_log_path: Optional[Path] = _resolve_serial_log_env()
 
         self.state = State.DISCONNECTED
         self.status: Optional[grbl.MachineStatus] = None
@@ -427,6 +460,7 @@ class GrblLink:
                                         name="grbl-reader")
         self._thread.start()
         self._set_state(State.IDLE)
+        self._log_serial("EVT", f"connect port={port!r} baudrate={baudrate}")
         self._emit("line", f"已连接 {port} @ {baudrate}")
         if self._greeting:
             # 连接成功后即发 ``$I`` 触发固件回版本信息（Grbl x.xx）
@@ -534,6 +568,31 @@ class GrblLink:
             except Exception:
                 pass
         self._set_state(State.DISCONNECTED)
+        self._log_serial("EVT", "disconnect")
+
+    # ------------------------------------------------------------ 调试日志
+    def set_serial_log_path(self, path: Optional[str | Path]) -> None:
+        """设置或关闭串口原始收发调试日志（传 None 或空串即关闭）。"""
+        resolved = Path(path).expanduser() if path else None
+        with self._serial_log_lock:
+            self._serial_log_path = resolved
+
+    def _log_serial(self, direction: str, text: str) -> None:
+        """将一条串口调试记录追加写入日志文件；未开启时零开销返回。"""
+        with self._serial_log_lock:
+            log_path = self._serial_log_path
+            if log_path is None:
+                return
+            try:
+                log_path.parent.mkdir(parents=True, exist_ok=True)
+                now = time.time()
+                ms = int((now - int(now)) * 1000)
+                stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now))
+                mono = time.monotonic()
+                with log_path.open("a", encoding="utf-8") as fp:
+                    fp.write(f"{stamp}.{ms:03d} [{mono:.3f}] {direction} {text}\n")
+            except Exception:
+                pass
 
     # ------------------------------------------------------------ 读线程
     def _reader_loop(self, ser: SerialBackend,
@@ -559,6 +618,7 @@ class GrblLink:
                 self._pump()
             except Exception as exc:
                 if not stop_event.is_set() and self._serial is ser:
+                    self._log_serial("ERR", repr(exc))
                     self._emit("line", trf("串口错误：{v0}", v0=exc))
                     # 读线程死亡后必须完整收尾（关串口、复位状态），
                     # 否则 connected 仍为 True 而链接已不可用
@@ -572,6 +632,8 @@ class GrblLink:
                 if self._tag_buffer:
                     # 状态串没等到 '>' 就来了换行：残片作废，回到行模式，
                     # 否则后续正常行会被继续堆进 tag 缓冲而丢失
+                    self._log_serial(
+                        "RX-DROP", bytes(self._tag_buffer).decode("utf-8", "replace"))
                     self._tag_buffer.clear()
                 line = bytes(self._line_buffer).decode("utf-8", "replace").strip()
                 self._line_buffer.clear()
@@ -581,8 +643,10 @@ class GrblLink:
                 # 状态串结束
                 body = bytes(self._tag_buffer) + b">"
                 self._tag_buffer.clear()
-                st = grbl.parse_status(body.decode("utf-8", "replace"))
+                raw_status = body.decode("utf-8", "replace")
+                st = grbl.parse_status(raw_status)
                 if st:
+                    self._log_serial("RX", raw_status)
                     self.status = st
                     self._last_status_time = time.monotonic()
                     self._stale_emitted = False
@@ -600,17 +664,19 @@ class GrblLink:
                         alarm_cp = self.build_checkpoint()
                     with self._lock:
                         self._motion_since_status = 0
-                        self._probe_wait_until = 0.0
                         if st.planner_avail is not None:
                             self._planner_capacity = max(
                                 self._planner_capacity, int(st.planner_avail))
-                            self._est_planner_used = max(
+                            used = max(
                                 0, self._planner_capacity - int(st.planner_avail))
+                            self._bf_reported_used = used
+                            self._est_planner_used = used
                             if self._est_planner_used == 0:
                                 self._motion_queue_end_at = 0.0
                         if name == "idle":
                             self._motion_queue_end_at = 0.0
                             self._est_planner_used = 0
+                            self._bf_reported_used = 0
                         paused = self._paused
                         job_active = (self._job_lines > 0
                                       and not self._finish_announced)
@@ -627,6 +693,7 @@ class GrblLink:
                             self._resume_move_needed = False
                             self._pen_cfg = None
                             self._est_planner_used = 0
+                            self._bf_reported_used = 0
                             self._motion_queue_end_at = 0.0
                     if mapped is not None:
                         if mapped is State.ALARM:
@@ -640,7 +707,9 @@ class GrblLink:
                             pass
                         else:
                             self._set_state(mapped)
-                    self._emit("status", body.decode("utf-8", "replace"), st)
+                    self._emit("status", raw_status, st)
+                else:
+                    self._log_serial("RX-BAD", raw_status)
             else:
                 if self._tag_buffer or ch == b"<":
                     if ch == b"<":
@@ -650,6 +719,7 @@ class GrblLink:
                     self._line_buffer.extend(ch)
 
     def _handle_line(self, line: str) -> None:
+        self._log_serial("RX", line)
         kind = grbl.classify(line)
         if kind is grbl.ResponseKind.OK:
             self._on_ack()
@@ -686,6 +756,7 @@ class GrblLink:
                 self._resume_move_needed = False
                 self._pen_cfg = None
                 self._est_planner_used = 0
+                self._bf_reported_used = 0
                 self._motion_since_status = 0
                 self._motion_queue_end_at = 0.0
             self._set_state(State.ALARM)
@@ -754,18 +825,29 @@ class GrblLink:
             self._pen_cfg = None
             self._planner_capacity = 0
             self._est_planner_used = 0
+            self._bf_reported_used = 0
             self._motion_since_status = 0
-            self._probe_wait_until = 0.0
-            self._last_fast_poll = 0.0
+            self._last_poll = 0.0
             self._motion_queue_end_at = 0.0
         self._job_home = None
         self.profile = None
+
+    def _claim_status_poll_locked(self, now: float,
+                                  interval: float = STATUS_POLL_INTERVAL) -> bool:
+        """在持锁状态下申请一次状态查询 `?` 配额，统一限频对齐 GRBL ≤ 5 Hz。"""
+        if self._serial is None:
+            return False
+        if now - self._last_poll < interval:
+            return False
+        self._last_poll = now
+        return True
 
     def _write_raw(self, data: bytes) -> None:
         ser = self._serial
         if ser is None:
             raise ConnectionError(tr("未连接"))
         ser.write(data)
+        self._log_serial("TX", _format_serial_bytes(data))
 
     def send_line(self, line: str) -> None:
         """立即发送一行（用于查询/设置类命令，不参与流控）。
@@ -911,13 +993,14 @@ class GrblLink:
             self._motion_queue_end_at = 0.0
             if (self._planner_capacity > 0 and self.status is not None
                     and self.status.planner_avail is not None):
-                self._est_planner_used = max(
+                used = max(
                     0, self._planner_capacity - int(self.status.planner_avail))
+                self._bf_reported_used = used
+                self._est_planner_used = used
             else:
                 self._est_planner_used = 0
+                self._bf_reported_used = 0
             self._motion_since_status = 0
-            self._probe_wait_until = 0.0
-            self._last_fast_poll = 0.0
             self._paused = False
             self._tracker.reset()
             self._pause_snap = None
@@ -991,8 +1074,8 @@ class GrblLink:
                             self._all_acked_at = 0.0
                             self._motion_queue_end_at = 0.0
                             self._est_planner_used = 0
+                            self._bf_reported_used = 0
                             self._motion_since_status = 0
-                            self._probe_wait_until = 0.0
                             self._resume_pending_snap = None
                             self._pause_lift_sent = False
                             self._resume_move_needed = False
@@ -1013,24 +1096,27 @@ class GrblLink:
                     if is_motion:
                         st = self.status
                         if self._planner_capacity > 0:
-                            # 路径 A（固件上报 Bf）：严格追踪本地估算 + Bf 校准的规划槽数
-                            if self._est_planner_used >= self.max_planner_queued:
-                                if now - self._last_fast_poll >= 0.025:
-                                    self._last_fast_poll = now
+                            # 路径 A（固件上报 Bf）：实报满槽立即挡住；未实报满槽时，
+                            # 长线段在 max_planner_queued 处刹住压低暂停延迟，短线段在
+                            # 时间窗内最多放行到 capacity - 2 避免 5 Hz 轮询卡死吞吐
+                            queued_sec = max(0.0, self._motion_queue_end_at - now)
+                            soft_cap = max(self.max_planner_queued, self._planner_capacity - 2)
+                            if (self._bf_reported_used >= self.max_planner_queued
+                                    or (self._est_planner_used >= self.max_planner_queued
+                                        and ((self.lookahead_seconds > 0
+                                              and queued_sec >= self.lookahead_seconds)
+                                             or self._est_planner_used >= soft_cap))):
+                                if self._claim_status_poll_locked(now, ACTIVE_STATUS_POLL_INTERVAL):
                                     ask_status = True
                                 line = None
                         elif self.lookahead_seconds > 0:
-                            # 路径 B（无 Bf）：Run 态用时间窗限流，起步/Idle 达 max_planner_queued 先发 ? 校准状态
+                            # 路径 B（无 Bf）：Run 态用时间窗限流，起步/Idle 达 max_planner_queued 时按共享限频发 ? 校准状态
                             if st is not None and st.state == "Run":
                                 queued_sec = max(0.0, self._motion_queue_end_at - now)
                                 if queued_sec >= self.lookahead_seconds:
                                     return
                             elif self._motion_since_status >= self.max_planner_queued:
-                                if now < self._probe_wait_until:
-                                    return
-                                if now - self._last_fast_poll >= 0.020:
-                                    self._last_fast_poll = now
-                                    self._probe_wait_until = now + 0.020
+                                if self._claim_status_poll_locked(now, ACTIVE_STATUS_POLL_INTERVAL):
                                     ask_status = True
                                 line = None
                     if line is None:
@@ -1465,8 +1551,8 @@ class GrblLink:
 
             self._motion_queue_end_at = 0.0
             self._est_planner_used = 0
+            self._bf_reported_used = 0
             self._motion_since_status = 0
-            self._probe_wait_until = 0.0
             self._paused = False
 
         self.realtime(grbl.CMD_RESUME)
@@ -1565,9 +1651,8 @@ class GrblLink:
             self._all_acked_at = 0.0
             self._motion_queue_end_at = 0.0
             self._est_planner_used = 0
+            self._bf_reported_used = 0
             self._motion_since_status = 0
-            self._probe_wait_until = 0.0
-            self._last_fast_poll = 0.0
             self._paused = False
             self._tracker = tr_replay
             self._pause_snap = None
@@ -1604,8 +1689,8 @@ class GrblLink:
             self._pause_lift_sent = False
             self._resume_move_needed = False
             self._est_planner_used = 0
+            self._bf_reported_used = 0
             self._motion_since_status = 0
-            self._probe_wait_until = 0.0
             self._motion_queue_end_at = 0.0
             self._tracker.reset()
             self._pen_cfg = None
@@ -1650,6 +1735,8 @@ class GrblLink:
         self.realtime(grbl.CMD_JOG_CANCEL)
 
     def request_status(self) -> None:
+        with self._lock:
+            self._last_poll = time.monotonic()
         self.realtime(grbl.CMD_STATUS)
 
     def _mark_moved_while_paused(self) -> None:
@@ -1746,10 +1833,10 @@ class GrblLink:
                 or (self._paused and (bool(self._pending) or any(
                     k == _INJ_PAUSE for k, _ in self._injected)))
             )
-        interval = (ACTIVE_STATUS_POLL_INTERVAL if active_poll
-                    else STATUS_POLL_INTERVAL)
-        if self._serial is not None and now - self._last_poll >= interval:
-            self._last_poll = now
+            interval = (ACTIVE_STATUS_POLL_INTERVAL if active_poll
+                        else STATUS_POLL_INTERVAL)
+            should_poll = self._claim_status_poll_locked(now, interval)
+        if should_poll:
             try:
                 self.realtime(grbl.CMD_STATUS)
             except Exception:
@@ -1760,7 +1847,9 @@ class GrblLink:
                 and now - self._last_status_time >= self.stale_seconds
                 and not self._stale_emitted):
             self._stale_emitted = True
-            self._emit("stale", f"{self.stale_seconds:g} 秒未收到状态报告")
+            msg = f"{self.stale_seconds:g} 秒未收到状态报告"
+            self._log_serial("EVT", f"stale {msg}")
+            self._emit("stale", msg)
 
     # ------------------------------------------------------------ 事件
     def _set_state(self, st: State) -> None:

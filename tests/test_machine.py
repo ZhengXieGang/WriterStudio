@@ -511,6 +511,8 @@ def test_link_flow_control_respects_buffer():
     """字符计数流控：在途字节数不应超过 RX_BUFFER_SIZE(+正在写的一行)。"""
     fake = FakeSerial()
     link = GrblLink()
+    # 本用例专测 RX 128 字节字符计数流控，关闭前瞻时间窗避免无 Bf 的 FakeSerial 被限流
+    link.lookahead_seconds = 0.0
     link.connect_backend(fake)
     lines = [f"G1 X{i} Y0 F1500" for i in range(200)]
     link.load_job(lines)
@@ -1870,5 +1872,131 @@ def test_alarm_preserves_checkpoint_for_resume():
         # 当场报警的第 6 行 (G1 X20 Y10) 尚未回 ok 确认完成，断点必须保守停在已 ack 的第 5 行以便补写该笔
         assert cp.next_index == 5
         assert any(e.kind == "checkpoint" and e.checkpoint is not None for e in events)
+    finally:
+        link.disconnect()
+
+
+def test_status_poll_shared_rate_limit_under_5hz():
+    """Issue #16：_pump 与 _maybe_poll 必须共用限频，等待回包时 ? 频率严格 ≤ 5 Hz。"""
+
+    class _SilentStatusSerial(FakeSerial):
+        def __init__(self) -> None:
+            super().__init__()
+            self.status_timestamps: list[float] = []
+
+        def write(self, data: bytes) -> int:
+            if data == b"?":
+                self.status_timestamps.append(time.monotonic())
+                # 故意不自动回包，模拟控制器繁忙/串口延迟场景
+                return len(data)
+            return super().write(data)
+
+    # 场景 1：支持 Bf 上报，规划缓冲已满触发路径 A
+    fake_bf = _SilentStatusSerial()
+    link_bf = GrblLink()
+    link_bf._greeting = False
+    link_bf.max_planner_queued = 2
+    link_bf.connect_backend(fake_bf)
+    try:
+        fake_bf.feed("<Run|MPos:0.000,0.000,0.000|Bf:15,128|FS:4400,0>\n")
+        assert _wait(lambda: link_bf._planner_capacity == 15)
+        fake_bf.feed("<Run|MPos:0.000,0.000,0.000|Bf:13,128|FS:4400,0>\n")
+        assert _wait(lambda: link_bf._est_planner_used == 2)
+        fake_bf.status_timestamps.clear()
+
+        link_bf.load_job_lines([f"G1 X{i} Y0 F4400" for i in range(1, 15)])
+        time.sleep(0.55)
+        ts = list(fake_bf.status_timestamps)
+        assert 1 <= len(ts) <= 4
+        for a, b in zip(ts, ts[1:]):
+            assert b - a >= 0.18
+    finally:
+        link_bf.disconnect()
+
+    # 场景 2：无 Bf 上报，起步处于 Idle 达 max_planner_queued 触发路径 B
+    fake_nobf = _SilentStatusSerial()
+    link_nobf = GrblLink()
+    link_nobf._greeting = False
+    link_nobf.max_planner_queued = 2
+    link_nobf.lookahead_seconds = 0.25
+    link_nobf.connect_backend(fake_nobf)
+    try:
+        fake_nobf.feed("<Idle|MPos:0.000,0.000,0.000|FS:0,0>\n")
+        assert _wait(lambda: link_nobf.status is not None)
+        fake_nobf.status_timestamps.clear()
+
+        link_nobf.load_job_lines([f"G1 X{i} Y0 F4400" for i in range(1, 15)])
+        time.sleep(0.55)
+        ts = list(fake_nobf.status_timestamps)
+        assert 1 <= len(ts) <= 4
+        for a, b in zip(ts, ts[1:]):
+            assert b - a >= 0.18
+    finally:
+        link_nobf.disconnect()
+
+
+def test_serial_debug_log_records_tx_rx_and_stale(tmp_path, monkeypatch):
+    """Issue #16：默认不落盘，开启 WRITERSTUDIO_SERIAL_LOG 后记录 TX/RX/EVT。"""
+    log_file = tmp_path / "serial_debug.log"
+    monkeypatch.delenv("WRITERSTUDIO_SERIAL_LOG", raising=False)
+    fake_off = FakeSerial()
+    link_off = GrblLink()
+    link_off._greeting = False
+    link_off.connect_backend(fake_off)
+    try:
+        link_off.send_line("$I")
+        time.sleep(0.05)
+    finally:
+        link_off.disconnect()
+    assert not log_file.exists()
+
+    monkeypatch.setenv("WRITERSTUDIO_SERIAL_LOG", str(log_file))
+    fake_on = FakeSerial()
+    link_on = GrblLink()
+    link_on._greeting = False
+    link_on.stale_seconds = 0.08
+    link_on.connect_backend(fake_on)
+    try:
+        link_on.send_line("G0 X1 Y2")
+        fake_on.feed("<Run|MPos:1,2\n")
+        fake_on.feed("BadFormat>\n")
+        fake_on.feed("<Idle|MPos:0.000,0.000,0.000|FS:0,0>\n")
+        assert _wait(lambda: link_on.status is not None)
+        time.sleep(0.15)
+    finally:
+        link_on.disconnect()
+
+    text = log_file.read_text(encoding="utf-8")
+    assert "EVT connect" in text
+    assert "TX G0 X1 Y2\\n" in text
+    assert "TX ?" in text
+    assert "RX-DROP <Run|MPos:1,2" in text
+    assert "RX-BAD >" in text
+    assert "RX <Idle|MPos:0.000,0.000,0.000|FS:0,0>" in text
+    assert "RX ok" in text
+    assert "EVT stale" in text
+    assert "EVT disconnect" in text
+
+
+def test_bf_mode_respects_zero_lookahead_seconds():
+    """路径 A 在 lookahead_seconds=0 时不应因 0.0 >= 0.0 误在 max_planner_queued 处卡死。"""
+
+    class _BfSilentSerial(FakeSerial):
+        def write(self, data: bytes) -> int:
+            if data == b"?":
+                return len(data)
+            return super().write(data)
+
+    fake = _BfSilentSerial()
+    link = GrblLink()
+    link._greeting = False
+    link.max_planner_queued = 4
+    link.lookahead_seconds = 0.0
+    link.connect_backend(fake)
+    try:
+        fake.feed("<Run|MPos:0.000,0.000,0.000|Bf:15,128|FS:8000,0>\n")
+        assert _wait(lambda: link._planner_capacity == 15)
+        link.load_job_lines([f"G1 X{i} Y0 F8000" for i in range(1, 20)])
+        assert _wait(lambda: sum(1 for ln in fake.out_lines if ln.startswith("G1 X")) >= 10, timeout=1.0)
     finally:
         link.disconnect()
