@@ -570,10 +570,18 @@ def _layout_horizontal(text: str,
                     else:
                         break
                 dx = 0.0
-                if style.align == ALIGN_CENTER:
-                    dx = -w_line / 2.0
-                elif style.align == ALIGN_RIGHT:
-                    dx = -w_line
+                if wrap_w > 0:
+                    # 定宽文本框：在 [0, wrap_w] 框内对齐，避免文字漂出左缘
+                    if style.align == ALIGN_CENTER:
+                        dx = (wrap_w - w_line) / 2.0
+                    elif style.align == ALIGN_RIGHT:
+                        dx = wrap_w - w_line
+                else:
+                    # 不限宽自由文本：保留以 origin_x 为对齐锚点的语义（兼容旧存档）
+                    if style.align == ALIGN_CENTER:
+                        dx = -w_line / 2.0
+                    elif style.align == ALIGN_RIGHT:
+                        dx = -w_line
                 for j in idxs:
                     pl, xi = cand[j]
                     # 笔画在第一遍已落在 (origin_x+xi, origin_y)，而最终
@@ -727,8 +735,9 @@ def frame_box(lay: TextLayout,
               ) -> Optional[tuple[float, float, float, float]]:
     """文本框几何（排版坐标，mm）：``(x0, y_top, x1, y_bottom)``。
 
-    Y 轴向上，故 ``y_top > y_bottom``。x0 恒为 0（排版起点）；x1 在
-    设了 ``style.frame_width`` 时就是换行边界宽度，否则取排版实际宽度。
+    Y 轴向上，故 ``y_top > y_bottom``。设了 ``style.frame_width > 0`` 时框固定在
+    ``[0, frame_width]``；未设宽度时，横排非左对齐的 ``x0`` 可为负值（贴合真实
+    行范围），竖排仍保持 ``x0 = 0``。
     当设定 ``style.frame_height > 0`` 时，底缘至少延伸至 ``y_top - frame_height``，
     即便暂无文本（如串联接力末尾空框）也会给出固定宽高边界。
     """
@@ -736,6 +745,8 @@ def frame_box(lay: TextLayout,
     size = style.size if style is not None else 10.0
     fw = style.frame_width if style is not None else 0.0
     fh = float(getattr(style, "frame_height", 0.0) or 0.0)
+    align = style.align if style is not None else ALIGN_LEFT
+    direction = style.direction if style is not None else DIR_H
     if not lay.lines:
         if fw > 0 or fh > 0:
             asc, desc = size * 0.8, size * 0.25
@@ -747,6 +758,9 @@ def frame_box(lay: TextLayout,
     y_top = -1e9
     y_bottom = 1e9
     x1 = 0.0
+    min_x = 1e9
+    max_x = -1e9
+    has_content = False
     for ln in lay.lines:
         f0 = fonts_by_name.get(ln.chars[0].font_name) if ln.chars else None
         if f0 is not None:
@@ -758,8 +772,32 @@ def frame_box(lay: TextLayout,
         y_top = max(y_top, ln.baseline_y + asc)
         y_bottom = min(y_bottom, ln.baseline_y - desc)
         x1 = max(x1, ln.x_start + ln.width)
+        if ln.chars or ln.width > 0:
+            has_content = True
+            min_x = min(min_x, ln.x_start)
+            max_x = max(max_x, ln.x_start + ln.width)
     if fh > 0:
         y_bottom = min(y_bottom, y_top - fh)
     if fw > 0:
         return (0.0, y_top, fw, y_bottom)
-    return (0.0, y_top, max(x1, size * 0.5), y_bottom)
+    if direction != DIR_H:
+        return (0.0, y_top, max(x1, size * 0.5), y_bottom)
+    min_w = size * 0.5
+    if not has_content:
+        if align == ALIGN_CENTER:
+            return (-min_w / 2.0, y_top, min_w / 2.0, y_bottom)
+        if align == ALIGN_RIGHT:
+            return (-min_w, y_top, 0.0, y_bottom)
+        return (0.0, y_top, min_w, y_bottom)
+    x0, x1_h = min_x, max_x
+    if x1_h - x0 < min_w:
+        if align == ALIGN_CENTER:
+            mid = (x0 + x1_h) / 2.0
+            x0, x1_h = mid - min_w / 2.0, mid + min_w / 2.0
+        elif align == ALIGN_RIGHT:
+            x1_h = max(x1_h, 0.0)
+            x0 = x1_h - min_w
+        else:
+            x0 = min(x0, 0.0)
+            x1_h = x0 + min_w
+    return (x0, y_top, x1_h, y_bottom)

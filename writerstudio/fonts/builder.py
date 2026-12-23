@@ -13,11 +13,12 @@ from dataclasses import dataclass, field
 from typing import Any, Optional, Sequence
 
 from ..core.document import DocumentObject, SourceSpec
+from ..core.geometry import AffineTransform
 from ..core.strokes import Stroke
 from ..perturb.engine import PerturbResult, perturb_layout
 from ..perturb.params import PerturbParams
-from .layout import (ALIGN_LEFT, DEFAULT_FONT_SEED, DIR_H, TextLayout,
-                     TextStyle, frame_box, layout_text)
+from .layout import (ALIGN_CENTER, ALIGN_LEFT, ALIGN_RIGHT, DEFAULT_FONT_SEED,
+                     DIR_H, TextLayout, TextStyle, frame_box, layout_text)
 from .manager import FontManager
 from .model import FontFamily
 
@@ -287,9 +288,42 @@ def regenerate_text_object(obj: DocumentObject, manager: FontManager) -> bool:
     return True
 
 
+def _text_box_x0(obj: DocumentObject) -> Optional[float]:
+    """取得文本对象在本地坐标下的文本框左缘 x0（用于对齐/框宽切换时补偿位置）。"""
+    if obj.source.kind != SOURCE_KIND_TEXT:
+        return None
+    spec = TextSpec.from_data(obj.source.data)
+    if spec.direction != DIR_H or spec.frame_width > 0:
+        return 0.0
+    lay = obj.meta.get("layout")
+    if lay is not None:
+        f = frame_box(lay)
+        if f is not None:
+            return float(f[0])
+    raw_box = obj.source.data.get("layout_box")
+    x0: Optional[float] = None
+    if raw_box is not None:
+        try:
+            x0 = float(raw_box[0])
+        except (TypeError, ValueError, IndexError):
+            x0 = None
+    bbox = obj.local_bbox()
+    if spec.align in (ALIGN_CENTER, ALIGN_RIGHT) and not bbox.is_empty:
+        # 旧存档可能持久化的坏 layout_box[0] == 0.0，若墨迹明显偏左则采用真实 bbox.x0
+        if x0 is None or bbox.x0 < x0 - 0.5:
+            return float(bbox.x0)
+    if x0 is not None:
+        return x0
+    if not bbox.is_empty:
+        return float(bbox.x0)
+    return 0.0
+
+
 def update_text_object(obj: DocumentObject, spec: TextSpec,
                        manager: FontManager,
-                       name: Optional[str] = None) -> None:
+                       name: Optional[str] = None,
+                       *,
+                       preserve_position: bool = False) -> None:
     """更新源内容并重新生成（源与笔画同时刷新）。
 
     文字内容没变（只改字体/字号/字距等）时保留手工笔画编辑层——否则用户
@@ -301,9 +335,23 @@ def update_text_object(obj: DocumentObject, spec: TextSpec,
     * 显式传入空串 ``""`` 时，清除自定义对象名并恢复按正文自动生成；
     * 省略 ``name``（``None``）时，若先前已设自定义名则保留不冲毁，否则按新
       正文自动刷新默认名。
+
+    当 ``preserve_position=True`` 且横排对齐方式发生变化或 ``frame_width`` 在
+    ``0 ↔ >0`` 之间切换时，会按本地左缘差值补偿 ``obj.transform``，避免视觉
+    横移漂移；仅改文字/字号/字距等不触发补偿，以保留原对齐锚点语义。
     """
     from ..content.stroke_edits import KEY as _EDITS_KEY
     old_data = obj.source.data
+    old_align = str(old_data.get("align", ALIGN_LEFT) or ALIGN_LEFT)
+    old_dir = str(old_data.get("direction", DIR_H) or DIR_H)
+    old_fw = float(old_data.get("frame_width", 0.0) or 0.0)
+    should_compensate = (
+        preserve_position
+        and old_dir == DIR_H
+        and spec.direction == DIR_H
+        and (old_align != spec.align or (old_fw > 0.0) != (spec.frame_width > 0.0))
+    )
+    old_x0 = _text_box_x0(obj) if should_compensate else None
     keep_edits = (old_data.get(_EDITS_KEY)
                   if old_data.get("text", "") == spec.text else None)
     if name is not None:
@@ -321,6 +369,10 @@ def update_text_object(obj: DocumentObject, spec: TextSpec,
         obj.name = _default_name(spec)
     fonts = resolve_fonts(spec, manager)
     _apply_render(obj, spec, fonts)
+    if should_compensate and old_x0 is not None:
+        new_x0 = _text_box_x0(obj)
+        if new_x0 is not None and abs(old_x0 - new_x0) > 1e-6:
+            obj.transform = obj.transform @ AffineTransform.translate(old_x0 - new_x0, 0.0)
 
 
 def set_perturb(obj: DocumentObject, params: PerturbParams,

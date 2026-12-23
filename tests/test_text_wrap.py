@@ -73,8 +73,20 @@ def test_wrap_center_alignment_keeps_lines_centered(latin_font):
     spec = TextSpec(text="the quick brown fox jumps over the lazy dog",
                     font_names=["futural"], frame_width=45.0, align="center")
     lay = render_text(spec, [latin_font])
+    assert len(lay.lines) > 1
     for ln in lay.lines:
-        assert ln.x_start == pytest.approx(-ln.width / 2.0)
+        assert ln.x_start == pytest.approx((45.0 - ln.width) / 2.0)
+        assert ln.x_start >= -1e-6
+        assert ln.x_start + ln.width <= 45.0 + 1e-6
+
+    spec_r = TextSpec(text="the quick brown fox jumps over the lazy dog",
+                      font_names=["futural"], frame_width=45.0, align="right")
+    lay_r = render_text(spec_r, [latin_font])
+    assert len(lay_r.lines) > 1
+    for ln in lay_r.lines:
+        assert ln.x_start == pytest.approx(45.0 - ln.width)
+        assert ln.x_start >= -1e-6
+        assert ln.x_start + ln.width <= 45.0 + 1e-6
 
 
 def test_text_index_includes_newlines(latin_font):

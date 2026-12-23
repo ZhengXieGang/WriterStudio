@@ -44,6 +44,7 @@ class _ObjectState:
     strokes: list
     name: str
     meta: dict
+    transform: Optional[AffineTransform] = None
 
 
 def snapshot_object(obj: DocumentObject) -> _ObjectState:
@@ -52,6 +53,7 @@ def snapshot_object(obj: DocumentObject) -> _ObjectState:
         strokes=[s.clone() for s in obj.local_strokes],
         name=obj.name,
         meta=copy.copy(obj.meta),
+        transform=obj.transform,
     )
 
 
@@ -60,6 +62,8 @@ def restore_object(obj: DocumentObject, st: _ObjectState) -> None:
     obj.local_strokes = [s.clone() for s in st.strokes]
     obj.name = st.name
     obj.meta = dict(st.meta)
+    if st.transform is not None:
+        obj.transform = st.transform
 
 
 class _DocCommand(QUndoCommand):

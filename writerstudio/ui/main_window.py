@@ -1796,25 +1796,25 @@ class MainWindow(QMainWindow):
         next_page_idx = cur_page_idx + 1
         need_new_page = (not same_page) and (next_page_idx >= doc.page_count)
 
-        if same_page:
-            sb = src.world_bbox()
-            margin = doc.page.margin
-            cand_x = sb.x1 + 8.0
-            if not sb.is_empty and cand_x + next_spec.frame_width <= doc.page.width - margin + 1.0:
-                next_obj.transform = AffineTransform.translate(cand_x, sb.y1 - next_spec.size * 0.8)
-            else:
-                self._place_object(next_obj)
-        else:
-            # 跨页续写默认对齐源框同一纸面位置，便于连续对齐横线
-            next_obj.transform = src.transform
-
         stack = self.controller.undo_stack
         label = tr("在当前页续写") if same_page else tr("续写到下一页")
         stack.beginMacro(label)
         try:
             if need_update_src:
-                update_text_object(src, src_spec, self.font_manager)
+                update_text_object(src, src_spec, self.font_manager, preserve_position=True)
                 self.controller.replace_object(src, src_old, snapshot_object(src), "串联主框")
+            # 在 src 位置补偿之后再计算接力框位置，避免两页或分栏水平错位
+            if same_page:
+                sb = src.world_bbox()
+                margin = doc.page.margin
+                cand_x = sb.x1 + 8.0
+                if not sb.is_empty and cand_x + next_spec.frame_width <= doc.page.width - margin + 1.0:
+                    next_obj.transform = AffineTransform.translate(cand_x, sb.y1 - next_spec.size * 0.8)
+                else:
+                    self._place_object(next_obj)
+            else:
+                # 跨页续写默认对齐源框同一纸面位置，便于连续对齐横线
+                next_obj.transform = src.transform
             if not same_page:
                 if need_new_page:
                     self.controller.add_page(doc.page.clone(), index=next_page_idx)
@@ -1922,16 +1922,17 @@ class MainWindow(QMainWindow):
                 rel_objs.append(obj)
             pre = {id(o): snapshot_object(o) for o in rel_objs}
 
-            if new_fid:
-                sync_flow_style(self.controller.doc, new_fid, new_spec)
+            # 先更新自身并补偿位置，再把样式同步给同链其它框，避免 old_align 被提前覆写
             if new_fid and old_fid == new_fid and new_spec.text != spec.text:
                 styled = new_spec.clone()
                 styled.text = spec.text
-                update_text_object(obj, styled, self.font_manager)
+                update_text_object(obj, styled, self.font_manager, preserve_position=True)
+                sync_flow_style(self.controller.doc, new_fid, new_spec)
                 apply_flow_text_edit(self.controller.doc, obj, new_spec.text, self.font_manager)
             else:
-                update_text_object(obj, new_spec, self.font_manager)
+                update_text_object(obj, new_spec, self.font_manager, preserve_position=True)
                 if new_fid:
+                    sync_flow_style(self.controller.doc, new_fid, new_spec)
                     reflow_flow_chain(self.controller.doc, new_fid, self.font_manager)
                 if old_fid and old_fid != new_fid:
                     reflow_flow_chain(self.controller.doc, old_fid, self.font_manager)
@@ -2092,7 +2093,6 @@ class MainWindow(QMainWindow):
             fid = str(model.source.data.get("flow_id", "") or "").strip()
             if fid and snaps:
                 reflow_flow_chain(self.controller.doc, fid, self.font_manager)
-                entries = [(o, pre, snapshot_object(o)) for o, pre in snaps]
                 has_t = (pending is not None and pending != model.transform)
                 label = tr("调整串联文本框")
                 stack = self.controller.undo_stack
@@ -2100,6 +2100,7 @@ class MainWindow(QMainWindow):
                 try:
                     if has_t:
                         self.controller.set_model_transform(model, pending, label)
+                    entries = [(o, pre, snapshot_object(o)) for o, pre in snaps]
                     self.controller.replace_objects(entries, label)
                     for p_idx in find_empty_tail_flow_pages(self.controller.doc, fid):
                         if self.controller.doc.page_count > 1:
@@ -2392,7 +2393,7 @@ class MainWindow(QMainWindow):
             rel_objs.append(obj)
         pre = {id(o): snapshot_object(o) for o in rel_objs}
         label, key = tr("修改文字属性"), field or "props"
-        update_text_object(obj, spec, self.font_manager)
+        update_text_object(obj, spec, self.font_manager, preserve_position=True)
         if fid:
             if field not in ("frame_width", "frame_height"):
                 sync_flow_style(self.controller.doc, fid, spec)
@@ -2533,7 +2534,7 @@ class MainWindow(QMainWindow):
         box = obj.local_bbox()
         if box.is_empty:
             return
-        base_x = page.margin
+        base_x = page.margin - box.x0
         base_y = page.height - page.margin - box.y1
         step = 8.0
         x, y = base_x, base_y
@@ -2546,7 +2547,7 @@ class MainWindow(QMainWindow):
                 return
             x += step
             y -= step
-            if x + box.width > page.width - page.margin or y < page.margin:
+            if x + box.x1 > page.width - page.margin or y + box.y0 < page.margin:
                 x, y = base_x, base_y       # 回绕，仍重叠就接受（避免无限循环）
                 step = max(step * 0.5, 2.0)
                 if step <= 2.0:
@@ -2594,7 +2595,7 @@ class MainWindow(QMainWindow):
             if dlg.exec() != TextEditDialog.Accepted:
                 return
             new_spec = dlg.result_spec()
-            update_text_object(obj, new_spec, self.font_manager)
+            update_text_object(obj, new_spec, self.font_manager, preserve_position=True)
             new_fid = str(new_spec.flow_id or "").strip()
             if new_fid:
                 sync_flow_style(self.controller.doc, new_fid, new_spec)

@@ -1330,7 +1330,7 @@ class AiTools:
         if obj not in rel:
             rel.append(obj)
         pre = {id(o): snapshot_object(o) for o in rel}
-        update_text_object(obj, spec, self.win.font_manager, name=custom_name)
+        update_text_object(obj, spec, self.win.font_manager, name=custom_name, preserve_position=True)
         sync_style = bool(args.get("sync_flow_style", False))
         if new_fid:
             from ..fonts.flow import reflow_flow_chain, sync_flow_style

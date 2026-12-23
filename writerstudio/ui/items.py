@@ -56,7 +56,7 @@ from ..core.geometry import AffineTransform
 from ..core.reference import KIND_PDF, KIND_SVG, ReferenceItem
 from ..content.builder import SOURCE_MARKDOWN
 from ..fonts.builder import TextSpec, SOURCE_KIND_TEXT
-from ..fonts.layout import frame_box
+from ..fonts.layout import ALIGN_CENTER, ALIGN_RIGHT, DIR_H, frame_box
 from .controller import DocumentController, snapshot_object
 
 # 颜色
@@ -1467,13 +1467,26 @@ class ObjectGraphicsItem(TransformGraphicsItem):
         """
         lay = self.model.meta.get("layout")
         f = frame_box(lay) if lay is not None else None
-        if f is None:
+        from_cache = f is None
+        if from_cache:
             f = self.model.source.data.get("layout_box")
         if f is not None:
             try:
                 x0, y_top, x1, y_bottom = (float(v) for v in f)
             except (TypeError, ValueError):
                 return None
+            if from_cache and self._is_text:
+                # 旧版本存档对自由居中/右对齐文本硬编码了 x0=0，读取缓存框时按真实笔画范围自愈
+                spec = self._spec()
+                if (spec.direction == DIR_H and spec.frame_width <= 0
+                        and spec.align in (ALIGN_CENTER, ALIGN_RIGHT)):
+                    bbox = self.model.local_bbox()
+                    if not bbox.is_empty and bbox.x0 < x0 - 0.5:
+                        x0 = min(x0, float(bbox.x0))
+                        if spec.align == ALIGN_RIGHT:
+                            x1 = max(float(bbox.x1), 0.0)
+                        else:
+                            x1 = max(x1, float(bbox.x1))
             if x1 > x0 and y_top > y_bottom:
                 return (x0, y_top, x1, y_bottom)
         return None
@@ -1489,14 +1502,15 @@ class ObjectGraphicsItem(TransformGraphicsItem):
         f = self._layout_box()
         if f is None:
             return None
-        _x0, y_top, x1, y_bottom = f
+        x0, y_top, x1, y_bottom = f
         spec = self._spec()
         fw = spec.frame_width
         fh = float(getattr(spec, "frame_height", 0.0) or 0.0)
         fid = str(getattr(spec, "flow_id", "") or "").strip()
         if fw > 0 or fh > 0 or fid:
-            w = fw if fw > 0 else max(x1, 5.0)
-            return QRectF(0.0, y_bottom, w, y_top - y_bottom)
+            if fw > 0:
+                return QRectF(0.0, y_bottom, fw, y_top - y_bottom)
+            return QRectF(x0, y_bottom, max(x1 - x0, 5.0), y_top - y_bottom)
         return None
 
     def _frame_rect_or_extent(self) -> QRectF:
@@ -1507,8 +1521,8 @@ class ObjectGraphicsItem(TransformGraphicsItem):
         f = self._layout_box()
         if f is None:
             return QRectF(0.0, -2.0, 10.0, 4.0)
-        _x0, y_top, x1, y_bottom = f
-        return QRectF(0.0, y_bottom, max(x1, 5.0), y_top - y_bottom)
+        x0, y_top, x1, y_bottom = f
+        return QRectF(x0, y_bottom, max(x1 - x0, 5.0), y_top - y_bottom)
 
     def _frame_handles(self) -> tuple[Handle, ...]:
         """本对象支持「宽度框」交互的手柄集合；不支持则空元组。
@@ -1637,6 +1651,9 @@ class ObjectGraphicsItem(TransformGraphicsItem):
             geom = self._frame_rect_or_extent()
         self._frame_start_w = float(geom.width())
         self._frame_last_w = self._frame_start_w
+        # 仅文本从无框宽(fw=0，非左对齐左缘 x0<0)首次拖出框宽时本地左缘会重置到 0
+        self._frame_start_x0 = float(geom.left()) if self._is_text else 0.0
+        self._frame_resized = False
         self._frame_start_h = float(geom.height())
         self._frame_last_h = self._frame_start_h
         self._frame_snap = snapshot_object(self.model)
@@ -1669,19 +1686,24 @@ class ObjectGraphicsItem(TransformGraphicsItem):
             new_w = max(self._TEXT_MIN_W, min(self._TEXT_MAX_W, new_w))
             if abs(new_w - self._frame_last_w) >= 0.25:
                 self._frame_last_w = new_w
+                self._frame_resized = True
                 cb = getattr(self.controller,
                              "table_frame_resizing" if self._is_markdown
                              else "text_frame_resizing", None)
                 if callable(cb):
                     cb(self.model, new_w)
-            # 变换预览（仅左缘手柄）——必须在重排之后套用：重排钩子里
-            # 的 sync_scene 会用模型变换重置 item 变换
-            if self._frame_handle in self._LEFT_HANDLES:
-                shift = self._frame_start_w - self._frame_last_w
-                new_t = AffineTransform.translate(shift, 0.0) @ self._start_transform
-                self._pending = new_t
-                self.setTransform(qtransform_from(new_t))
-                self.update()
+            # 变换预览：左缘手柄保持右缘不动；非左对齐自由文本首次拖出框宽时补偿 _frame_start_x0
+            # 必须在重排之后套用：重排钩子里的 sync_scene 会用模型变换重置 item 变换
+            if self._frame_resized:
+                if self._frame_handle in self._LEFT_HANDLES:
+                    shift = self._frame_start_x0 + (self._frame_start_w - self._frame_last_w)
+                else:
+                    shift = self._frame_start_x0
+                if abs(shift) > 1e-6 or self._frame_handle in self._LEFT_HANDLES:
+                    new_t = self._start_transform @ AffineTransform.translate(shift, 0.0)
+                    self._pending = new_t
+                    self.setTransform(qtransform_from(new_t))
+                    self.update()
             event.accept()
             return
         super().mouseMoveEvent(event)
@@ -1711,7 +1733,8 @@ class ObjectGraphicsItem(TransformGraphicsItem):
             )
             width_changed = (
                 self._frame_handle != Handle.B
-                and abs(self._frame_last_w - self._frame_start_w) >= 0.25
+                and (abs(self._frame_last_w - self._frame_start_w) >= 0.25
+                     or self._frame_resized)
             )
             transform_changed = (self._pending is not None
                                  and self._pending != self.model.transform)
@@ -1733,6 +1756,7 @@ class ObjectGraphicsItem(TransformGraphicsItem):
                 stack.endMacro()
             self._pending = None
             self._frame_snap = None
+            self._frame_resized = False
             event.accept()
             return
         super().mouseReleaseEvent(event)
