@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from typing import Optional
 
 from PySide6.QtCore import Qt, QTimer, Signal
@@ -38,8 +39,8 @@ from PySide6.QtWidgets import (
 from ..i18n import tr
 from ..perturb.params import LINE_PRESETS, PRESETS, PerturbParams
 from .icons import action_icon
-from .style import (fit_dialog_to_screen, localize_dialog_buttons, set_role,
-                    unify_inputs)
+from .style import (block_signals, fit_dialog_to_screen, localize_dialog_buttons,
+                    set_role, unify_inputs)
 
 _PRESET_ORDER = ["关闭", "轻微", "自然", "强烈", "自定义"]
 _LINE_PRESET_ITEMS: tuple[tuple[str, str], ...] = (
@@ -423,33 +424,39 @@ class PerturbPanel(QWidget):
         if lidx >= 0:
             self.line_preset_combo.setCurrentIndex(lidx)
 
-    def _load(self, p: PerturbParams) -> None:
+    @contextmanager
+    def _suppress_loading(self):
+        prev = self._loading
         self._loading = True
-        self.enable_check.setChecked(p.enabled)
-        for field, sp in self._spin.items():
-            sp.setValue(getattr(p, field))
-        self.intensity_spin.setValue(p.intensity)
-        self.intensity_slider.setValue(int(round(p.intensity * 100)))
-        self.seed_spin.setValue(int(p.seed))
-        self._sync_preset_combos(p)
-        self._loading = False
+        try:
+            yield
+        finally:
+            self._loading = prev
+
+    def _load(self, p: PerturbParams) -> None:
+        with self._suppress_loading():
+            self.enable_check.setChecked(p.enabled)
+            for field, sp in self._spin.items():
+                sp.setValue(getattr(p, field))
+            self.intensity_spin.setValue(p.intensity)
+            self.intensity_slider.setValue(int(round(p.intensity * 100)))
+            self.seed_spin.setValue(int(p.seed))
+            self._sync_preset_combos(p)
         self._update_seed_label()
         self._update_enabled_state()
 
     def _on_intensity_slider(self, value: int) -> None:
         if self._loading:
             return
-        self._loading = True
-        self.intensity_spin.setValue(value / 100.0)
-        self._loading = False
+        with self._suppress_loading():
+            self.intensity_spin.setValue(value / 100.0)
         self._on_changed()
 
     def _on_intensity_spin(self, value: float) -> None:
         if self._loading:
             return
-        self._loading = True
-        self.intensity_slider.setValue(int(round(value * 100)))
-        self._loading = False
+        with self._suppress_loading():
+            self.intensity_slider.setValue(int(round(value * 100)))
         self._on_changed()
 
     def _detect_preset(self, p: PerturbParams) -> str:
@@ -493,9 +500,8 @@ class PerturbPanel(QWidget):
             return
         self._params = self._collect()
         # 手动改动参数后同步刷新顶部预设与线条档位显示
-        self._loading = True
-        self._sync_preset_combos(self._params)
-        self._loading = False
+        with self._suppress_loading():
+            self._sync_preset_combos(self._params)
         self._update_enabled_state()
         self._debounce.start()      # 防抖：停顿后统一应用（flush 可立即落盘）
 
@@ -542,9 +548,8 @@ class PerturbPanel(QWidget):
         self.intensity_spin.setEnabled(active)
 
     def _update_seed_label(self) -> None:
-        self.seed_spin.blockSignals(True)
-        self.seed_spin.setValue(int(self._params.seed))
-        self.seed_spin.blockSignals(False)
+        with block_signals(self.seed_spin):
+            self.seed_spin.setValue(int(self._params.seed))
 
     # --------------------------------------------------------------- 接口
     def params(self) -> PerturbParams:
@@ -553,9 +558,8 @@ class PerturbPanel(QWidget):
     def set_size_hint(self, size_mm: float) -> None:
         self._size_hint = size_mm
         # 字号提示更新后重算预设反查显示，避免切换对象时错显为「自定义」
-        self._loading = True
-        self._sync_preset_combos(self._params)
-        self._loading = False
+        with self._suppress_loading():
+            self._sync_preset_combos(self._params)
 
     def set_mode(self, mode: str) -> None:
         """动态切换面板展示模式（``'text'`` / ``'vector'`` / ``'all'``）。"""
@@ -565,9 +569,8 @@ class PerturbPanel(QWidget):
         self._mode = target
         self._vector_only = target == "vector"
         self._apply_mode_layout()
-        self._loading = True
-        self._sync_preset_combos(self._params)
-        self._loading = False
+        with self._suppress_loading():
+            self._sync_preset_combos(self._params)
 
     def set_params(self, p: PerturbParams) -> None:
         self._params = p.clone()

@@ -43,6 +43,7 @@ from ..core.reference import (
     ReferenceItem,
 )
 from .controller import DocumentController
+from .style import block_signals
 from .style import set_role, unify_inputs
 
 _ALIGN_LABELS = {"fit": "适应页边距", "center": "页面居中"}
@@ -67,7 +68,6 @@ class ReferencePanel(QDockWidget):
         self.setObjectName("dock_reference")
         self.controller = controller
         self.setAllowedAreas(Qt.LeftDockWidgetArea | Qt.RightDockWidgetArea)
-        self._loading = False
         self._cached_ids: list[str] = []
 
         scroll = QScrollArea()
@@ -229,12 +229,11 @@ class ReferencePanel(QDockWidget):
 
     def _restore_selection(self, ids) -> None:
         want = set(ids)
-        self._loading = True
-        for i in range(self.list.count()):
-            it = self.list.item(i)
-            if it.data(Qt.UserRole) in want:
-                it.setSelected(True)
-        self._loading = False
+        with block_signals(self.list):
+            for i in range(self.list.count()):
+                it = self.list.item(i)
+                if it.data(Qt.UserRole) in want:
+                    it.setSelected(True)
         self._on_selection()
 
     def _ref_label(self, ref: ReferenceItem) -> str:
@@ -244,34 +243,32 @@ class ReferencePanel(QDockWidget):
                 f"[{tr(REFERENCE_KINDS.get(ref.kind, ref.kind))}{extra}]  {size}")
 
     def _rebuild(self) -> None:
-        self._loading = True
-        self.list.clear()
-        for ref in self.controller.doc.references:
-            label = self._ref_label(ref)
-            item = QListWidgetItem(label)
-            item.setToolTip(label)
-            item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
-            item.setCheckState(Qt.Checked if ref.visible else Qt.Unchecked)
-            item.setData(Qt.UserRole, ref.id)
-            self.list.addItem(item)
-        self._cached_ids = [r.id for r in self.controller.doc.references]
-        self._loading = False
+        with block_signals(self.list):
+            self.list.clear()
+            for ref in self.controller.doc.references:
+                label = self._ref_label(ref)
+                item = QListWidgetItem(label)
+                item.setToolTip(label)
+                item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+                item.setCheckState(Qt.Checked if ref.visible else Qt.Unchecked)
+                item.setData(Qt.UserRole, ref.id)
+                self.list.addItem(item)
+            self._cached_ids = [r.id for r in self.controller.doc.references]
 
     def _sync_rows(self) -> None:
         """集合未变时，只更新勾选状态等显示内容。"""
-        self._loading = True
-        for i in range(self.list.count()):
-            it = self.list.item(i)
-            ref = self.controller.doc.find_reference(it.data(Qt.UserRole))
-            if ref is None:
-                continue
-            want = Qt.Checked if ref.visible else Qt.Unchecked
-            if it.checkState() != want:
-                it.setCheckState(want)
-            label = self._ref_label(ref)
-            it.setText(label)
-            it.setToolTip(label)
-        self._loading = False
+        with block_signals(self.list):
+            for i in range(self.list.count()):
+                it = self.list.item(i)
+                ref = self.controller.doc.find_reference(it.data(Qt.UserRole))
+                if ref is None:
+                    continue
+                want = Qt.Checked if ref.visible else Qt.Unchecked
+                if it.checkState() != want:
+                    it.setCheckState(want)
+                label = self._ref_label(ref)
+                it.setText(label)
+                it.setToolTip(label)
 
     def selected_refs(self) -> list[ReferenceItem]:
         out = []
@@ -293,18 +290,17 @@ class ReferencePanel(QDockWidget):
         if not refs:
             return
         ref = refs[0]
-        self._loading = True
-        self.opacity.setValue(int(round(ref.opacity * 100)))
-        self.opacity_label.setText(f"{int(round(ref.opacity * 100))}%")
-        self.lock_check.setChecked(ref.locked)
-        self.snap_resize_check.setChecked(ref.snap_to_page)
-        self.angle_spin.setValue(current_angle(ref.transform))
-        self._loading = False
+        with block_signals(
+            self.opacity, self.lock_check, self.snap_resize_check, self.angle_spin
+        ):
+            self.opacity.setValue(int(round(ref.opacity * 100)))
+            self.opacity_label.setText(f"{int(round(ref.opacity * 100))}%")
+            self.lock_check.setChecked(ref.locked)
+            self.snap_resize_check.setChecked(ref.snap_to_page)
+            self.angle_spin.setValue(current_angle(ref.transform))
 
     def _on_angle(self) -> None:
         """把参考图旋转到指定角度（绝对值，非增量），走撤销栈。"""
-        if self._loading:
-            return
         want = self.angle_spin.value()
         for ref in self.selected_refs():
             cur = current_angle(ref.transform)
@@ -341,8 +337,6 @@ class ReferencePanel(QDockWidget):
                 {"transform": AffineTransform.translate(dx, dy) @ ref.transform})
 
     def _on_item_changed(self, item: QListWidgetItem) -> None:
-        if self._loading:
-            return
         ref = self.controller.doc.find_reference(item.data(Qt.UserRole))
         if ref is None:
             return
@@ -352,8 +346,6 @@ class ReferencePanel(QDockWidget):
                 ref, tr('显示参考图') if want else tr('隐藏参考图'), {"visible": want})
 
     def _on_opacity(self, value: int) -> None:
-        if self._loading:
-            return
         self.opacity_label.setText(f"{value}%")
         for ref in self.selected_refs():
             # 透明度属于显示微调，直接写入模型（不占撤销栈）
@@ -361,16 +353,12 @@ class ReferencePanel(QDockWidget):
         self.controller.notify()
 
     def _on_lock(self, checked: bool) -> None:
-        if self._loading:
-            return
         for ref in self.selected_refs():
             self.controller.edit_reference(
                 ref, tr('锁定参考图') if checked else tr('解锁参考图'),
                 {"locked": bool(checked)})
 
     def _on_snap_resize(self, checked: bool) -> None:
-        if self._loading:
-            return
         for ref in self.selected_refs():
             self.controller.edit_reference(
                 ref, tr('缩放吸附纸张边缘') if checked else tr('关闭缩放吸附'),
@@ -409,10 +397,9 @@ class ReferencePanel(QDockWidget):
         for i in range(self.list.count()):
             it = self.list.item(i)
             if it.data(Qt.UserRole) == ref.id:
-                self.list.blockSignals(True)
-                self.list.setCurrentItem(it)
-                self.list.blockSignals(False)
-                # blockSignals 挡掉了 itemSelectionChanged：手动同步一次
+                with block_signals(self.list):
+                    self.list.setCurrentItem(it)
+                # block_signals 挡掉了 itemSelectionChanged：手动同步一次
                 # 控件值，否则滑条/数值框仍是上一个参考图的值，
                 # 下一次拖动会把旧值写进新选中的参考图
                 self._on_selection()

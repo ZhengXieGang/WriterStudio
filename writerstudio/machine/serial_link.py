@@ -36,7 +36,7 @@ from .config import (
     PEN_SERVO_ANGLE,
     PEN_Z,
 )
-from .profile import MachineProfile, motion_time
+from .profile import MachineProfile
 
 RX_BUFFER_SIZE = 128          # GRBL 默认接收缓冲字节数
 STATUS_POLL_INTERVAL = 0.2    # 状态轮询间隔（秒），对齐 GRBL 上游推荐的 ≤ 5 Hz 上限
@@ -403,6 +403,10 @@ class GrblLink:
         self._bf_reported_used: int = 0
         self._motion_since_status: int = 0
         self._motion_queue_end_at: float = 0.0
+        # 追踪最近发出运动行的保守耗时，供 Bf 上报时按实际剩槽校准前瞻时间窗
+        self._recent_motion_dts: deque[float] = deque(maxlen=256)
+        # 当前作业开始时已存在于控制器规划器内的外部未知占槽数
+        self._initial_unknown_slots: int = 0
         # 串口原始收发调试日志（默认关闭，可通过 WRITERSTUDIO_SERIAL_LOG 开启）
         self._serial_log_lock = threading.Lock()
         self._serial_log_path: Optional[Path] = _resolve_serial_log_env()
@@ -627,8 +631,7 @@ class GrblLink:
 
     def _on_bytes(self, data: bytes) -> None:
         for byte in data:
-            ch = bytes([byte])
-            if ch == b"\n":
+            if byte == 10:  # b"\n"
                 if self._tag_buffer:
                     # 状态串没等到 '>' 就来了换行：残片作废，回到行模式，
                     # 否则后续正常行会被继续堆进 tag 缓冲而丢失
@@ -639,7 +642,7 @@ class GrblLink:
                 self._line_buffer.clear()
                 if line:
                     self._handle_line(line)
-            elif ch == b">":
+            elif byte == 62:  # b">"
                 # 状态串结束
                 body = bytes(self._tag_buffer) + b">"
                 self._tag_buffer.clear()
@@ -671,12 +674,28 @@ class GrblLink:
                                 0, self._planner_capacity - int(st.planner_avail))
                             self._bf_reported_used = used
                             self._est_planner_used = used
-                            if self._est_planner_used == 0:
+                            if used == 0:
                                 self._motion_queue_end_at = 0.0
+                                self._recent_motion_dts.clear()
+                                self._initial_unknown_slots = 0
+                            else:
+                                # _initial_unknown_slots 仅在 load_job 时初始化；运行期收到 Bf
+                                # 只允许衰减或清零，绝不从 0 凭空涨出正值（避免大槽位或续写序言误锁）
+                                if self._initial_unknown_slots > 0:
+                                    if len(self._recent_motion_dts) > 0 and used <= len(self._recent_motion_dts):
+                                        self._initial_unknown_slots = 0
+                                    else:
+                                        self._initial_unknown_slots = min(self._initial_unknown_slots, used)
+                                if self._initial_unknown_slots == 0 and self._recent_motion_dts:
+                                    n_use = min(used, len(self._recent_motion_dts))
+                                    bf_sec = sum(list(self._recent_motion_dts)[-n_use:])
+                                    self._motion_queue_end_at = time.monotonic() + bf_sec
                         if name == "idle":
                             self._motion_queue_end_at = 0.0
                             self._est_planner_used = 0
                             self._bf_reported_used = 0
+                            self._recent_motion_dts.clear()
+                            self._initial_unknown_slots = 0
                         paused = self._paused
                         job_active = (self._job_lines > 0
                                       and not self._finish_announced)
@@ -695,6 +714,8 @@ class GrblLink:
                             self._est_planner_used = 0
                             self._bf_reported_used = 0
                             self._motion_queue_end_at = 0.0
+                            self._recent_motion_dts.clear()
+                            self._initial_unknown_slots = 0
                     if mapped is not None:
                         if mapped is State.ALARM:
                             self._set_state(State.ALARM)
@@ -711,12 +732,12 @@ class GrblLink:
                 else:
                     self._log_serial("RX-BAD", raw_status)
             else:
-                if self._tag_buffer or ch == b"<":
-                    if ch == b"<":
+                if self._tag_buffer or byte == 60:  # b"<"
+                    if byte == 60:
                         self._tag_buffer.clear()
-                    self._tag_buffer.extend(ch)
+                    self._tag_buffer.append(byte)
                 else:
-                    self._line_buffer.extend(ch)
+                    self._line_buffer.append(byte)
 
     def _handle_line(self, line: str) -> None:
         self._log_serial("RX", line)
@@ -759,6 +780,8 @@ class GrblLink:
                 self._bf_reported_used = 0
                 self._motion_since_status = 0
                 self._motion_queue_end_at = 0.0
+                self._recent_motion_dts.clear()
+                self._initial_unknown_slots = 0
             self._set_state(State.ALARM)
             self._on_ack()
             if cp is not None:
@@ -829,6 +852,8 @@ class GrblLink:
             self._motion_since_status = 0
             self._last_poll = 0.0
             self._motion_queue_end_at = 0.0
+            self._recent_motion_dts.clear()
+            self._initial_unknown_slots = 0
         self._job_home = None
         self.profile = None
 
@@ -932,7 +957,6 @@ class GrblLink:
                 dwell = val
         if has_g4 and dwell > 0:
             return (True, dwell)
-        accel = float(getattr(self.profile, "accel_xy", 0.0) or 0.0) if self.profile else 0.0
         max_xy = float(getattr(self.profile, "max_rate_xy", 0.0) or 0.0) if self.profile else 0.0
         if has_xy:
             dist = math.hypot(nx - ox, ny - oy)
@@ -941,10 +965,8 @@ class GrblLink:
                 est = dist / (feed / 60.0)
             else:
                 feed = f_val if f_val and f_val > 0 else 4400.0
-                if accel > 0:
-                    est = motion_time(dist, feed, accel) * 0.85
-                else:
-                    est = dist / (feed / 60.0) * 0.85
+                # 连续插补微线段不做独立起停加速惩罚，避免将 0.025mm 段高估数十倍导致饥饿停机
+                est = dist / (feed / 60.0) * 0.85
             return (True, est)
         if has_z:
             dz = abs(nz - oz)
@@ -991,15 +1013,18 @@ class GrblLink:
             self._finish_announced = False
             self._all_acked_at = 0.0
             self._motion_queue_end_at = 0.0
+            self._recent_motion_dts.clear()
             if (self._planner_capacity > 0 and self.status is not None
                     and self.status.planner_avail is not None):
                 used = max(
                     0, self._planner_capacity - int(self.status.planner_avail))
                 self._bf_reported_used = used
                 self._est_planner_used = used
+                self._initial_unknown_slots = used
             else:
                 self._est_planner_used = 0
                 self._bf_reported_used = 0
+                self._initial_unknown_slots = 0
             self._motion_since_status = 0
             self._paused = False
             self._tracker.reset()
@@ -1073,6 +1098,8 @@ class GrblLink:
                             self._finish_announced = True
                             self._all_acked_at = 0.0
                             self._motion_queue_end_at = 0.0
+                            self._recent_motion_dts.clear()
+                            self._initial_unknown_slots = 0
                             self._est_planner_used = 0
                             self._bf_reported_used = 0
                             self._motion_since_status = 0
@@ -1094,31 +1121,26 @@ class GrblLink:
                     is_motion, dt = self._estimate_line_duration(line)
                     now = time.monotonic()
                     if is_motion:
-                        st = self.status
+                        queued_sec = max(0.0, self._motion_queue_end_at - now)
                         if self._planner_capacity > 0:
-                            # 路径 A（固件上报 Bf）：实报满槽立即挡住；未实报满槽时，
-                            # 长线段在 max_planner_queued 处刹住压低暂停延迟，短线段在
-                            # 时间窗内最多放行到 capacity - 2 避免 5 Hz 轮询卡死吞吐
-                            queued_sec = max(0.0, self._motion_queue_end_at - now)
-                            soft_cap = max(self.max_planner_queued, self._planner_capacity - 2)
-                            if (self._bf_reported_used >= self.max_planner_queued
-                                    or (self._est_planner_used >= self.max_planner_queued
-                                        and ((self.lookahead_seconds > 0
-                                              and queued_sec >= self.lookahead_seconds)
-                                             or self._est_planner_used >= soft_cap))):
-                                if self._claim_status_poll_locked(now, ACTIVE_STATUS_POLL_INTERVAL):
+                            # 路径 A（固件上报 Bf）：
+                            # 1) 若作业开始前控制器内已存在外部未知占槽且达低水位，保守等待排空；
+                            # 2) 已知作业运动流仅按前瞻时间窗限流——短碎线段总耗时极小，
+                            #    直接交给 GRBL 原生 128B 字符计数背压保持全速零饥饿；
+                            #    中长线段达到 lookahead_seconds 立刻刹住压低暂停延迟。
+                            if ((self._initial_unknown_slots > 0
+                                 and self._est_planner_used >= self.max_planner_queued)
+                                    or (self.lookahead_seconds > 0
+                                        and queued_sec >= self.lookahead_seconds)):
+                                if self._claim_status_poll_locked(
+                                        now, ACTIVE_STATUS_POLL_INTERVAL):
                                     ask_status = True
                                 line = None
                         elif self.lookahead_seconds > 0:
-                            # 路径 B（无 Bf）：Run 态用时间窗限流，起步/Idle 达 max_planner_queued 时按共享限频发 ? 校准状态
-                            if st is not None and st.state == "Run":
-                                queued_sec = max(0.0, self._motion_queue_end_at - now)
-                                if queued_sec >= self.lookahead_seconds:
-                                    return
-                            elif self._motion_since_status >= self.max_planner_queued:
-                                if self._claim_status_poll_locked(now, ACTIVE_STATUS_POLL_INTERVAL):
-                                    ask_status = True
-                                line = None
+                            # 路径 B（无 Bf）：统一使用时间窗限流（2ms 精度自动推进），
+                            # 彻底消除 Idle 态按 max_planner_queued 锁死 200ms 的 20 行/秒死锁。
+                            if queued_sec >= self.lookahead_seconds:
+                                return
                     if line is None:
                         pass
                     else:
@@ -1129,6 +1151,7 @@ class GrblLink:
                             self._est_planner_used += 1
                             self._motion_since_status += 1
                             self._motion_queue_end_at = max(now, self._motion_queue_end_at) + dt
+                            self._recent_motion_dts.append(dt)
                         self._pending.append((need, False))
                         self._job_total += 1
                         self._tracker.feed(line)
@@ -1550,6 +1573,8 @@ class GrblLink:
                     self._resume_move_needed = False
 
             self._motion_queue_end_at = 0.0
+            self._recent_motion_dts.clear()
+            self._initial_unknown_slots = 0
             self._est_planner_used = 0
             self._bf_reported_used = 0
             self._motion_since_status = 0
@@ -1650,6 +1675,8 @@ class GrblLink:
             self._finish_announced = False
             self._all_acked_at = 0.0
             self._motion_queue_end_at = 0.0
+            self._recent_motion_dts.clear()
+            self._initial_unknown_slots = 0
             self._est_planner_used = 0
             self._bf_reported_used = 0
             self._motion_since_status = 0
@@ -1692,6 +1719,8 @@ class GrblLink:
             self._bf_reported_used = 0
             self._motion_since_status = 0
             self._motion_queue_end_at = 0.0
+            self._recent_motion_dts.clear()
+            self._initial_unknown_slots = 0
             self._tracker.reset()
             self._pen_cfg = None
         self.realtime(grbl.CMD_SOFT_RESET)

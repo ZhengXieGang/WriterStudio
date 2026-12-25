@@ -49,8 +49,8 @@ from ..core.document import (
     normalized_guide,
 )
 from ..page_presets import PagePreset, PagePresetStore
-from .style import (ask_yes_no, localize_dialog_buttons, set_role, spin,
-                    unify_inputs)
+from .style import (ask_yes_no, block_signals, localize_dialog_buttons, set_role,
+                    spin, unify_inputs)
 
 _CUSTOM_LABEL = "自定义尺寸"
 
@@ -392,25 +392,24 @@ class PageSetupDialog(QDialog):
 
     # --------------------------------------------------------------- 预设列表
     def _reload_presets(self) -> None:
-        self.preset_combo.blockSignals(True)
-        self.preset_combo.clear()
-        self.preset_combo.addItem(tr(_CUSTOM_LABEL), "")
-        for p in self.store.builtin():
-            self.preset_combo.addItem(
-                f"{tr(p.name)}  ({p.width:g}×{p.height:g})", p.name)
-        users = self.store.user()
-        if users:
-            self.preset_combo.insertSeparator(self.preset_combo.count())
-            for p in users:
+        with block_signals(self.preset_combo):
+            self.preset_combo.clear()
+            self.preset_combo.addItem(tr(_CUSTOM_LABEL), "")
+            for p in self.store.builtin():
                 self.preset_combo.addItem(
-                    f"{p.name}  ({p.width:g}×{p.height:g})", p.name)
-        idx = self.preset_combo.findData(self._preset_name)
-        if idx < 0 and self._preset_name:
-            # 预设可能已被删除 → 退化为自定义尺寸，避免保留失效名字
-            self._preset_name = ""
-            idx = 0
-        self.preset_combo.setCurrentIndex(max(0, idx))
-        self.preset_combo.blockSignals(False)
+                    f"{tr(p.name)}  ({p.width:g}×{p.height:g})", p.name)
+            users = self.store.user()
+            if users:
+                self.preset_combo.insertSeparator(self.preset_combo.count())
+                for p in users:
+                    self.preset_combo.addItem(
+                        f"{p.name}  ({p.width:g}×{p.height:g})", p.name)
+            idx = self.preset_combo.findData(self._preset_name)
+            if idx < 0 and self._preset_name:
+                # 预设可能已被删除 → 退化为自定义尺寸，避免保留失效名字
+                self._preset_name = ""
+                idx = 0
+            self.preset_combo.setCurrentIndex(max(0, idx))
 
     def _current_landscape(self) -> bool:
         return bool(self.orient_combo.currentData())
@@ -425,13 +424,10 @@ class PageSetupDialog(QDialog):
         if p is None:
             return
         w, h = p.oriented(self._current_landscape())
-        self.width_spin.blockSignals(True)
-        self.height_spin.blockSignals(True)
-        self.width_spin.setValue(w)
-        self.height_spin.setValue(h)
-        self.margin_spin.setValue(p.margin)
-        self.width_spin.blockSignals(False)
-        self.height_spin.blockSignals(False)
+        with block_signals(self.width_spin, self.height_spin):
+            self.width_spin.setValue(w)
+            self.height_spin.setValue(h)
+            self.margin_spin.setValue(p.margin)
         self._update_info()
 
     def _on_orientation(self) -> None:
@@ -442,20 +438,16 @@ class PageSetupDialog(QDialog):
         # 自定义尺寸：交换宽高
         w, h = self.width_spin.value(), self.height_spin.value()
         if (w > h) != landscape:
-            self.width_spin.blockSignals(True)
-            self.height_spin.blockSignals(True)
-            self.width_spin.setValue(h)
-            self.height_spin.setValue(w)
-            self.width_spin.blockSignals(False)
-            self.height_spin.blockSignals(False)
+            with block_signals(self.width_spin, self.height_spin):
+                self.width_spin.setValue(h)
+                self.height_spin.setValue(w)
         self._update_info()
 
     def _on_manual_size(self) -> None:
         # 手动改尺寸即视为自定义
         if self.preset_combo.currentIndex() != 0:
-            self.preset_combo.blockSignals(True)
-            self.preset_combo.setCurrentIndex(0)
-            self.preset_combo.blockSignals(False)
+            with block_signals(self.preset_combo):
+                self.preset_combo.setCurrentIndex(0)
             self._preset_name = ""
         self._update_info()
 
@@ -539,16 +531,11 @@ class PageSetupDialog(QDialog):
         # 旋转后页面尺寸与辅助线方向已变，刷新控件与缓存旋转角
         page = self._page
         self._guide_rotation = int((normalized_guide(page.guide) or default_guide()).get("rotation", 0) or 0)
-        self.width_spin.blockSignals(True)
-        self.height_spin.blockSignals(True)
-        self.width_spin.setValue(page.width)
-        self.height_spin.setValue(page.height)
-        self.width_spin.blockSignals(False)
-        self.height_spin.blockSignals(False)
-        self._landscape = page.width > page.height
-        self.orient_combo.blockSignals(True)
-        self.orient_combo.setCurrentIndex(0 if self._landscape else 1)
-        self.orient_combo.blockSignals(False)
+        with block_signals(self.width_spin, self.height_spin, self.orient_combo):
+            self.width_spin.setValue(page.width)
+            self.height_spin.setValue(page.height)
+            self._landscape = page.width > page.height
+            self.orient_combo.setCurrentIndex(0 if self._landscape else 1)
         self._update_info()
 
     # --------------------------------------------------------------- 预设管理

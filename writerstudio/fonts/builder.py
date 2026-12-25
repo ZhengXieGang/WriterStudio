@@ -288,6 +288,53 @@ def regenerate_text_object(obj: DocumentObject, manager: FontManager) -> bool:
     return True
 
 
+def clean_object_name(name: str, fallback: str = "") -> str:
+    """清洗对象显示名（去除 PUA 与控制字符）；空或仅剩「文本：」前缀时返回占位名。"""
+    disp = sanitize_display_name(name or "")
+    if disp in ("", "文本：", "文本:", "Text:", "Text："):
+        if fallback:
+            return fallback
+        from ..i18n import tr
+        return tr("文本")
+    return disp
+
+
+def text_layout_box(obj: DocumentObject) -> Optional[tuple[float, float, float, float]]:
+    """取得文本对象本地排版框 ``(x0, y_top, x1, y_bottom)``（单一真相源）。
+
+    优先取 ``meta["layout"]``；重开文档后回退到 ``source.data["layout_box"]``。
+    对于旧版存档中自由居中/右对齐横排文本硬编码 ``x0 = 0`` 的脏数据，按真实笔画
+    包围盒左缘校准，确保选框与对齐/框宽切换位置补偿使用完全一致的几何。
+    """
+    if obj.source.kind != SOURCE_KIND_TEXT:
+        return None
+    lay = obj.meta.get("layout")
+    f = frame_box(lay) if lay is not None else None
+    from_cache = f is None
+    if from_cache:
+        f = obj.source.data.get("layout_box")
+    if f is None:
+        return None
+    try:
+        x0, y_top, x1, y_bottom = (float(v) for v in f)
+    except (TypeError, ValueError):
+        return None
+    if from_cache:
+        spec = TextSpec.from_data(obj.source.data)
+        if (spec.direction == DIR_H and spec.frame_width <= 0
+                and spec.align in (ALIGN_CENTER, ALIGN_RIGHT)):
+            bbox = obj.local_bbox()
+            if not bbox.is_empty and bbox.x0 < x0 - 0.5:
+                x0 = min(x0, float(bbox.x0))
+                if spec.align == ALIGN_RIGHT:
+                    x1 = max(float(bbox.x1), 0.0)
+                else:
+                    x1 = max(x1, float(bbox.x1))
+    if x1 > x0 and y_top > y_bottom:
+        return (x0, y_top, x1, y_bottom)
+    return None
+
+
 def _text_box_x0(obj: DocumentObject) -> Optional[float]:
     """取得文本对象在本地坐标下的文本框左缘 x0（用于对齐/框宽切换时补偿位置）。"""
     if obj.source.kind != SOURCE_KIND_TEXT:
@@ -295,25 +342,10 @@ def _text_box_x0(obj: DocumentObject) -> Optional[float]:
     spec = TextSpec.from_data(obj.source.data)
     if spec.direction != DIR_H or spec.frame_width > 0:
         return 0.0
-    lay = obj.meta.get("layout")
-    if lay is not None:
-        f = frame_box(lay)
-        if f is not None:
-            return float(f[0])
-    raw_box = obj.source.data.get("layout_box")
-    x0: Optional[float] = None
-    if raw_box is not None:
-        try:
-            x0 = float(raw_box[0])
-        except (TypeError, ValueError, IndexError):
-            x0 = None
+    box = text_layout_box(obj)
+    if box is not None:
+        return float(box[0])
     bbox = obj.local_bbox()
-    if spec.align in (ALIGN_CENTER, ALIGN_RIGHT) and not bbox.is_empty:
-        # 旧存档可能持久化的坏 layout_box[0] == 0.0，若墨迹明显偏左则采用真实 bbox.x0
-        if x0 is None or bbox.x0 < x0 - 0.5:
-            return float(bbox.x0)
-    if x0 is not None:
-        return x0
     if not bbox.is_empty:
         return float(bbox.x0)
     return 0.0

@@ -24,6 +24,7 @@
 只给 min-height 会被内容撑高（历史教训）。
 """
 
+from contextlib import contextmanager
 from weakref import WeakKeyDictionary
 
 from PySide6.QtCore import QEvent, QObject, QRect, QSize, Qt, QTimer
@@ -348,6 +349,17 @@ def _field_qss(height: int, pad: int) -> str:
         f"{focus} {{"
         f" border: 1px solid palette(highlight); }}"
     )
+
+
+@contextmanager
+def block_signals(*objects: QObject):
+    """异常安全地临时屏蔽一组 QObject 的信号，退出时还原各自的原始状态。"""
+    prev = [(obj, obj.blockSignals(True)) for obj in objects if obj is not None]
+    try:
+        yield
+    finally:
+        for obj, was_blocked in reversed(prev):
+            obj.blockSignals(was_blocked)
 
 
 def _apply_field_qss(root: QWidget, height: int, pad: int) -> None:

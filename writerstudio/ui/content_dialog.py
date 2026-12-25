@@ -65,7 +65,7 @@ from ..fonts.manager import FontManager
 from ..perturb.engine import perturb_strokes
 from . import filedialog
 from .perturb_panel import PerturbPanel
-from .style import (fit_dialog_to_screen, localize_dialog_buttons,
+from .style import (block_signals, fit_dialog_to_screen, localize_dialog_buttons,
                     set_role, spin, unify_inputs)
 from .theme import THEME_DARK, current_theme, semantic_color, theme_active
 
@@ -477,8 +477,9 @@ class ContentDialog(QDialog):
         vp_lay.addWidget(self.vector_preview, 1)
 
         self._body_splitter.addWidget(self.vector_preview_panel)
-        self._body_splitter.setStretchFactor(0, 5)
-        self._body_splitter.setStretchFactor(1, 6)
+        # 左栏保持参数区最小需求宽度，额外窗口空间全部交给右侧矢量预览
+        self._body_splitter.setStretchFactor(0, 0)
+        self._body_splitter.setStretchFactor(1, 1)
         self.vector_preview_panel.setVisible(False)
         root.addWidget(self._body_splitter, 1)
 
@@ -999,11 +1000,10 @@ class ContentDialog(QDialog):
             try:
                 from ..content.pdf_import import pdf_page_count
                 total = pdf_page_count(path)
-                self.pdf_page.blockSignals(True)
-                self.pdf_page.setRange(1, max(1, total))
-                if self.pdf_page.value() > total:
-                    self.pdf_page.setValue(1)
-                self.pdf_page.blockSignals(False)
+                with block_signals(self.pdf_page):
+                    self.pdf_page.setRange(1, max(1, total))
+                    if self.pdf_page.value() > total:
+                        self.pdf_page.setValue(1)
                 self.pdf_pages_label.setText(trf("共 {v0} 页", v0=total))
             except Exception:
                 self.pdf_pages_label.setText("")
@@ -1022,22 +1022,21 @@ class ContentDialog(QDialog):
     def _on_dxf_path_changed(self) -> None:
         path = self.dxf_path.text().strip()
         cur_layer = self.dxf_layer.currentData()
-        self.dxf_layer.blockSignals(True)
-        self.dxf_layer.clear()
-        self.dxf_layer.addItem(tr("全部开启图层"), "")
-        if path and Path(path).is_file():
-            try:
-                from ..content.dxf_import import inspect_dxf
-                info = inspect_dxf(path)
-                for lname in info.get("layers", []):
-                    self.dxf_layer.addItem(lname, lname)
-            except Exception:
-                pass
-        if cur_layer:
-            idx = self.dxf_layer.findData(cur_layer)
-            if idx >= 0:
-                self.dxf_layer.setCurrentIndex(idx)
-        self.dxf_layer.blockSignals(False)
+        with block_signals(self.dxf_layer):
+            self.dxf_layer.clear()
+            self.dxf_layer.addItem(tr("全部开启图层"), "")
+            if path and Path(path).is_file():
+                try:
+                    from ..content.dxf_import import inspect_dxf
+                    info = inspect_dxf(path)
+                    for lname in info.get("layers", []):
+                        self.dxf_layer.addItem(lname, lname)
+                except Exception:
+                    pass
+            if cur_layer:
+                idx = self.dxf_layer.findData(cur_layer)
+                if idx >= 0:
+                    self.dxf_layer.setCurrentIndex(idx)
         self._update_preview()
 
     def _select_kind(self, kind: str) -> None:
@@ -1271,8 +1270,11 @@ class ContentDialog(QDialog):
         if not was_visible and self.width() < 980:
             fit_dialog_to_screen(self, 1080, max(self.height(), 700))
         self._apply_splitter_sizes(force=not was_visible)
-        # 兜底 Wayland / Qt 异步 resizeEvent 后再校正一次，防止分栏比例冲掉左栏宽度
-        QTimer.singleShot(0, lambda: self._apply_splitter_sizes(force=False))
+        # 带接收者绑定：弹窗提前销毁时 Qt 自动取消延迟校正
+        QTimer.singleShot(0, self, self._ensure_splitter_sizes)
+
+    def _ensure_splitter_sizes(self) -> None:
+        self._apply_splitter_sizes(force=False)
 
     def _update_vector_preview_info(self, *_args) -> None:
         if self.vector_preview.stroke_count() <= 0:

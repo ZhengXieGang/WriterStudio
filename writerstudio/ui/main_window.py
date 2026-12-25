@@ -90,7 +90,6 @@ from ..machine.start_point import (
     MODE_CANVAS,
     MODE_ORIGIN,
     MODE_REGISTERED,
-    content_bbox,
 )
 from ..page_presets import PagePresetStore
 from ..content.stroke_edits import (
@@ -121,6 +120,7 @@ from .canvas import CanvasView
 from .style import (
     ask_save_discard_cancel,
     ask_yes_no,
+    block_signals,
     fit_dialog_to_screen,
     guard_wheel_until_focused,
 )
@@ -187,6 +187,7 @@ class MainWindow(QMainWindow):
         self._pen_read_pending = False   # 「读取当前笔位」等待状态回报
         self._pen_register_pending = False   # 「以当前笔位校准标记」等待状态回报
         self._origin_job_pending = False  # 「以机械原点为起点」等待状态回报后再现场生成作业
+        self._auto_register_send_pending = False  # 「发送前自动校准笔位」等待实时坐标回报
         # 未保存内容的定期快照（意外终止后可恢复；_mark_clean 会清掉）
         self._recovery_armed = False      # 本次会话是否已建立过快照
         # 当前项目文件在打开/上次保存时的磁盘指纹：保存前比对，被别的
@@ -209,11 +210,21 @@ class MainWindow(QMainWindow):
         self.controller.frame_resize_finish = self._flush_frame_resize
         self.controller.overflow_continue = self._continue_overflow_text
         self.controller.on_snapshot_restored = self._on_snapshot_restored
+        # 显式初始化运行期状态属性，避免全文件用 hasattr/getattr 盲猜
+        self.stroke_editor = None
+        self._stroke_bar = None
+        self._applying_global_perturb = False
+        self._axis_state = None
+        self._dock_widths_applied = False
+        self._restored_dock_state = False
+        self._saved_open_docks = None
+        self._session_only_overrides = None
         # 宽度/高度手柄拖动中的实时重排按帧限流（见 _queue_frame_reflow）
         self._frame_ref = None
         self._frame_timer = None
         self._frame_last_apply = 0.0
         self._frame_last_cost = 0.0   # 上次重排耗时(ms)，自适应限流用
+        self._frame_dirty = False
         self._frame_chain_snaps = None
         self._last_export_fmt = "gcode"
         self._last_stroke_width_mm = 0.35
@@ -839,12 +850,11 @@ class MainWindow(QMainWindow):
         idx = doc.current_page_index
         bar.setVisible(total > 1)
 
-        self._page_combo.blockSignals(True)
-        self._page_combo.clear()
-        for i in range(total):
-            self._page_combo.addItem(f"{i + 1}/{total}", i)
-        self._page_combo.setCurrentIndex(idx)
-        self._page_combo.blockSignals(False)
+        with block_signals(self._page_combo):
+            self._page_combo.clear()
+            for i in range(total):
+                self._page_combo.addItem(f"{i + 1}/{total}", i)
+            self._page_combo.setCurrentIndex(idx)
 
         self.act_prev_page.setEnabled(idx > 0)
         self.act_next_page.setEnabled(idx < total - 1)
@@ -866,6 +876,7 @@ class MainWindow(QMainWindow):
                 badge.setToolTip("")
 
     def _on_page_changed(self, _idx: int) -> None:
+        self._auto_register_send_pending = False
         self.canvas.sync_scene()
         self._refresh_object_panel()
         self._refresh_selection()
@@ -1004,7 +1015,7 @@ class MainWindow(QMainWindow):
 
     def _restyle_stroke_bar(self) -> None:
         """笔画编辑浮条跟随主题配色（深/浅色下都不突兀，可热切换）。"""
-        if not hasattr(self, "_stroke_bar"):
+        if self._stroke_bar is None:
             return
         self._stroke_bar.setStyleSheet(stroke_bar_qss())
 
@@ -1166,6 +1177,7 @@ class MainWindow(QMainWindow):
         self.machine_panel.movePenRequested.connect(self._on_move_pen_to_marker)
         self.machine_panel.statusUpdated.connect(self._on_machine_status_for_marker)
         self.machine_panel.statusUpdated.connect(self._on_machine_status_for_send)
+        self.machine_panel.linkEventReceived.connect(self._on_machine_link_event)
         self.machine_panel.axisOptionsChanged.connect(self._on_machine_config_changed)
         # 能力探测结果：持久化 + 回填到 link（下次启动未重连前，
         # 耗时估算/进给建议仍可用上一台的档案）
@@ -1223,17 +1235,15 @@ class MainWindow(QMainWindow):
         for panel, action in pairs:
             if panel is None or action is None:
                 continue
-            action.blockSignals(True)
-            action.setChecked(not panel.isHidden())
-            action.blockSignals(False)
+            with block_signals(action):
+                action.setChecked(not panel.isHidden())
             panel.visibilityChanged.connect(
                 lambda _visible, a=action, p=panel: self._sync_panel_action(a, p))
 
     @staticmethod
     def _sync_panel_action(action, panel) -> None:
-        action.blockSignals(True)
-        action.setChecked(not panel.isHidden())
-        action.blockSignals(False)
+        with block_signals(action):
+            action.setChecked(not panel.isHidden())
 
     def _toggle_machine_panel(self, checked: bool) -> None:
         self.machine_dock.setVisible(checked)
@@ -1254,7 +1264,7 @@ class MainWindow(QMainWindow):
             for d in open_docks:
                 d.setVisible(False)
         else:
-            restore = getattr(self, "_saved_open_docks", None) or list(docks)
+            restore = self._saved_open_docks or list(docks)
             for d in restore:
                 if d is not None:
                     d.setVisible(True)
@@ -1284,11 +1294,8 @@ class MainWindow(QMainWindow):
                     seen.add(id(co))
                     target_objs.append(co)
         pre = {id(o): snapshot_object(o) for o in target_objs}
-        for o in objs:
-            apply_perturb(o, params, self.font_manager)
         for o in target_objs:
-            if o not in objs:
-                apply_perturb(o, params, self.font_manager)
+            apply_perturb(o, params, self.font_manager)
         for fid in flow_ids:
             reflow_flow_chain(self.controller.doc, fid, self.font_manager)
         entries = [(o, pre[id(o)], snapshot_object(o)) for o in target_objs]
@@ -1303,7 +1310,7 @@ class MainWindow(QMainWindow):
 
     def _sync_global_perturb_on_history(self, _idx: int) -> None:
         """撤销/重做或外部命令改动对象后同步全局面板，防止陈旧面板状态反写对象。"""
-        if getattr(self, "_applying_global_perturb", False):
+        if self._applying_global_perturb:
             return
         try:
             self.global_perturb.cancel_pending()
@@ -1365,6 +1372,7 @@ class MainWindow(QMainWindow):
         # 新页面重算；构造期 machine_panel 尚未创建，恢复设置时统一初始化
         if getattr(self, "machine_panel", None) is not None:
             self._update_canvas_origin_marker()
+            self._refresh_pen_marker_canvas()
 
     def _on_clean_changed(self, clean: bool) -> None:
         if clean:
@@ -1377,32 +1385,28 @@ class MainWindow(QMainWindow):
         self._status_zoom.setText(f"{z * 100:.0f}%")
 
     def _refresh_object_panel(self) -> None:
-        self.obj_list.blockSignals(True)
-        self.obj_list.clear()
-        for obj in self.controller.doc.objects:
-            label = self._object_item_label(obj)
-            item = QListWidgetItem(label)
-            item.setToolTip(label)
-            item.setData(Qt.UserRole, obj.id)
-            item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
-            item.setCheckState(Qt.Checked if obj.visible else Qt.Unchecked)
-            self.obj_list.addItem(item)
-        self.obj_list.blockSignals(False)
+        with block_signals(self.obj_list):
+            self.obj_list.clear()
+            for obj in self.controller.doc.objects:
+                label = self._object_item_label(obj)
+                item = QListWidgetItem(label)
+                item.setToolTip(label)
+                item.setData(Qt.UserRole, obj.id)
+                item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+                item.setCheckState(Qt.Checked if obj.visible else Qt.Unchecked)
+                self.obj_list.addItem(item)
         self._refresh_selection()
 
     @staticmethod
     def _object_item_label(obj) -> str:
-        from ..fonts.builder import sanitize_display_name
+        from ..fonts.builder import clean_object_name
         flags = []
         if not obj.visible:
             flags.append(tr("隐藏"))
         if obj.locked:
             flags.append(tr("锁定"))
         suffix = ("  [" + "/".join(flags) + "]") if flags else ""
-        # 兼容旧版项目文件中已经写入的含 PUA 乱码对象名，展示前统一清洗兜底
-        disp_name = sanitize_display_name(obj.name or "")
-        if disp_name in ("", "文本：", "文本:", "Text:", "Text："):
-            disp_name = tr("文本")
+        disp_name = clean_object_name(obj.name or "")
         return trf('{v0}  ({v1} 笔){v2}', v0=disp_name, v1=len(obj.local_strokes), v2=suffix)
 
     def _on_object_item_changed(self, item) -> None:
@@ -1417,22 +1421,20 @@ class MainWindow(QMainWindow):
 
     def _refresh_selection(self) -> None:
         selected = {o.id for o in self.canvas.selected_objects()}
-        self.obj_list.blockSignals(True)
-        for i in range(self.obj_list.count()):
-            it = self.obj_list.item(i)
-            it.setSelected(it.data(Qt.UserRole) in selected)
-        self.obj_list.blockSignals(False)
+        with block_signals(self.obj_list):
+            for i in range(self.obj_list.count()):
+                it = self.obj_list.item(i)
+                it.setSelected(it.data(Qt.UserRole) in selected)
 
     def _on_panel_selection(self) -> None:
         ids = [it.data(Qt.UserRole) for it in self.obj_list.selectedItems()]
         scene = self.canvas.scene()
-        scene.blockSignals(True)
-        scene.clearSelection()
-        for oid in ids:
-            item = self.canvas._items.get(oid)
-            if item is not None:
-                item.setSelected(True)
-        scene.blockSignals(False)
+        with block_signals(scene):
+            scene.clearSelection()
+            for oid in ids:
+                item = self.canvas._items.get(oid)
+                if item is not None:
+                    item.setSelected(True)
         self.controller.notify_selection()
 
     # ---------------------------------------------------------------- commands
@@ -2035,6 +2037,7 @@ class MainWindow(QMainWindow):
 
     def _on_frame_resize_begin(self, obj) -> None:
         """拖动文本框边缘手柄前：若该框属于串联链，快照整链以便松手整步撤销。"""
+        self._frame_dirty = False
         if obj.source.kind == "text":
             fid = str(obj.source.data.get("flow_id", "") or "").strip()
             if fid:
@@ -2079,6 +2082,7 @@ class MainWindow(QMainWindow):
             self._reflow_text_height(obj, val)
         else:
             self._reflow_text(obj, val)
+        self._frame_dirty = True
         self._frame_last_cost = (time.monotonic() - t0) * 1000.0
 
     def _flush_frame_resize(self, model=None, pending=None) -> bool:
@@ -2087,13 +2091,17 @@ class MainWindow(QMainWindow):
             self._frame_timer.stop()
         self._apply_frame_reflow()
         self._frame_ref = None
+        dirty = self._frame_dirty
+        self._frame_dirty = False
         snaps = self._frame_chain_snaps
         self._frame_chain_snaps = None
         if model is not None and model.source.kind == "text":
             fid = str(model.source.data.get("flow_id", "") or "").strip()
             if fid and snaps:
-                reflow_flow_chain(self.controller.doc, fid, self.font_manager)
                 has_t = (pending is not None and pending != model.transform)
+                if not dirty and not has_t:
+                    return True
+                reflow_flow_chain(self.controller.doc, fid, self.font_manager)
                 label = tr("调整串联文本框")
                 stack = self.controller.undo_stack
                 stack.beginMacro(label)
@@ -2234,7 +2242,7 @@ class MainWindow(QMainWindow):
                 self.statusBar().showMessage(
                     tr("请先选择一个对象，再进入笔画编辑。"), 4000)
                 return
-            if not hasattr(self, "stroke_editor"):
+            if self.stroke_editor is None:
                 self._build_stroke_editor()
             se = self.stroke_editor
             se.attach(objs[0])
@@ -2250,15 +2258,14 @@ class MainWindow(QMainWindow):
             self._exit_stroke_edit()
 
     def _exit_stroke_edit(self) -> None:
-        if hasattr(self, "stroke_editor") and self.stroke_editor.active:
+        if self.stroke_editor is not None and self.stroke_editor.active:
             self.stroke_editor.detach()
             self.canvas.viewport().unsetCursor()
             self._stroke_bar.hide()
             self.canvas.viewport().update()
         if self.act_stroke_edit.isChecked():
-            self.act_stroke_edit.blockSignals(True)
-            self.act_stroke_edit.setChecked(False)
-            self.act_stroke_edit.blockSignals(False)
+            with block_signals(self.act_stroke_edit):
+                self.act_stroke_edit.setChecked(False)
 
     # 这些来源的笔画由源内容重新生成（调扰动/换种子/打开项目都会重渲染），
     # 手工编辑必须记进编辑层，否则会被重生成冲刷掉
@@ -2363,7 +2370,7 @@ class MainWindow(QMainWindow):
 
     def _delete_selected_stroke(self) -> None:
         se = self.stroke_editor
-        if hasattr(self, "stroke_editor") and se.active:
+        if se is not None and se.active:
             if not se.delete_selected():
                 self.statusBar().showMessage(tr("请先点选一条笔画。"), 3000)
 
@@ -2784,6 +2791,8 @@ class MainWindow(QMainWindow):
     ) -> int:
         # 先恢复外部字体目录，再做按需重生成（缺笔画/旧版缺框几何时重渲染）
         self._loaded_ready = False
+        self._auto_register_send_pending = False
+        self._origin_job_pending = False
         added_fonts = 0
         for d in project.search_dirs:
             try:
@@ -2857,6 +2866,8 @@ class MainWindow(QMainWindow):
     def _new_project(self) -> None:
         if not self._confirm_discard():
             return
+        self._auto_register_send_pending = False
+        self._origin_job_pending = False
         w, h = self.settings.page_size((297.0, 210.0))
         doc = Document(page=PageSpec(width=w, height=h,
                                      margin=self.settings.page_margin(10.0),
@@ -3103,6 +3114,9 @@ class MainWindow(QMainWindow):
         self.settings.set_page_preset_name(new.preset_name)
         self.canvas._update_scene_rect()
         self.canvas.fit_page()
+        if duplex_changed:
+            self._update_canvas_origin_marker()
+            self._refresh_pen_marker_canvas()
         self._refresh_page_bar()
         self.statusBar().showMessage(
             trf('页面：{v0:.0f}×{v1:.0f} mm', v0=new.width, v1=new.height)
@@ -3262,10 +3276,29 @@ class MainWindow(QMainWindow):
         swap, ix, iy = self._axis_opts()
         return machine_to_page(m, page.height, swap, ix, iy)
 
+    def _is_active_page_rotated_180(self) -> bool:
+        """当前活跃页是否开启了双面 180° 导出旋转。"""
+        return self.controller.doc.should_rotate_page_180()
+
+    def _canvas_page_to_machine(self, p):
+        """画布视角坐标 → 机器坐标（180° 导出页自动与画布正向编辑对齐）。"""
+        page = self.controller.doc.page
+        if self._is_active_page_rotated_180():
+            p = (page.width - p[0], page.height - p[1])
+        return self._page_to_machine(p)
+
+    def _machine_to_canvas_page(self, m):
+        """机器坐标 → 画布视角坐标（180° 导出页将原点与红点显示在对角）。"""
+        p = self._machine_to_page(m)
+        if self._is_active_page_rotated_180():
+            page = self.controller.doc.page
+            p = (page.width - p[0], page.height - p[1])
+        return p
+
     def _pen_marker_page(self, marker_m):
         if marker_m is None:
             return None
-        return self._machine_to_page(marker_m)
+        return self._machine_to_canvas_page(marker_m)
 
     def _on_machine_config_changed(self) -> None:
         """起点模式/坐标变化：重画起点标记与机械原点标注。"""
@@ -3289,12 +3322,13 @@ class MainWindow(QMainWindow):
         """
         cfg = self._machine_config()
         new_opts = (bool(cfg.swap_xy), bool(cfg.invert_x), bool(cfg.invert_y))
-        old_opts = getattr(self, "_axis_state", None)
+        old_opts = self._axis_state
         self._axis_state = new_opts
         if old_opts is None or old_opts == new_opts:
             return
         # 轴映射变更后使挂起的旧发送请求失效，并在初始化完成后标脏项目
         self._origin_job_pending = False
+        self._auto_register_send_pending = False
         sp = self.machine_panel.start_point
         if sp.pen_marker is None:
             if self._loaded_ready:
@@ -3344,16 +3378,14 @@ class MainWindow(QMainWindow):
         self.canvas.set_pen_marker(self._pen_marker_page(marker))
 
     def _update_canvas_origin_marker(self) -> None:
-        """机械原点标注：圆点恒画在纸张左上角，轴箭头按「坐标轴」修正。
+        """机械原点标注：未旋转时钉在纸张左上角；180° 双面导出页显示在画布右下角。
 
-        机械零点在线性轴修正下不动，圆点位置与对调/反转无关；X/Y 箭头
-        方向 = 机器 +X/+Y 单位向量经逆映射到页面的方向（与书写映射
-        :func:`page_to_machine` 一致）。不依赖起点/校准，因此拖动起点
-        不会带着它乱跑；纸张旋转后仍画在新页面的左上角。
+        圆点位置与 X/Y 轴箭头均经画布视角逆映射算出，保证用户在正向编辑
+        画布时看到的物理台面原点与倒放纸张后的实际机位一致。
         """
-        pos = self._machine_to_page((0.0, 0.0))
-        xd = tuple(b - a for a, b in zip(pos, self._machine_to_page((1.0, 0.0))))
-        yd = tuple(b - a for a, b in zip(pos, self._machine_to_page((0.0, 1.0))))
+        pos = self._machine_to_canvas_page((0.0, 0.0))
+        xd = tuple(b - a for a, b in zip(pos, self._machine_to_canvas_page((1.0, 0.0))))
+        yd = tuple(b - a for a, b in zip(pos, self._machine_to_canvas_page((0.0, 1.0))))
         self.canvas.set_machine_origin(pos, xd, yd)
 
     def _read_machine_pos(self):
@@ -3482,14 +3514,14 @@ class MainWindow(QMainWindow):
             self.canvas.set_pick_mode(False, None)
 
     def _on_start_marked(self, x: float, y: float) -> None:
-        """画布拾取到起点（页面坐标）→ 按轴映射换算机器坐标写入起点并落标记。"""
+        """画布拾取到起点（画布视角坐标）→ 按轴映射换算机器坐标写入起点并落标记。"""
         self.machine_panel.reset_mark_start()
-        marker = self._page_to_machine((x, y))
+        marker = self._canvas_page_to_machine((x, y))
         self._set_start_from_machine(
             marker, trf('写字起点已设为机器坐标 ({v0:.1f}, {v1:.1f}) mm', v0=marker[0], v1=marker[1]))
 
     def _on_pen_marker_moved(self, x: float, y: float) -> None:
-        """画布拖动起点标记（页面坐标）→ 起点跟随标记。
+        """画布拖动起点标记（画布视角坐标）→ 起点跟随标记。
 
         若处于「笔位校准」模式：拖动只是把纸面参考钉挪到新位置，纸没动，
         校准得到的**平移量**必须保持——否则拖多少毫米，写出来的内容就
@@ -3498,7 +3530,7 @@ class MainWindow(QMainWindow):
         不变；若想让笔重新对准新标记，把笔移过去再点一次校准即可。
         """
         sp = self.machine_panel.start_point
-        marker = self._page_to_machine((x, y))
+        marker = self._canvas_page_to_machine((x, y))
         if sp.mode == MODE_REGISTERED and sp.pen_marker is not None:
             t = (sp.point[0] - sp.pen_marker[0],
                  sp.point[1] - sp.pen_marker[1])
@@ -3514,6 +3546,7 @@ class MainWindow(QMainWindow):
 
     def _on_remove_start_marker(self) -> None:
         """「移除手动标记点」：清掉标记（退出笔位校准），画布不再显示。"""
+        self._auto_register_send_pending = False
         self.machine_panel.remove_start_marker()
         self._mark_dirty()
         self.statusBar().showMessage(tr("已移除手动标记点"), 4000)
@@ -3660,7 +3693,7 @@ class MainWindow(QMainWindow):
         pstate = self.machine_panel.panel_state()
         baud = self.machine_panel.baud()
         load_mode = self.machine_panel.param_load_mode()
-        overrides = getattr(self, "_session_only_overrides", None)
+        overrides = self._session_only_overrides
         if isinstance(overrides, dict) and overrides:
             def _same_val(a, b) -> bool:
                 if isinstance(a, float) or isinstance(b, float):
@@ -3710,9 +3743,9 @@ class MainWindow(QMainWindow):
         super().showEvent(event)
         # 首次显示后给右侧「对象/机器控制」标签组一个能完整放下机器面板的
         # 默认宽度：过早调用会被首次布局覆盖，故挂到事件循环下一拍。
-        if not getattr(self, "_dock_widths_applied", False):
+        if not self._dock_widths_applied:
             self._dock_widths_applied = True
-            if not getattr(self, "_restored_dock_state", False):
+            if not self._restored_dock_state:
                 # 带接收者版本：窗口销毁时定时器自动取消，不致回调已删对象
                 QTimer.singleShot(0, self, self._apply_default_dock_widths)
 
@@ -3734,7 +3767,7 @@ class MainWindow(QMainWindow):
                 event.ignore()
                 return
         # 先结束笔画编辑（丢弃未松手的预览），再判断是否未保存
-        if hasattr(self, "stroke_editor") and self.stroke_editor.active:
+        if self.stroke_editor is not None and self.stroke_editor.active:
             self._exit_stroke_edit()
         if not self._confirm_discard():
             event.ignore()
@@ -3791,20 +3824,19 @@ class MainWindow(QMainWindow):
             return None
         return sp.pen_marker
 
-    def _start_anchor(self):
-        """解析当前写字起点，返回 ``(s_page, machine_offset)``；未设置返回 ``None``。
+    def _start_anchor(self, page_index: int | None = None,
+                      rotate_180: bool | None = None):
+        """解析目标页的写字起点，返回 ``(s_page, machine_offset)``；未设置返回 ``None``。
 
-        * ``s_page`` —— 内容开始书写的**页面锚点**（首条 G0 的目标）：
-          普通起点取「内容包围盒左下角」（对齐到笔位），笔位校准取标记
-          所在的页面点。
+        * ``s_page`` —— 导出**台面纸张坐标系**下的起笔/回位锚点（首条 G0 的目标）：
+          笔位校准取台面纸面标记点；普通起点取内容（若该页启用 180° 导出旋转，
+          则取旋转 180° 后）包围盒左下角。
         * ``machine_offset`` —— 机器系刚体平移
-          ``标定笔位 − page_to_machine(s_page)``。它把纸张在台面上的实际
-          位置烘焙进绝对坐标：映射后的 ``s_page`` 恰好落到用户标定的物理
-          笔位，内容也就从标定处开始写（机器原点与纸张角落的偏差由此
-          被物理标定掉）。
+          ``标定笔位 − page_to_machine(s_page)``，保证
+          ``page_to_machine(s_page) + machine_offset == target`` 恒成立。
 
-        标记在画布上的显示仍走**仅轴映射**（``_machine_to_page``），与
-        起点偏移解耦，避免「标记→起点→偏移→标记」回环。
+        画布上的标记显示通过 :meth:`_machine_to_canvas_page` 与导出视角对齐，
+        不改变底层 ``pen_marker`` 的物理机器坐标语义。
         """
         sp = self.machine_panel.start_point
         if sp.mode == MODE_ORIGIN:
@@ -3812,20 +3844,41 @@ class MainWindow(QMainWindow):
         marker = sp.pen_marker
         if marker is None:
             return None
-        page = self.controller.doc.page
+        doc = self.controller.doc
+        if page_index is not None and 0 <= int(page_index) < len(doc.pages):
+            target_idx = int(page_index)
+            pg = doc.pages[target_idx]
+        else:
+            target_idx = doc.current_page_index
+            pg = doc.active_page
+        page = pg.page
         swap, ix, iy = self._axis_opts()
+        do_rot = (doc.should_rotate_page_180(target_idx)
+                  if rotate_180 is None else bool(rotate_180))
 
         def pm(p):
             return page_to_machine(p, page.height, swap, ix, iy)
 
+        def mp(m):
+            return machine_to_page(m, page.height, swap, ix, iy)
+
         if sp.mode == MODE_REGISTERED:
-            # 标记的页面点即用户放置的物理参考点，标定笔位记在 start.point
-            s_page = self._machine_to_page(marker)
+            # 标记的台面纸面点即物理参考点，标定笔位记在 start.point
+            s_page = mp(marker)
             target = (float(sp.point[0]), float(sp.point[1]))
         else:
-            box = content_bbox(self.controller.doc)
-            s_page = (box.x0, box.y0) if not box.is_empty \
-                else self._machine_to_page(marker)
+            from ..core.geometry import BBox
+            box = BBox()
+            for o in pg.objects:
+                if o.visible:
+                    box = box.union(o.world_bbox())
+            if not box.is_empty:
+                s_page = (
+                    (page.width - box.x1, page.height - box.y1)
+                    if do_rot else (box.x0, box.y0)
+                )
+            else:
+                s_page = mp(marker)
             target = (float(marker[0]), float(marker[1]))
         mx, my = pm(s_page)
         return s_page, (target[0] - mx, target[1] - my)
@@ -3846,7 +3899,7 @@ class MainWindow(QMainWindow):
             return
         sp = self.machine_panel.start_point
         if sp.mode != MODE_ORIGIN and sp.pen_marker is not None:
-            q = self._machine_to_page(sp.pen_marker)
+            q = self._machine_to_canvas_page(sp.pen_marker)
             page = self.controller.doc.page
             if not (0 <= q[0] <= page.width and 0 <= q[1] <= page.height):
                 self.statusBar().showMessage(
@@ -3854,31 +3907,57 @@ class MainWindow(QMainWindow):
         if not self._warn_bounds():
             return
         self.global_perturb.flush()
+        from ..core.geometry import rdp_simplify
+        from ..core.strokes import Stroke
         from ..machine.gcode_gen import collect_grouped_strokes
         from ..machine.path_optimizer import order_for_writing
+        cfg = self._machine_config()
+        anchor = self._start_anchor()
+        start, _ = anchor if anchor is not None else (None, (0.0, 0.0))
         result = self._build_gcode(optimize=True)
         strokes, groups = collect_grouped_strokes(self.controller.doc.objects)
         if self.controller.doc.should_rotate_page_180():
             pg = self.controller.doc.page
             xf, _, _ = page_rotation(ROTATE_180, pg.width, pg.height)
             strokes = [s.transformed(xf) for s in strokes]
+        # 与 generate_gcode 保持一致的最小点数过滤与抽稀，确保预览路径与指令一致
+        idx = [i for i, s in enumerate(strokes) if len(s.points) >= 2]
+        use = [strokes[i] for i in idx]
+        grp = [groups[i] for i in idx]
+        if cfg.simplify_mm > 0:
+            simplified = []
+            kept_groups = []
+            for j, s in enumerate(use):
+                pts = rdp_simplify(list(s.points), cfg.simplify_mm) \
+                    if not s.closed else list(s.points)
+                if len(pts) >= 2:
+                    simplified.append(Stroke(pts, s.closed, s.role, s.group))
+                    kept_groups.append(grp[j])
+            use = simplified
+            grp = kept_groups
         # 与生成 G-code 用同一条笔序规划，否则预览的空程线与实际书写顺序不一致
         ordered = order_for_writing(
-            strokes, groups=groups,
-            mode=getattr(self._machine_config(), "order_mode", "reading"))
-        # 空程线用与笔画相同的文档坐标系（映射前），否则设置了起点偏移
-        # 或轴映射时预览里空程线与笔画错位
+            use, groups=grp, start=start,
+            mode=getattr(cfg, "order_mode", "reading"))
+        # 完整空程线包含「起笔点 → 第一笔」以及可选的「末笔 → 回起点」
+        job_start = (
+            start if start is not None
+            else (ordered[0].points[0] if ordered else (0.0, 0.0))
+        )
         travels = []
-        cur = ordered[0].points[0] if ordered else (0.0, 0.0)
+        cur = job_start
         for s in ordered:
             if s.points[0] != cur:
                 travels.append((cur, s.points[0]))
             cur = s.points[-1]
+        if cfg.return_to_start and ordered and cur != job_start:
+            travels.append((cur, job_start))
         dlg = GCodePreviewDialog(
             result,
             ordered,
             travels,
             self,
+            start_pos=job_start,
             send_callback=self._send_raw_gcode,
             machine_panel=self.machine_panel,
         )
@@ -3977,12 +4056,13 @@ class MainWindow(QMainWindow):
                 idx0 = indices[0]
                 if fmt == "gcode":
                     cfg = self._machine_config()
-                    anchor = self._start_anchor()
+                    rot = _rot_flag(idx0)
+                    anchor = self._start_anchor(page_index=idx0, rotate_180=rot)
                     start, offset = anchor if anchor is not None else (None, (0.0, 0.0))
                     res = generate_from_document(
                         doc, cfg, optimize=req.optimize_gcode,
                         start_point=start, start_offset=offset,
-                        rotate_180=_rot_flag(idx0), page_index=idx0)
+                        rotate_180=rot, page_index=idx0)
                     with open(path, "w", encoding="ascii", errors="replace") as f:
                         f.write(res.text())
                     detail = trf(
@@ -4032,8 +4112,6 @@ class MainWindow(QMainWindow):
         rotated_pages = 0
         total_draw = 0.0
         cfg = self._machine_config() if fmt == "gcode" else None
-        anchor = self._start_anchor() if fmt == "gcode" else None
-        start, offset = anchor if anchor is not None else (None, (0.0, 0.0))
 
         try:
             for idx in indices:
@@ -4042,6 +4120,8 @@ class MainWindow(QMainWindow):
                 fname = out_path / f"page_{idx + 1:03d}.{fmt}"
                 if fmt == "gcode":
                     rot = _rot_flag(idx)
+                    anchor = self._start_anchor(page_index=idx, rotate_180=rot)
+                    start, offset = anchor if anchor is not None else (None, (0.0, 0.0))
                     res = generate_from_document(
                         doc, cfg, optimize=req.optimize_gcode,
                         start_point=start, start_offset=offset,
@@ -4177,7 +4257,7 @@ class MainWindow(QMainWindow):
         sp = self.machine_panel.start_point
         if sp.mode == MODE_ORIGIN or sp.pen_marker is None:
             return True
-        q = self._machine_to_page(sp.pen_marker)
+        q = self._machine_to_canvas_page(sp.pen_marker)
         page = self.controller.doc.page
         tol = 1e-6
         if (-tol <= q[0] <= page.width + tol
@@ -4218,6 +4298,17 @@ class MainWindow(QMainWindow):
                 self._send_job_from_origin()
                 return
             # 否：不设起点，笔从当前位置直接开始（作业首条 G0 会移到首笔）
+        elif self.machine_panel.auto_register_check.isChecked():
+            # 发送前自动校准：向控制器拉取最新实时笔位，回调中校准并现场生成发送
+            self._auto_register_send_pending = True
+            try:
+                link.request_status()
+            except Exception as exc:
+                self._auto_register_send_pending = False
+                self.statusBar().showMessage(trf('读取失败：{v0}', v0=exc), 5000)
+                return
+            self.statusBar().showMessage(tr("正在读取当前笔位并校准…"), 2000)
+            return
         result = self._build_gcode(optimize=True)
         self._dispatch_job(result)
 
@@ -4311,8 +4402,29 @@ class MainWindow(QMainWindow):
             4000)
         self._dispatch_job(result)
 
+    def _on_machine_link_event(self, event) -> None:
+        """断连或报警时取消挂起的自动校准发送，防止重连后误触发旧请求。"""
+        if getattr(event, "kind", "") == "state" and getattr(event, "text", "") in (
+            LinkState.DISCONNECTED.value, LinkState.ALARM.value
+        ):
+            self._auto_register_send_pending = False
+            self._origin_job_pending = False
+
     def _on_machine_status_for_send(self, status) -> None:
-        """「以机械原点为起点」等待笔位回报的续场。"""
+        """「发送前自动校准」与「以机械原点为起点」等待笔位回报的续场。"""
+        if getattr(self, "_auto_register_send_pending", False):
+            pos = getattr(status, "pos", None)
+            if pos is None:
+                return
+            self._auto_register_send_pending = False
+            link = self.machine_panel.link
+            if (not link.connected or link.state is not LinkState.IDLE
+                    or self._start_machine_xy() is None):
+                return
+            self._register_pen_at((float(pos[0]), float(pos[1])))
+            result = self._build_gcode(optimize=True)
+            self._dispatch_job(result)
+            return
         if not getattr(self, "_origin_job_pending", False):
             return
         pos = getattr(status, "pos", None)

@@ -108,7 +108,7 @@ class StrokeEditor(QObject):
         self.canvas = canvas
         self.active = False
         self.obj = None                 # 正在编辑的 DocumentObject
-        self.world: list[Stroke] = []   # 对象笔画（世界坐标缓存）
+        self._world: list[Stroke] = []  # 对象笔画（世界坐标缓存）
         self._selection: set[int] = set()   # 多选集合（见 sel 属性）
         self._primary: Optional[int] = None  # 主轴笔画（手柄/弯折锚定）
         self.hover: Optional[int] = None     # 鼠标下笔画的悬停高亮
@@ -119,9 +119,9 @@ class StrokeEditor(QObject):
         self._band: Optional[QRectF] = None     # 框选橡皮框（世界坐标）
         self._band_origin: Optional[QPointF] = None
         self._band_additive = False
-        # 空间索引：{(ix, iy): [笔画下标]}，附着/刷新世界笔画时重建
+        # 空间索引：{(ix, iy): [笔画下标]}，替换 world 或刷新后标脏按需重建
         self._grid: dict[tuple[int, int], list[int]] = {}
-        self._grid_len = -1          # 建索引时的笔画数（自愈用）
+        self._grid_dirty = True
         # 由主窗口注入：
         self.commit_stroke: Optional[Callable] = None    # (obj, index, local_stroke)
         self.delete_stroke: Optional[Callable] = None    # (obj, index)
@@ -152,7 +152,15 @@ class StrokeEditor(QObject):
         if self._primary not in self._selection:
             self._primary = min(self._selection) if self._selection else None
 
-    # ------------------------------------------------------------- 启停
+    @property
+    def world(self) -> list[Stroke]:
+        return self._world
+
+    @world.setter
+    def world(self, value: list[Stroke]) -> None:
+        # 保留原列表引用（兼容测试就地检查），同时立即标记空间索引失效
+        self._world = value
+        self._grid_dirty = True
     def attach(self, obj) -> None:
         self.obj = obj
         self.world = obj.world_strokes()
@@ -180,6 +188,7 @@ class StrokeEditor(QObject):
         self._band = None
         self._band_origin = None
         self._grid = {}
+        self._grid_dirty = True
 
     def set_bend_mode(self, on: bool) -> None:
         self.mode_bend = on
@@ -207,9 +216,7 @@ class StrokeEditor(QObject):
             elif bucket[-1] != i:
                 bucket.append(i)
 
-        for i, s in enumerate(self.world):
-            if s is None:            # 防御：坏槽位不进索引
-                continue
+        for i, s in enumerate(self._world):
             pts = s.points
             for x, y in pts:
                 add(int(math.floor(x * inv)), int(math.floor(y * inv)), i)
@@ -229,13 +236,11 @@ class StrokeEditor(QObject):
                     add(int(math.floor(cx * inv)),
                         int(math.floor(cy * inv)), i)
         self._grid = grid
-        self._grid_len = len(self.world)
+        self._grid_dirty = False
 
     def _candidate_strokes(self, pos: QPointF, tol: float) -> set[int]:
         """邻近格子里的候选笔画下标（tol 为世界坐标容差）。"""
-        # 自愈：世界笔画被绕过 attach/_refresh_world 直接替换时（测试、外部
-        # 注入）索引会过期，按笔画数变化重建，避免命中结果错误。
-        if self._grid_len != len(self.world):
+        if self._grid_dirty:
             self._rebuild_index()
         n = int(math.ceil(tol / _CELL_MM))
         cx, cy = int(math.floor(pos.x() / _CELL_MM)), int(math.floor(pos.y() / _CELL_MM))
@@ -261,9 +266,8 @@ class StrokeEditor(QObject):
             return prev
         if self.preview is not None:
             return self.preview
-        if 0 <= self._primary < len(self.world) \
-                and self.world[self._primary] is not None:
-            return self.world[self._primary]
+        if 0 <= self._primary < len(self._world):
+            return self._world[self._primary]
         return None
 
     def _handles(self, s: Stroke) -> list[tuple[tuple[float, float], str]]:
@@ -725,7 +729,8 @@ class StrokeEditor(QObject):
             # 全部崩掉
             self.commit_stroke(self.obj, self._primary, local)
         else:
-            self.world[self._primary] = preview
+            self._world[self._primary] = preview
+            self._grid_dirty = True
         self.preview = None
         self._repaint_all()
 
@@ -780,10 +785,9 @@ class StrokeEditor(QObject):
         painter.setBrush(Qt.NoBrush)
         # 悬停高亮：鼠标下的笔画（未选中时）点一套弱高亮，方便确认目标
         if (self.hover is not None and self.hover not in self._selection
-                and self._drag is None and self.hover < len(self.world)
-                and self.world[self.hover] is not None):
+                and self._drag is None and 0 <= self.hover < len(self._world)):
             painter.setPen(_cos_pen(COLOR_HOVER, 2.2))
-            painter.drawPath(_draw_polyline(self.world[self.hover]))
+            painter.drawPath(_draw_polyline(self._world[self.hover]))
 
         # 选中笔画：多选全部点亮
         painter.setPen(_cos_pen(COLOR_SEL, 2.4))
@@ -791,9 +795,8 @@ class StrokeEditor(QObject):
             st = self._multi_preview.get(i)
             if st is None and i == self._primary and self.preview is not None:
                 st = self.preview
-            if st is None:
-                if 0 <= i < len(self.world):
-                    st = self.world[i]
+            if st is None and 0 <= i < len(self._world):
+                st = self._world[i]
             if st is not None:
                 painter.drawPath(_draw_polyline(st))
 

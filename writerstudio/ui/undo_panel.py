@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
 )
 
 from .controller import DocumentController
+from .style import block_signals
 from .theme import semantic_color
 
 
@@ -37,43 +38,35 @@ class UndoPanel(QDockWidget):
 
         stack = controller.undo_stack
         stack.indexChanged.connect(self._refresh)
-        stack.cleanChanged.connect(lambda _: self._refresh())
+        stack.cleanChanged.connect(self._refresh)
         self._refresh()
 
-    def _refresh(self) -> None:
-        try:
-            self._refresh_impl()
-        except RuntimeError:
-            # 窗口销毁过程中仍可能收到 cleanChanged 信号，忽略
-            pass
-
-    def _refresh_impl(self) -> None:
+    def _refresh(self, *_args) -> None:
         stack = self.controller.undo_stack
-        self.list.blockSignals(True)
-        self.list.clear()
-        idx = stack.index()
-        total = stack.count()
+        with block_signals(self.list):
+            self.list.clear()
+            idx = stack.index()
+            total = stack.count()
 
-        # 初始状态（可点击回到起点）
-        init = QListWidgetItem(tr("初始状态"))
-        init.setData(Qt.UserRole, 0)
-        init.setForeground(QColor(semantic_color("muted")))
-        self.list.addItem(init)
+            # 初始状态（可点击回到起点）
+            init = QListWidgetItem(tr("初始状态"))
+            init.setData(Qt.UserRole, 0)
+            init.setForeground(QColor(semantic_color("muted")))
+            self.list.addItem(init)
 
-        for i in range(total):
-            cmd = stack.command(i)
-            text = cmd.text() if cmd is not None else trf('步骤 {v0}', v0=i + 1)
-            done = i < idx
-            label = f"{i + 1}. {text}"
-            item = QListWidgetItem(label)
-            item.setData(Qt.UserRole, i + 1)
-            item.setToolTip(label)
-            item.setForeground(QColor(
-                semantic_color("text") if done else semantic_color("muted")))
-            self.list.addItem(item)
+            for i in range(total):
+                cmd = stack.command(i)
+                text = cmd.text() if cmd is not None else trf('步骤 {v0}', v0=i + 1)
+                done = i < idx
+                label = f"{i + 1}. {text}"
+                item = QListWidgetItem(label)
+                item.setData(Qt.UserRole, i + 1)
+                item.setToolTip(label)
+                item.setForeground(QColor(
+                    semantic_color("text") if done else semantic_color("muted")))
+                self.list.addItem(item)
 
-        self.list.setCurrentRow(idx)   # 0 = 初始状态，i+1 = 第 i 步之后
-        self.list.blockSignals(False)
+            self.list.setCurrentRow(idx)   # 0 = 初始状态，i+1 = 第 i 步之后
 
     def _on_click(self, item: QListWidgetItem) -> None:
         target = item.data(Qt.UserRole)

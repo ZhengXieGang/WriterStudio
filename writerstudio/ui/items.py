@@ -55,8 +55,12 @@ from ..core.document import DocumentObject
 from ..core.geometry import AffineTransform
 from ..core.reference import KIND_PDF, KIND_SVG, ReferenceItem
 from ..content.builder import SOURCE_MARKDOWN
-from ..fonts.builder import TextSpec, SOURCE_KIND_TEXT
-from ..fonts.layout import ALIGN_CENTER, ALIGN_RIGHT, DIR_H, frame_box
+from ..fonts.builder import (
+    SOURCE_KIND_TEXT,
+    TextSpec,
+    text_layout_box,
+)
+from ..fonts.layout import frame_box
 from .controller import DocumentController, snapshot_object
 
 # 颜色
@@ -1459,34 +1463,18 @@ class ObjectGraphicsItem(TransformGraphicsItem):
         return QRectF(x0, y_bottom, x1 - x0, y_top - y_bottom)
 
     def _layout_box(self):
-        """文本排版框 (x0, y_top, x1, y_bottom)；无排版结果返回 None。
-
-        优先取 meta 里本次排版结果；重开文档后 meta 为空（不序列化），
-        回退到渲染时持久化的 ``source.data["layout_box"]``——重新生成
-        失败（缺字体等）时它仍是前次渲染的正确框，调整框不会塌到兜底。
-        """
+        """文本排版框 (x0, y_top, x1, y_bottom)；无排版结果返回 None。"""
+        if self._is_text:
+            return text_layout_box(self.model)
         lay = self.model.meta.get("layout")
         f = frame_box(lay) if lay is not None else None
-        from_cache = f is None
-        if from_cache:
+        if f is None:
             f = self.model.source.data.get("layout_box")
         if f is not None:
             try:
                 x0, y_top, x1, y_bottom = (float(v) for v in f)
             except (TypeError, ValueError):
                 return None
-            if from_cache and self._is_text:
-                # 旧版本存档对自由居中/右对齐文本硬编码了 x0=0，读取缓存框时按真实笔画范围自愈
-                spec = self._spec()
-                if (spec.direction == DIR_H and spec.frame_width <= 0
-                        and spec.align in (ALIGN_CENTER, ALIGN_RIGHT)):
-                    bbox = self.model.local_bbox()
-                    if not bbox.is_empty and bbox.x0 < x0 - 0.5:
-                        x0 = min(x0, float(bbox.x0))
-                        if spec.align == ALIGN_RIGHT:
-                            x1 = max(float(bbox.x1), 0.0)
-                        else:
-                            x1 = max(x1, float(bbox.x1))
             if x1 > x0 and y_top > y_bottom:
                 return (x0, y_top, x1, y_bottom)
         return None
@@ -1617,21 +1605,19 @@ class ObjectGraphicsItem(TransformGraphicsItem):
         super().hoverLeaveEvent(event)
 
     def mousePressEvent(self, event: QGraphicsSceneMouseEvent) -> None:
+        mods = Qt.KeyboardModifiers(event.modifiers())
         if (event.button() == Qt.LeftButton and not self.locked
                 and self._hit_overflow_btn(event.pos())):
             cb = getattr(self.controller, "overflow_continue", None)
             if callable(cb):
-                same_page = bool(event.modifiers() & Qt.ShiftModifier)
+                same_page = bool(mods & Qt.ShiftModifier)
                 cb(self.model, same_page)
             event.accept()
             return
-        # 先取宽度手柄集：无宽度手柄（非文本/无表格）直接走普通拖动，
-        # 不触碰 event.modifiers()——合成事件的 modifiers 可能是普通 int，
-        # 而 `int & Qt.ControlModifier` 会抛 TypeError。
         handles = self._frame_handles()
         if (handles and event.button() == Qt.LeftButton
                 and not self.locked
-                and not (event.modifiers() & Qt.ControlModifier)):
+                and not (mods & Qt.ControlModifier)):
             handle = self._hit_handle(event.pos())
             if handle in handles:
                 self._begin_frame_drag(event, handle)
@@ -1715,12 +1701,7 @@ class ObjectGraphicsItem(TransformGraphicsItem):
             # 松手先让主窗口把限流期间最后一次宽度/高度同步套用（否则下面的
             # 撤销快照会记到陈旧的 frame_width/frame_height/table_width）
             fin = getattr(self.controller, "frame_resize_finish", None)
-            fin_handled = False
-            if callable(fin):
-                try:
-                    fin_handled = bool(fin(self.model, self._pending))
-                except TypeError:
-                    fin_handled = bool(fin())
+            fin_handled = bool(fin(self.model, self._pending)) if callable(fin) else False
             # 补建拖动期间跳过的命中区描边（最后一次重排在 _drag_kind 已
             # 清空后发生的话，_rebuild_path 已自行补过，此处幂等）
             if getattr(self, "_hit_deferred", False):

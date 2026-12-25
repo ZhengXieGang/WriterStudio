@@ -29,6 +29,7 @@ K_JOG_STEP = "machine/jog_step"      # 手动点动步长(mm)
 K_JOG_FEED = "machine/jog_feed"      # 手动点动速度(mm/min)
 K_SINGLE_STEP = "machine/single_step"  # 单步发送
 K_SLEEP_AFTER = "machine/sleep_after"  # 完成后休眠
+K_AUTO_REGISTER_ON_SEND = "machine/auto_register_on_send"  # 发送前自动校准笔位
 K_DTR = "machine/dtr"                # 连接后 DTR 电平
 K_RTS = "machine/rts"                # 连接后 RTS 电平
 K_CONTROL_CARD = "machine/control_card"  # 控制页当前选中的卡片下标
@@ -391,17 +392,20 @@ class Settings:
             "jog_feed": self.get_int(K_JOG_FEED, 2500),
             "single_step": self.get_bool(K_SINGLE_STEP, False),
             "sleep_after": self.get_bool(K_SLEEP_AFTER, False),
+            "auto_register_on_send": self.get_bool(K_AUTO_REGISTER_ON_SEND, False),
             "dtr": self.get_bool(K_DTR, True),
             "rts": self.get_bool(K_RTS, True),
         }
 
     def set_panel_state(self, *, jog_step: float, jog_feed: int,
                         single_step: bool, sleep_after: bool,
-                        dtr: bool, rts: bool) -> None:
+                        dtr: bool, rts: bool,
+                        auto_register_on_send: bool = False) -> None:
         self.set(K_JOG_STEP, float(jog_step))
         self.set(K_JOG_FEED, int(jog_feed))
         self.set(K_SINGLE_STEP, bool(single_step))
         self.set(K_SLEEP_AFTER, bool(sleep_after))
+        self.set(K_AUTO_REGISTER_ON_SEND, bool(auto_register_on_send))
         self.set(K_DTR, bool(dtr))
         self.set(K_RTS, bool(rts))
 

@@ -96,6 +96,7 @@ class ParsedGCode:
     inferred_pen_down_z: float | None = None
     inferred_pen_up_s: float | None = None
     inferred_pen_down_s: float | None = None
+    start_pos: tuple[float, float] | None = None
     warnings: list[str] = field(default_factory=list)
 
 
@@ -571,6 +572,11 @@ def parse_gcode(
         if min_z is not None and max_z is not None
         else None
     )
+    start_pos: tuple[float, float] | None = None
+    if travels:
+        start_pos = travels[0][0]
+    elif strokes and strokes[0].points:
+        start_pos = strokes[0].points[0]
 
     return ParsedGCode(
         lines=cleaned_lines,
@@ -589,5 +595,6 @@ def parse_gcode(
         inferred_pen_down_z=down_z,
         inferred_pen_up_s=up_s,
         inferred_pen_down_s=down_s,
+        start_pos=start_pos,
         warnings=warnings,
     )

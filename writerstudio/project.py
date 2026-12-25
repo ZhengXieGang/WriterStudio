@@ -132,16 +132,31 @@ def object_to_data(obj: DocumentObject) -> dict:
 
 
 def object_from_data(d: dict) -> DocumentObject:
+    from .fonts.builder import (
+        SOURCE_KIND_TEXT,
+        clean_object_name,
+        sanitize_display_name,
+        text_layout_box,
+    )
     t = d.get("transform", [1, 0, 0, 1, 0, 0])
     src = d.get("source", {}) or {}
+    raw_name = d.get("name", "对象")
+    name = raw_name
+    if isinstance(raw_name, str) and sanitize_display_name(raw_name) != raw_name:
+        name = clean_object_name(raw_name)
     obj = DocumentObject(
-        name=d.get("name", "对象"),
+        name=name,
         source=SourceSpec(src.get("kind", "static"), dict(src.get("data", {}))),
         local_strokes=[stroke_from_data(s) for s in d.get("strokes", [])],
         transform=AffineTransform.from_sequence(t),
         visible=bool(d.get("visible", True)),
         locked=bool(d.get("locked", False)),
     )
+    # 加载入口一次性规范化旧存档自由非左对齐文本的坏 layout_box
+    if obj.source.kind == SOURCE_KIND_TEXT and "layout_box" in obj.source.data:
+        box = text_layout_box(obj)
+        if box is not None:
+            obj.source.data["layout_box"] = [float(v) for v in box]
     return obj
 
 

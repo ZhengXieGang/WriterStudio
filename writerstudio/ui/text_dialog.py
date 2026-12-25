@@ -39,7 +39,7 @@ from ..i18n import tr, trf
 from ..fonts.builder import TextSpec
 from ..fonts.manager import FontManager
 from .perturb_panel import PerturbPanel
-from .style import (fit_dialog_to_screen, localize_dialog_buttons,
+from .style import (block_signals, fit_dialog_to_screen, localize_dialog_buttons,
                     set_role, spin, unify_inputs)
 
 
@@ -418,9 +418,8 @@ class TextEditDialog(QDialog):
         self.text_edit.setPlainText(spec.text)
         self._weights = dict(spec.font_weights)
         self._font_seed = int(spec.font_seed)
-        self.font_seed_spin.blockSignals(True)
-        self.font_seed_spin.setValue(self._font_seed)
-        self.font_seed_spin.blockSignals(False)
+        with block_signals(self.font_seed_spin):
+            self.font_seed_spin.setValue(self._font_seed)
         self._overrides = {k: dict(v)
                            for k, v in getattr(spec, "char_overrides", {}).items()}
         self._refresh_override_list()
@@ -432,9 +431,8 @@ class TextEditDialog(QDialog):
             if spec.random_fonts and spec.fallback_font not in self._weights:
                 self._weights[spec.fallback_font] = 0.0
 
-        self.random_check.blockSignals(True)
-        self.random_check.setChecked(bool(spec.random_fonts))
-        self.random_check.blockSignals(False)
+        with block_signals(self.random_check):
+            self.random_check.setChecked(bool(spec.random_fonts))
 
         for name in names:
             self._append_font(name)
@@ -481,9 +479,8 @@ class TextEditDialog(QDialog):
     def _on_chain_row_changed(self, row: int) -> None:
         if row >= 0:
             name = self.chain_list.item(row).data(Qt.UserRole)
-            self.weight_spin.blockSignals(True)
-            self.weight_spin.setValue(self._weights.get(name, 1.0))
-            self.weight_spin.blockSignals(False)
+            with block_signals(self.weight_spin):
+                self.weight_spin.setValue(self._weights.get(name, 1.0))
         self._update_preview()
 
     def _on_weight_changed(self, value: float) -> None:
@@ -502,9 +499,8 @@ class TextEditDialog(QDialog):
 
     def _reseed_fonts(self) -> None:
         self._font_seed = (self._font_seed * 1103515245 + 12345) % (2 ** 31)
-        self.font_seed_spin.blockSignals(True)
-        self.font_seed_spin.setValue(self._font_seed)
-        self.font_seed_spin.blockSignals(False)
+        with block_signals(self.font_seed_spin):
+            self.font_seed_spin.setValue(self._font_seed)
         self._update_preview()
 
     # ----------------------------------------------------- 指定字符字体

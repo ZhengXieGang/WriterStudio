@@ -47,6 +47,7 @@ from ..machine.serial_link import State
 from . import filedialog
 from .style import (
     ask_save_discard_cancel,
+    block_signals,
     fit_dialog_to_screen,
     localize_dialog_buttons,
     set_role,
@@ -61,6 +62,7 @@ class GCodePreview(QWidget):
         super().__init__(parent)
         self.strokes: list[Stroke] = []
         self.travels: list[tuple[tuple[float, float], tuple[float, float]]] = []
+        self.start_pos: Optional[tuple[float, float]] = None
         self._ink_path: Optional[QPainterPath] = None
         self._travel_path: Optional[QPainterPath] = None
         self._native_mesh: Optional[native_mod.NativeStrokeMesh] = None
@@ -86,9 +88,11 @@ class GCodePreview(QWidget):
         self.update()
 
     def set_paths(self, strokes: list[Stroke],
-                  travels: Optional[list[tuple]] = None) -> None:
+                  travels: Optional[list[tuple]] = None,
+                  start_pos: Optional[tuple[float, float]] = None) -> None:
         self.strokes = strokes
         self.travels = travels or []
+        self.start_pos = start_pos
         self._ink_path = None
         self._travel_path = None
         self._native_mesh = (
@@ -115,6 +119,8 @@ class GCodePreview(QWidget):
         for a, b in self.travels:
             box.expand(a)
             box.expand(b)
+        if self.start_pos is not None:
+            box.expand(self.start_pos)
         self._rect_cache = box
         return box
 
@@ -277,11 +283,13 @@ class GCodePreview(QWidget):
                 p.drawImage(QPointF(0.0, 0.0), img)
                 p.restore()
 
-        # 起点标记
-        if self.strokes and self.strokes[0].points:
-            first = self.strokes[0].points[0]
-            fx = scale_x * first[0] + tx
-            fy = scale_y * first[1] + ty
+        # 起点标记：优先画真实作业起笔点，未传入时回退至第一笔起笔处
+        marker_pt = self.start_pos
+        if marker_pt is None and self.strokes and self.strokes[0].points:
+            marker_pt = self.strokes[0].points[0]
+        if marker_pt is not None:
+            fx = scale_x * marker_pt[0] + tx
+            fy = scale_y * marker_pt[1] + ty
             p.setBrush(QColor(0, 160, 0))
             p.setPen(Qt.NoPen)
             p.drawEllipse(QPointF(fx, fy), 4, 4)
@@ -427,6 +435,7 @@ class GCodeEditorDialog(QDialog):
         parsed: Optional[ParsedGCode] = None,
         strokes: Optional[list[Stroke]] = None,
         travels: Optional[list[tuple]] = None,
+        start_pos: Optional[tuple[float, float]] = None,
         result: Optional[GCodeResult] = None,
         send_callback: Optional[Callable[[list[str], float, str, Optional[dict]], bool]] = None,
         machine_panel=None,
@@ -535,9 +544,8 @@ class GCodeEditorDialog(QDialog):
 
         # 初始化文本与预览
         init_text = text if text else (result.text() if result is not None else "")
-        self.text.blockSignals(True)
-        self.text.setPlainText(init_text)
-        self.text.blockSignals(False)
+        with block_signals(self.text):
+            self.text.setPlainText(init_text)
 
         if self._parsed is None and (strokes is None or result is None):
             self._parsed = parse_gcode(
@@ -545,9 +553,13 @@ class GCodeEditorDialog(QDialog):
                 accel_xy=self._accel_xy(),
             )
         if self._parsed is not None:
-            self.preview.set_paths(self._parsed.strokes, self._parsed.travels)
+            self.preview.set_paths(
+                self._parsed.strokes,
+                self._parsed.travels,
+                start_pos=self._parsed.start_pos,
+            )
         elif strokes is not None:
-            self.preview.set_paths(strokes, travels)
+            self.preview.set_paths(strokes, travels, start_pos=start_pos)
         self._update_info_label()
         self._update_title()
 
@@ -588,7 +600,11 @@ class GCodeEditorDialog(QDialog):
         )
         self._parsed = parsed
         self._result = None
-        self.preview.set_paths(parsed.strokes, parsed.travels)
+        self.preview.set_paths(
+            parsed.strokes,
+            parsed.travels,
+            start_pos=parsed.start_pos,
+        )
         self._update_info_label()
         return parsed
 
@@ -749,9 +765,8 @@ class GCodeEditorDialog(QDialog):
         self._file_path = p
         self._dirty = False
         self._reparse_timer.stop()
-        self.text.blockSignals(True)
-        self.text.setPlainText(content)
-        self.text.blockSignals(False)
+        with block_signals(self.text):
+            self.text.setPlainText(content)
         self._reparse_from_text()
         self.preview.reset_view()
         self.reload_btn.setEnabled(True)
@@ -836,6 +851,7 @@ class GCodePreviewDialog(GCodeEditorDialog):
         travels: Optional[list[tuple]] = None,
         parent=None,
         *,
+        start_pos: Optional[tuple[float, float]] = None,
         send_callback: Optional[Callable[[list[str], float, str, Optional[dict]], bool]] = None,
         machine_panel=None,
     ) -> None:
@@ -845,6 +861,7 @@ class GCodePreviewDialog(GCodeEditorDialog):
             parsed=None,
             strokes=strokes,
             travels=travels,
+            start_pos=start_pos,
             result=result,
             send_callback=send_callback,
             machine_panel=machine_panel,

@@ -1187,16 +1187,24 @@ def test_duplex_rotate_180_with_start_point_issue_17(qapp):
         duplex_rotate_mode=DUPLEX_ODD,
     )
     cfg = GCodeConfig(swap_xy=False, invert_x=False, invert_y=False)
-    # 旋转 180° 后 (10,20)->(111,148), (30,20)->(91,148)，start_point=(10,20)->(111,148)
+    # 旋转 180° 后笔画 (10,20)->(30,20) 转到 (111,148)->(91,148)（机器坐标 (111,20)->(91,20)），
+    # 台面起点 start_point=(10,20) 不随笔画翻转，保持在机器坐标 (10,148)
     res = generate_from_document(doc, cfg, start_point=(10.0, 20.0), rotate_180=True, page_index=0)
-    g_coords = [
+    g0_coords = [
         (float(m.group(1)), float(m.group(2)))
         for ln in res.lines
-        if (m := re.match(r"^G[01]\s+X([+-]?\d+(?:\.\d+)?)\s+Y([+-]?\d+(?:\.\d+)?)", ln))
+        if (m := re.match(r"^G0\s+X([+-]?\d+(?:\.\d+)?)\s+Y([+-]?\d+(?:\.\d+)?)", ln))
     ]
-    assert g_coords
-    assert g_coords[0] == pytest.approx((111.0, 20.0), abs=1e-2)
-    assert all(90.0 <= x <= 112.0 and 19.0 <= y <= 21.0 for x, y in g_coords)
+    g1_coords = [
+        (float(m.group(1)), float(m.group(2)))
+        for ln in res.lines
+        if (m := re.match(r"^G1\s+X([+-]?\d+(?:\.\d+)?)\s+Y([+-]?\d+(?:\.\d+)?)", ln))
+    ]
+    assert g0_coords
+    assert g1_coords
+    assert g0_coords[0] == pytest.approx((10.0, 148.0), abs=1e-2)
+    assert all(90.0 <= x <= 112.0 and 19.0 <= y <= 21.0 for x, y in g1_coords)
+    assert "G90 G0 X10 Y148" in res.lines
 
     # 验证 MainWindow._build_gcode 配合注册起点同样不报错且输出对齐
     win = MainWindow(settings=Settings(backend=_MemoryBackend()))

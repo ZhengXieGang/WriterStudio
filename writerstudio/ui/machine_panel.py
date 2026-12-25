@@ -54,7 +54,8 @@ from ..machine.serial_link import GrblLink, LinkEvent, State, list_ports
 from ..machine.start_point import MODE_CANVAS, MODE_REGISTERED, StartPoint
 from ..settings import PARAM_MODE_FILE, PARAM_MODE_LAST
 from .icons import action_icon
-from .style import FIELD_HEIGHT, MarqueeLabel, set_role, spin, unify_inputs
+from .style import (FIELD_HEIGHT, MarqueeLabel, block_signals, set_role,
+                    spin, unify_inputs)
 
 _BAUD_RATES = [115200, 250000, 57600, 38400, 19200, 9600]
 
@@ -117,7 +118,7 @@ class MachinePanel(QWidget):
                  persist_checkpoint: bool = True) -> None:
         super().__init__(parent)
         self.linkEventReceived.connect(self._on_event)
-        self.link = link or GrblLink(on_event=self.linkEventReceived.emit)
+        self.link = link or GrblLink(on_event=self._on_link_event_bg)
         self.config = GCodeConfig()
         self.start_point = StartPoint()
         self._machine_pos: Optional[tuple[float, float, float]] = None
@@ -440,6 +441,10 @@ class MachinePanel(QWidget):
         self.move_pen_btn.setToolTip(tr("抬笔后把笔头移动到标记的起点位置"))
         self.move_pen_btn.clicked.connect(self.movePenRequested.emit)
         spv.addWidget(self.move_pen_btn)
+        self.auto_register_check = QCheckBox(tr("发送前自动校准笔位"))
+        self.auto_register_check.setToolTip(
+            tr("每次点击发送前自动读取实时笔位并校准到当前起点标记，无需手动点击「以当前笔位校准标记」。"))
+        spv.addWidget(self.auto_register_check)
         self._ctrl_stack.addWidget(sp)
 
         # ======================== 参数页（低频配置：5 张分页卡片） ========================
@@ -998,6 +1003,12 @@ class MachinePanel(QWidget):
             self.penlife_label.setText(txt)
             set_role(self.penlife_label, "muted")
 
+    def _on_link_event_bg(self, event: LinkEvent) -> None:
+        """后台串口事件转发：拦截面板不消费的高频 sent/ok 事件，防止大作业信号风暴。"""
+        if event.kind in ("sent", "ok"):
+            return
+        self.linkEventReceived.emit(event)
+
     def _on_event(self, e: LinkEvent) -> None:
         if e.kind == "state":
             try:
@@ -1163,13 +1174,11 @@ class MachinePanel(QWidget):
                 elif prev == PEN_SERVO_ANGLE:
                     self.config.pen_down_angle = self.pen_s.value()
                 if mode == PEN_M3M5:
-                    self.pen_s.blockSignals(True)
-                    self.pen_s.setValue(int(self.config.pen_down_s))
-                    self.pen_s.blockSignals(False)
+                    with block_signals(self.pen_s):
+                        self.pen_s.setValue(int(self.config.pen_down_s))
                 elif mode == PEN_SERVO_ANGLE:
-                    self.pen_s.blockSignals(True)
-                    self.pen_s.setValue(int(self.config.pen_down_angle))
-                    self.pen_s.blockSignals(False)
+                    with block_signals(self.pen_s):
+                        self.pen_s.setValue(int(self.config.pen_down_angle))
         self._last_pen_mode = mode
         is_z = mode == PEN_Z
         # 只显示当前方式真正可调的项（隐藏而不是标灰）：表单里看不到的
@@ -1341,10 +1350,9 @@ class MachinePanel(QWidget):
     def set_param_load_mode(self, mode: str) -> None:
         """程序化设置参数读取模式（恢复设置时不发变更信号）。"""
         use_file = (mode == PARAM_MODE_FILE)
-        self._param_mode_group.blockSignals(True)
-        self.param_mode_file_radio.setChecked(use_file)
-        self.param_mode_last_radio.setChecked(not use_file)
-        self._param_mode_group.blockSignals(False)
+        with block_signals(self._param_mode_group):
+            self.param_mode_file_radio.setChecked(use_file)
+            self.param_mode_last_radio.setChecked(not use_file)
 
     def set_has_file_params(self, has: bool) -> None:
         """标记当前是否已打开项目文件并可从文件载入参数。"""
@@ -1362,9 +1370,8 @@ class MachinePanel(QWidget):
     def _on_mark_start_toggled(self, checked: bool) -> None:
         """按钮勾选 = 进入画布拾取（仅在尚未设置标记时可能）。"""
         if self.start_point.pen_marker is not None:
-            self.mark_start_btn.blockSignals(True)
-            self.mark_start_btn.setChecked(False)
-            self.mark_start_btn.blockSignals(False)
+            with block_signals(self.mark_start_btn):
+                self.mark_start_btn.setChecked(False)
             return
         self.markStartPickRequested.emit(checked)
 
@@ -1376,11 +1383,10 @@ class MachinePanel(QWidget):
     def _update_marker_button(self) -> None:
         """按是否已有标记切换按钮形态（手动标记起点 ⇄ 移除手动标记点）。"""
         has = self.start_point.pen_marker is not None
-        self.mark_start_btn.blockSignals(True)
-        self.mark_start_btn.setCheckable(not has)
-        self.mark_start_btn.setText(tr('移除手动标记点') if has else tr('手动标记起点'))
-        self.mark_start_btn.setChecked(False)
-        self.mark_start_btn.blockSignals(False)
+        with block_signals(self.mark_start_btn):
+            self.mark_start_btn.setCheckable(not has)
+            self.mark_start_btn.setText(tr('移除手动标记点') if has else tr('手动标记起点'))
+            self.mark_start_btn.setChecked(False)
 
     def reset_mark_start(self) -> None:
         """画布拾取完成/取消后复位「手动标记起点」按钮（不触发取消逻辑）。"""
@@ -1556,12 +1562,11 @@ class MachinePanel(QWidget):
             self.order_combo.setCurrentIndex(max(0, idx))
             self.single_step_check.setChecked(bool(getattr(self.link, "single_step", False)))
             # 坐标轴对调/反转（赋值期间屏蔽信号，避免把「回填」当用户改动）
-            for chk, val in ((self.swap_xy_check, c.swap_xy),
-                             (self.invert_x_check, c.invert_x),
-                             (self.invert_y_check, c.invert_y)):
-                chk.blockSignals(True)
-                chk.setChecked(bool(val))
-                chk.blockSignals(False)
+            with block_signals(self.swap_xy_check, self.invert_x_check, self.invert_y_check):
+                for chk, val in ((self.swap_xy_check, c.swap_xy),
+                                 (self.invert_x_check, c.invert_x),
+                                 (self.invert_y_check, c.invert_y)):
+                    chk.setChecked(bool(val))
             # 刷新起点按钮、状态和坐标输入框。
             self._update_marker_button()
             self._update_start_summary()
@@ -1587,26 +1592,24 @@ class MachinePanel(QWidget):
             "jog_feed": int(self.jog_feed.value()),
             "single_step": self.single_step_check.isChecked(),
             "sleep_after": self.sleep_check.isChecked(),
+            "auto_register_on_send": self.auto_register_check.isChecked(),
             "dtr": self.dtr_check.isChecked(),
             "rts": self.rts_check.isChecked(),
         }
 
     def apply_panel_state(self, state: dict) -> None:
         """恢复面板散项；赋值期间屏蔽信号，避免把「恢复」当成用户改动。"""
-        for w in (self.jog_step, self.jog_feed):
-            w.blockSignals(True)
-        try:
+        with block_signals(self.jog_step, self.jog_feed):
             self.jog_step.setValue(float(state.get("jog_step", 10.0)))
             self.jog_feed.setValue(int(state.get("jog_feed", 2500)))
-        finally:
-            for w in (self.jog_step, self.jog_feed):
-                w.blockSignals(False)
         self.single_step_check.setChecked(bool(state.get("single_step", False)))
         self.sleep_check.setChecked(bool(state.get("sleep_after", False)))
-        for chk, key in ((self.dtr_check, "dtr"), (self.rts_check, "rts")):
-            chk.blockSignals(True)
-            chk.setChecked(bool(state.get(key, True)))
-            chk.blockSignals(False)
+        with block_signals(self.auto_register_check):
+            self.auto_register_check.setChecked(
+                bool(state.get("auto_register_on_send", False)))
+        with block_signals(self.dtr_check, self.rts_check):
+            for chk, key in ((self.dtr_check, "dtr"), (self.rts_check, "rts")):
+                chk.setChecked(bool(state.get(key, True)))
 
     def card_indices(self) -> tuple[int, int]:
         """返回「控制页 / 参数页」当前激活卡片下标（供 Settings 独立持久化）。"""

@@ -23,7 +23,7 @@ from PySide6.QtWidgets import (
 
 from ..i18n import tr
 from ..fonts.builder import TextSpec
-from .style import spin, unify_inputs
+from .style import block_signals, spin, unify_inputs
 
 
 class TextPropsPanel(QWidget):
@@ -34,7 +34,6 @@ class TextPropsPanel(QWidget):
     def __init__(self, manager, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self.manager = manager
-        self._loading = False
         self._last_field = ""          # 最近一次被用户改动的字段
 
         v = QVBoxLayout(self)
@@ -98,41 +97,40 @@ class TextPropsPanel(QWidget):
 
     # ------------------------------------------------------------------ 内部
     def _on_change(self, field: str) -> None:
-        if self._loading:
-            return
         self._last_field = field
         self.propsChanged.emit()
 
     def _reload_fonts(self, primary: str) -> None:
         """重建字体下拉（置顶优先、隐藏排除），并选中主字体。"""
-        self.font_combo.blockSignals(True)
-        self.font_combo.clear()
-        names = []
-        for e in self.manager.visible_entries():
-            self.font_combo.addItem(f"{e.display_name}", e.name)
-            names.append(e.name)
-        if primary not in names:
-            # 对象在用的字体（可能已被隐藏）仍要出现在下拉里，避免回填丢失
-            entry = self.manager.get_entry(primary)
-            if entry is not None:
-                self.font_combo.addItem(f"{entry.display_name}", primary)
-        idx = self.font_combo.findData(primary)
-        self.font_combo.setCurrentIndex(max(0, idx))
-        self.font_combo.blockSignals(False)
+        with block_signals(self.font_combo):
+            self.font_combo.clear()
+            names = []
+            for e in self.manager.visible_entries():
+                self.font_combo.addItem(f"{e.display_name}", e.name)
+                names.append(e.name)
+            if primary not in names:
+                # 对象在用的字体（可能已被隐藏）仍要出现在下拉里，避免回填丢失
+                entry = self.manager.get_entry(primary)
+                if entry is not None:
+                    self.font_combo.addItem(f"{entry.display_name}", primary)
+            idx = self.font_combo.findData(primary)
+            self.font_combo.setCurrentIndex(max(0, idx))
 
     # ------------------------------------------------------------------ 接口
     def set_from_spec(self, spec: TextSpec) -> None:
         """按对象的源参数回填（不触发 propsChanged）。"""
-        self._loading = True
-        primary = spec.font_names[0] if spec.font_names else ""
-        self._reload_fonts(primary)
-        self.size_spin.setValue(spec.size)
-        self.cs_spin.setValue(spec.char_spacing)
-        self.ls_spin.setValue(spec.line_spacing)
-        self.fw_spin.setValue(float(getattr(spec, "frame_width", 0.0) or 0.0))
-        self.fixed_lh_spin.setValue(float(getattr(spec, "fixed_line_height", 0.0) or 0.0))
-        self.fh_spin.setValue(float(getattr(spec, "frame_height", 0.0) or 0.0))
-        self._loading = False
+        with block_signals(
+            self.font_combo, self.size_spin, self.cs_spin, self.ls_spin,
+            self.fw_spin, self.fixed_lh_spin, self.fh_spin,
+        ):
+            primary = spec.font_names[0] if spec.font_names else ""
+            self._reload_fonts(primary)
+            self.size_spin.setValue(spec.size)
+            self.cs_spin.setValue(spec.char_spacing)
+            self.ls_spin.setValue(spec.line_spacing)
+            self.fw_spin.setValue(float(getattr(spec, "frame_width", 0.0) or 0.0))
+            self.fixed_lh_spin.setValue(float(getattr(spec, "fixed_line_height", 0.0) or 0.0))
+            self.fh_spin.setValue(float(getattr(spec, "frame_height", 0.0) or 0.0))
         self._last_field = ""
 
     def values(self) -> dict:

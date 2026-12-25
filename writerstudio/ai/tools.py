@@ -1517,7 +1517,7 @@ class AiTools:
         rotate_180 = self._resolve_rotate_180(page_index, duplex_mode)
         self.win.global_perturb.flush()
         cfg = self.win._machine_config()
-        anchor = self.win._start_anchor()
+        anchor = self.win._start_anchor(page_index=page_index, rotate_180=rotate_180)
         start, offset = anchor if anchor is not None else (None, (0.0, 0.0))
         from ..machine.gcode_gen import generate_from_document
         result = generate_from_document(
@@ -1561,8 +1561,6 @@ class AiTools:
         d.mkdir(parents=True, exist_ok=True)
         self.win.global_perturb.flush()
         cfg = self.win._machine_config()
-        anchor = self.win._start_anchor()
-        start, offset = anchor if anchor is not None else (None, (0.0, 0.0))
         from ..machine.gcode_gen import generate_from_document
 
         files = []
@@ -1573,6 +1571,8 @@ class AiTools:
             rot = self._resolve_rotate_180(p_idx, duplex_mode)
             if rot:
                 rotated_count += 1
+            anchor = self.win._start_anchor(page_index=p_idx, rotate_180=rot)
+            start, offset = anchor if anchor is not None else (None, (0.0, 0.0))
             res = generate_from_document(
                 doc, cfg, optimize=optimize, start_point=start, start_offset=offset,
                 rotate_180=rot, page_index=p_idx,
@@ -1753,7 +1753,7 @@ class AiTools:
                 px = _num(px_raw, "page_x")
                 py = _num(py_raw, "page_y")
                 page_pt = _page_top_left(page, _Pos(px, py))
-                mp.start_point.pen_marker = self.win._page_to_machine(page_pt)
+                mp.start_point.pen_marker = self.win._canvas_page_to_machine(page_pt)
             elif mp.start_point.pen_marker is None:
                 raise ToolError(
                     "笔位校准需要先放置起点标记：请传入 page_x/page_y（如表格框角），"
@@ -1767,7 +1767,7 @@ class AiTools:
         marker_m = mp.start_point.pen_marker
         marker_page_ai = None
         if marker_m is not None:
-            mx_p, my_p = self.win._machine_to_page(marker_m)
+            mx_p, my_p = self.win._machine_to_canvas_page(marker_m)
             marker_page_ai = {
                 "x": round(mx_p, 3),
                 "y": round(page.height - my_p, 3),
@@ -1815,6 +1815,7 @@ class AiTools:
             "jog_feed": int(pstate["jog_feed"]),
             "single_step": bool(pstate["single_step"]),
             "sleep_after": bool(pstate["sleep_after"]),
+            "auto_register_on_send": bool(pstate.get("auto_register_on_send", False)),
             "dtr": bool(pstate["dtr"]),
             "rts": bool(pstate["rts"]),
             "param_load_mode": str(mp.param_load_mode()),
@@ -1859,7 +1860,7 @@ class AiTools:
             "order_mode", "simplify_mm", "return_to_start",
             "custom_start_gcode", "custom_end_gcode",
             "baud", "jog_step", "jog_feed",
-            "single_step", "sleep_after", "dtr", "rts",
+            "single_step", "sleep_after", "auto_register_on_send", "dtr", "rts",
             "param_load_mode", "persist",
         }
         unknown = sorted(k for k in args.keys() if k not in allowed_keys)
@@ -1976,7 +1977,7 @@ class AiTools:
         if "jog_feed" in args and args["jog_feed"] is not None:
             pstate["jog_feed"] = _int_val(args["jog_feed"], "jog_feed", 10, 20000)
             updated.append("jog_feed")
-        for key in ("single_step", "sleep_after", "dtr", "rts"):
+        for key in ("single_step", "sleep_after", "auto_register_on_send", "dtr", "rts"):
             if key in args and args[key] is not None:
                 pstate[key] = _bool_val(args[key], key)
                 updated.append(key)

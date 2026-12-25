@@ -164,20 +164,8 @@ def apply_perturb(obj: DocumentObject, params: PerturbParams, manager=None) -> b
     """
     kind = obj.source.kind
     if kind == _TEXT_KIND:
-        from ..content.stroke_edits import KEY as _EDITS_KEY, apply_edits
-        from ..fonts.builder import TextSpec, update_text_object
-        # 只调扰动时源内容（文字/字体）没变，画笔编辑层必须原样保留：
-        # update_text_object 会整体重建 source，先把编辑层取出来再放回
-        edits = obj.source.data.get(_EDITS_KEY)
-        spec = TextSpec.from_data(obj.source.data)
-        spec.perturb = params.clone()
-        if obj.source.data.get("font_seed") is not None:
-            spec.font_seed = int(obj.source.data["font_seed"])
-        update_text_object(obj, spec, manager)
-        if edits:
-            obj.source.data[_EDITS_KEY] = edits
-            obj.local_strokes = apply_edits(obj.local_strokes, obj.source.data)
-        return True
+        from ..fonts.builder import set_perturb
+        return set_perturb(obj, params, manager)
 
     if kind in _CONTENT_KINDS:
         from ..content.builder import regenerate_content_object

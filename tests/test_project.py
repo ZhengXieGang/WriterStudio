@@ -304,11 +304,17 @@ def test_settings_panel_state_roundtrip():
                       sleep_after=True, dtr=False, rts=False)
     st = s.panel_state()
     assert st == {"jog_step": 7.5, "jog_feed": 3333, "single_step": True,
-                  "sleep_after": True, "dtr": False, "rts": False}
+                  "sleep_after": True, "auto_register_on_send": False,
+                  "dtr": False, "rts": False}
+    s.set_panel_state(jog_step=7.5, jog_feed=3333, single_step=True,
+                      sleep_after=True, dtr=False, rts=False,
+                      auto_register_on_send=True)
+    assert s.panel_state()["auto_register_on_send"] is True
     # 缺省值合理
     s2 = Settings(_MemoryBackend())
     d = s2.panel_state()
     assert d["jog_step"] == 10.0 and d["jog_feed"] == 2500
+    assert d["auto_register_on_send"] is False
     assert d["dtr"] is True and d["rts"] is True
 
 
