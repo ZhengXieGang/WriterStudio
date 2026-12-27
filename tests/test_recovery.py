@@ -41,6 +41,20 @@ def win(qapp):
     w.close()
 
 
+def test_recovery_deferred_during_job(win, monkeypatch):
+    from writerstudio.machine.serial_link import State
+
+    AiTools(win).call("add_text", {"text": "AB", "size": 8.0,
+                                   "font_names": ["futural"]})
+    monkeypatch.setattr(win.machine_panel.link, "state", State.RUNNING)
+    win._autosave_recovery()
+    assert not recovery.exists()
+    assert win._recovery_timer.isActive()
+    win.machine_panel.link.state = State.IDLE
+    win._autosave_recovery()
+    assert recovery.exists()
+
+
 def test_snapshot_written_only_when_dirty(win):
     assert not recovery.exists()
     AiTools(win).call("add_text", {"text": "AB", "size": 8.0,
