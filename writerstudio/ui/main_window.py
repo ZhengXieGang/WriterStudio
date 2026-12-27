@@ -2732,6 +2732,9 @@ class MainWindow(QMainWindow):
         if not self._dirty:
             self._recovery_timer.stop()
             return
+        # 大项目快照可能阻塞串口发送，作业运行时跳过本轮，保留定时器。
+        if self.machine_panel.link.state is LinkState.RUNNING:
+            return
         if not self.controller.doc.objects:
             return
         recovery.write(self._collect_project())
