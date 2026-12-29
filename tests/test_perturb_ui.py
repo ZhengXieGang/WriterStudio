@@ -304,3 +304,54 @@ def test_wobble_group_positioned_above_stroke_group_and_insert_menu_icons(qapp):
         assert not act.icon().isNull(), act.text()
     win._dirty = False
     win.close()
+
+
+def test_perturb_panel_wobble_group_no_crush_on_mode_switch(qapp):
+    """切换对象模式（3 行 ↔ 4 行）后，线条手绘分组不得挤压或重叠。"""
+    from writerstudio.ui.theme import apply_theme
+
+    apply_theme(qapp, "dark")
+    win = MainWindow()
+    win.resize(1200, 800)
+    win.show()
+    qapp.processEvents()
+    win.perturb_dock.raise_()
+    qapp.processEvents()
+
+    def _assert_no_crush(panel: PerturbPanel, label: str) -> None:
+        qapp.processEvents()
+        gb = panel._g_wobble
+        assert gb.height() >= gb.sizeHint().height(), (
+            f"{label}: wobble 高度被压缩 {gb.height()} < {gb.sizeHint().height()}"
+        )
+        items = [
+            panel.line_preset_combo,
+            panel._spin["line_wobble"],
+            panel._spin["line_wobble_wavelength"],
+            panel._spin["line_tremor"],
+        ]
+        for i in range(len(items) - 1):
+            gap = items[i + 1].geometry().y() - (
+                items[i].geometry().y() + items[i].geometry().height()
+            )
+            assert gap >= 4, f"{label}: 行 {i}->{i + 1} 间距异常 gap={gap}"
+
+    # 1) 主窗口单列面板（嵌入 QScrollArea）
+    gp = win.global_perturb
+    for mode in ("all", "text", "all", "vector", "strokes", "all"):
+        gp.set_mode(mode)
+        if mode in ("all", "strokes"):
+            _assert_no_crush(gp, f"single:{mode}")
+
+    # 2) 双列模式独立面板
+    p2 = PerturbPanel(PerturbParams(), columns=2, mode="all")
+    p2.resize(680, 560)
+    p2.show()
+    for mode in ("all", "text", "all", "vector", "strokes", "all"):
+        p2.set_mode(mode)
+        if mode in ("all", "strokes"):
+            _assert_no_crush(p2, f"double:{mode}")
+    p2.close()
+
+    win._dirty = False
+    win.close()

@@ -369,6 +369,16 @@ class PerturbPanel(QWidget):
             visible = set(self._all_groups)
             show_line_preset = True
 
+        # 先更新「线条档位」第 0 行显隐并立即刷新表单几何，再把分组放进列布局，
+        # 防止从 3 行模式切回 4 行模式时外层仍缓存旧高度导致控件重叠挤压
+        if hasattr(self._wobble_form, "setRowVisible"):
+            self._wobble_form.setRowVisible(0, show_line_preset)
+        else:
+            self._line_preset_label.setVisible(show_line_preset)
+            self.line_preset_combo.setVisible(show_line_preset)
+        self._wobble_form.invalidate()
+        self._g_wobble.updateGeometry()
+
         if self._columns == 2:
             assert self._left_col is not None and self._right_col is not None
             self._clear_layout_items(self._left_col)
@@ -387,15 +397,31 @@ class PerturbPanel(QWidget):
             self._single_col.addStretch(1)
 
         for g in self._all_groups:
-            if g not in visible:
-                g.setParent(self._body)
-            g.setVisible(g in visible)
+            is_vis = g in visible
+            g.setVisible(is_vis)
+            if is_vis:
+                sp = g.sizePolicy()
+                if sp.verticalPolicy() != QSizePolicy.Preferred:
+                    sp.setVerticalPolicy(QSizePolicy.Preferred)
+                    g.setSizePolicy(sp)
+                if g.layout() is not None:
+                    g.layout().invalidate()
+                g.updateGeometry()
 
-        if hasattr(self._wobble_form, "setRowVisible"):
-            self._wobble_form.setRowVisible(0, show_line_preset)
-        else:
-            self._line_preset_label.setVisible(show_line_preset)
-            self.line_preset_combo.setVisible(show_line_preset)
+        # 逐级失效并激活布局，确保嵌入 QScrollArea 时高度立刻按新行数重算
+        self._wobble_form.activate()
+        if self._body.layout() is not None:
+            self._body.layout().invalidate()
+        self._body.updateGeometry()
+        if self.layout() is not None:
+            self.layout().invalidate()
+        self.updateGeometry()
+        parent = self.parentWidget()
+        if parent is not None:
+            if parent.layout() is not None:
+                parent.layout().invalidate()
+                parent.layout().activate()
+            parent.updateGeometry()
 
     def _add(self, form: QFormLayout, field: str, label: str,
              lo: float, hi: float, step: float, suffix: str, decimals: int = 2) -> None:
