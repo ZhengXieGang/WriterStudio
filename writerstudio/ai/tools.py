@@ -1535,6 +1535,8 @@ class AiTools:
             "strokes": result.stroke_count,
             "draw_length_mm": round(result.draw_length, 1),
             "travel_length_mm": round(result.travel_length, 1),
+            "stripped_forbidden_count": int(getattr(result, "stripped_forbidden_count", 0) or 0),
+            "stripped_forbidden_commands": list(getattr(result, "stripped_forbidden_commands", []) or []),
             "estimated_seconds": round(result.estimated_seconds),
             "note": "G-code 已生成。发送到机器请在软件「机器」面板连接后"
                     "点「发送到机器」，发送前建议先用界面预览确认",
@@ -1565,6 +1567,8 @@ class AiTools:
 
         files = []
         rotated_count = 0
+        stripped_total = 0
+        stripped_cmds_all: list[str] = []
         for p_idx in indices:
             if not doc.pages[p_idx].objects:
                 continue
@@ -1579,6 +1583,12 @@ class AiTools:
             )
             fp = d / f"{prefix}_{p_idx + 1:03d}.gcode"
             fp.write_text(res.text(), encoding="utf-8")
+            page_stripped_n = int(getattr(res, "stripped_forbidden_count", 0) or 0)
+            page_stripped_cmds = list(getattr(res, "stripped_forbidden_commands", []) or [])
+            stripped_total += page_stripped_n
+            for cmd in page_stripped_cmds:
+                if cmd not in stripped_cmds_all:
+                    stripped_cmds_all.append(cmd)
             files.append({
                 "page_index": p_idx,
                 "page_no": p_idx + 1,
@@ -1586,6 +1596,8 @@ class AiTools:
                 "strokes": res.stroke_count,
                 "rotated_180": rot,
                 "draw_length_mm": round(res.draw_length, 1),
+                "stripped_forbidden_count": page_stripped_n,
+                "stripped_forbidden_commands": page_stripped_cmds,
             })
         if not files:
             raise ToolError("所选页面均为空，没有可导出的内容")
@@ -1594,6 +1606,8 @@ class AiTools:
             "out_dir": str(d),
             "exported_count": len(files),
             "rotated_count": rotated_count,
+            "stripped_forbidden_count": stripped_total,
+            "stripped_forbidden_commands": stripped_cmds_all,
             "files": files,
         }
 
@@ -1793,6 +1807,9 @@ class AiTools:
             "pen_z_feed": round(float(cfg.pen_z_feed), 1),
             "stroke_taper_mm": round(float(cfg.stroke_taper_mm), 3),
             "entry_taper_mm": round(float(cfg.entry_taper_mm), 3),
+            "pressure_enabled": bool(getattr(cfg, "pressure_enabled", False)),
+            "pressure_depth_mm": round(float(getattr(cfg, "pressure_depth_mm", 0.8)), 3),
+            "pressure_gamma": round(float(getattr(cfg, "pressure_gamma", 0.85)), 3),
             "pen_down_s": int(cfg.pen_down_s),
             "pen_down_angle": int(cfg.pen_down_angle),
             "pen_up_s": int(cfg.pen_up_s),
@@ -1810,6 +1827,7 @@ class AiTools:
             "return_to_start": bool(cfg.return_to_start),
             "custom_start_gcode": str(cfg.custom_start_gcode),
             "custom_end_gcode": str(cfg.custom_end_gcode),
+            "forbidden_commands": str(getattr(cfg, "forbidden_commands", "") or ""),
             "baud": int(mp.baud()),
             "jog_step": round(float(pstate["jog_step"]), 3),
             "jog_feed": int(pstate["jog_feed"]),
@@ -1852,13 +1870,14 @@ class AiTools:
         allowed_keys = {
             "pen_mode", "pen_up_z", "pen_down_z", "pen_z_feed",
             "stroke_taper_mm", "entry_taper_mm",
+            "pressure_enabled", "pressure_depth_mm", "pressure_gamma",
             "pen_down_s", "pen_down_angle", "pen_up_s",
             "laser_power", "laser_preview_power",
             "pen_on_delay", "pen_off_delay",
             "draw_feed", "travel_feed",
             "swap_xy", "invert_x", "invert_y",
             "order_mode", "simplify_mm", "return_to_start",
-            "custom_start_gcode", "custom_end_gcode",
+            "custom_start_gcode", "custom_end_gcode", "forbidden_commands",
             "baud", "jog_step", "jog_feed",
             "single_step", "sleep_after", "auto_register_on_send", "dtr", "rts",
             "param_load_mode", "persist",
@@ -1911,6 +1930,8 @@ class AiTools:
             ("pen_z_feed", 1.0, 20000.0),
             ("stroke_taper_mm", 0.0, 5.0),
             ("entry_taper_mm", 0.0, 5.0),
+            ("pressure_depth_mm", 0.0, 3.0),
+            ("pressure_gamma", 0.3, 3.0),
             ("pen_on_delay", 0.0, 5.0),
             ("pen_off_delay", 0.0, 5.0),
             ("draw_feed", 1.0, 20000.0),
@@ -1936,7 +1957,7 @@ class AiTools:
                 updated.append(key)
 
         # 4) 布尔配置项
-        for key in ("swap_xy", "invert_x", "invert_y", "return_to_start"):
+        for key in ("swap_xy", "invert_x", "invert_y", "return_to_start", "pressure_enabled"):
             if key in args and args[key] is not None:
                 setattr(cfg, key, _bool_val(args[key], key))
                 updated.append(key)
@@ -1948,7 +1969,7 @@ class AiTools:
                 raise ToolError(f"order_mode 只能是 reading 或 shortest，收到：{om!r}")
             cfg.order_mode = om
             updated.append("order_mode")
-        for key in ("custom_start_gcode", "custom_end_gcode"):
+        for key in ("custom_start_gcode", "custom_end_gcode", "forbidden_commands"):
             if key in args and args[key] is not None:
                 if not isinstance(args[key], str):
                     raise ToolError(f"{key} 必须是字符串")

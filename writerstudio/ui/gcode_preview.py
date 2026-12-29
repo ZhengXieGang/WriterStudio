@@ -67,18 +67,50 @@ class GCodePreview(QWidget):
         self._travel_path: Optional[QPainterPath] = None
         self._native_mesh: Optional[native_mod.NativeStrokeMesh] = None
         self._rect_cache = None
+        self._invert_x_display: bool = False
         self._invert_y_display: bool = False
+        self._swap_xy_display: bool = False
+        self._page_rect: Optional[tuple[float, float, float, float]] = None
+        self._rotation_badge: str = ""
         self._user_zoom: float = 1.0
         self._user_pan: QPointF = QPointF(0.0, 0.0)
         self._dragging: bool = False
         self._drag_last = QPointF()
         self.setMinimumSize(360, 280)
 
+    def set_invert_x_display(self, on: bool) -> None:
+        """切换预览是否翻转 X 轴（仅改显示方向，不改写 G-code 内容）。"""
+        flag = bool(on)
+        if self._invert_x_display != flag:
+            self._invert_x_display = flag
+            self.update()
+
     def set_invert_y_display(self, on: bool) -> None:
         """切换预览是否翻转 Y 轴（适配不同坐标原点方向的机器导出文件）。"""
         flag = bool(on)
         if self._invert_y_display != flag:
             self._invert_y_display = flag
+            self.update()
+
+    def set_swap_xy_display(self, on: bool) -> None:
+        """切换预览是否对调 X/Y 轴（配合翻转适应 90°/180° 装机视角）。"""
+        flag = bool(on)
+        if self._swap_xy_display != flag:
+            self._swap_xy_display = flag
+            self.update()
+
+    def set_page_overlay(
+        self,
+        page_rect: Optional[tuple[float, float, float, float]] = None,
+        badge_text: str = "",
+    ) -> None:
+        """设置纸张外框 (x0, y0, x1, y1) 与右上角视角提示文案。"""
+        norm_rect = tuple(float(v) for v in page_rect) if page_rect is not None else None
+        norm_badge = str(badge_text or "")
+        if self._page_rect != norm_rect or self._rotation_badge != norm_badge:
+            self._page_rect = norm_rect
+            self._rotation_badge = norm_badge
+            self._rect_cache = None
             self.update()
 
     def reset_view(self) -> None:
@@ -121,6 +153,10 @@ class GCodePreview(QWidget):
             box.expand(b)
         if self.start_pos is not None:
             box.expand(self.start_pos)
+        if self._page_rect is not None:
+            x0, y0, x1, y1 = self._page_rect
+            box.expand((x0, y0))
+            box.expand((x1, y1))
         self._rect_cache = box
         return box
 
@@ -141,27 +177,37 @@ class GCodePreview(QWidget):
             travel.lineTo(*b)
         self._travel_path = travel
 
-    def _compute_transform(self, box) -> tuple[float, float, float, float]:
-        """计算 `(scale_x, scale_y, tx, ty)`，保证原生渲染、回退路径与起点标记完全同源。
+    def _compute_transform(self, box) -> tuple[float, float, float, float, float, float]:
+        """计算 6 参数仿射矩阵 ``(a, b, c, d, tx, ty)``，保证原生渲染、回退路径与起点标记同源。
 
-        映射方程：``px = scale_x * x + tx``，``py = scale_y * y + ty``。
+        映射方程：``px = a * x + b * y + tx``，``py = c * x + d * y + ty``。
         """
-        w = max(1e-6, box.width)
-        h = max(1e-6, box.height)
         margin = 12.0
-        sx_base = (self.width() - 2 * margin) / w
-        sy_base = (self.height() - 2 * margin) / h
-        s = min(sx_base, sy_base) * self._user_zoom
         cx = (box.x0 + box.x1) * 0.5
         cy = (box.y0 + box.y1) * 0.5
         view_cx = self.width() * 0.5 + self._user_pan.x()
         view_cy = self.height() * 0.5 + self._user_pan.y()
-        # 默认 mm（Y 向上）→ 像素（Y 向下）即 scale_y = -s；翻转预览则 scale_y = +s
-        scale_x = s
-        scale_y = s if self._invert_y_display else -s
-        tx = view_cx - scale_x * cx
-        ty = view_cy - scale_y * cy
-        return scale_x, scale_y, tx, ty
+        if self._swap_xy_display:
+            u_span = max(1e-6, box.height)
+            v_span = max(1e-6, box.width)
+            s = min((self.width() - 2 * margin) / u_span,
+                    (self.height() - 2 * margin) / v_span) * self._user_zoom
+            su = -s if self._invert_x_display else s
+            sv = s if self._invert_y_display else -s
+            # x_screen 随 y 变化，y_screen 随 x 变化
+            tx = view_cx - su * cy
+            ty = view_cy - sv * cx
+            return (0.0, su, sv, 0.0, tx, ty)
+        w = max(1e-6, box.width)
+        h = max(1e-6, box.height)
+        s = min((self.width() - 2 * margin) / w,
+                (self.height() - 2 * margin) / h) * self._user_zoom
+        # 默认 mm（Y 向上）→ 像素（Y 向下）即 sv = -s；翻转预览分别取反
+        su = -s if self._invert_x_display else s
+        sv = s if self._invert_y_display else -s
+        tx = view_cx - su * cx
+        ty = view_cy - sv * cy
+        return (su, 0.0, 0.0, sv, tx, ty)
 
     def wheelEvent(self, event) -> None:
         delta = event.angleDelta().y()
@@ -235,11 +281,21 @@ class GCodePreview(QWidget):
         if self._travel_path is None or (self._native_mesh is None and self._ink_path is None):
             self._build_paths()
 
-        scale_x, scale_y, tx, ty = self._compute_transform(box)
+        a, b, c, d, tx, ty = self._compute_transform(box)
 
         p.save()
-        p.translate(tx, ty)
-        p.scale(scale_x, scale_y)
+        # Qt QTransform 参数顺序为 (m11, m12, m21, m22, dx, dy)，
+        # 对应 x' = m11*x + m21*y + dx，y' = m12*x + m22*y + dy，故传 (a, c, b, d, tx, ty)
+        p.setTransform(QTransform(a, c, b, d, tx, ty), combine=False)
+        if self._page_rect is not None:
+            px0, py0, px1, py1 = self._page_rect
+            pp = QPen(QColor(150, 155, 165))
+            pp.setCosmetic(True)
+            pp.setWidthF(1.0)
+            pp.setStyle(Qt.DashLine)
+            p.setPen(pp)
+            p.setBrush(Qt.NoBrush)
+            p.drawRect(px0, py0, px1 - px0, py1 - py0)
         if self.travels:
             tp = QPen(QColor(200, 120, 120))
             tp.setCosmetic(True)
@@ -259,10 +315,10 @@ class GCodePreview(QWidget):
             pw = max(1, int(round(self.width() * dpr)))
             ph = max(1, int(round(self.height() * dpr)))
             transform6 = (
-                scale_x * dpr,
-                0.0,
-                0.0,
-                scale_y * dpr,
+                a * dpr,
+                b * dpr,
+                c * dpr,
+                d * dpr,
                 tx * dpr,
                 ty * dpr,
             )
@@ -288,11 +344,37 @@ class GCodePreview(QWidget):
         if marker_pt is None and self.strokes and self.strokes[0].points:
             marker_pt = self.strokes[0].points[0]
         if marker_pt is not None:
-            fx = scale_x * marker_pt[0] + tx
-            fy = scale_y * marker_pt[1] + ty
+            fx = a * marker_pt[0] + b * marker_pt[1] + tx
+            fy = c * marker_pt[0] + d * marker_pt[1] + ty
             p.setBrush(QColor(0, 160, 0))
             p.setPen(Qt.NoPen)
             p.drawEllipse(QPointF(fx, fy), 4, 4)
+
+        # 右上角视角提示胶囊（如 180° 倒放预览）
+        if self._rotation_badge:
+            p.save()
+            badge_font = QFont(self.font())
+            badge_font.setPointSize(max(8, badge_font.pointSize() - 1))
+            badge_font.setBold(True)
+            p.setFont(badge_font)
+            fm = p.fontMetrics()
+            tw = fm.horizontalAdvance(self._rotation_badge)
+            th = fm.height()
+            pad_x, pad_y = 8, 4
+            bw = tw + pad_x * 2
+            bh = th + pad_y * 2
+            bx = float(self.width()) - bw - 8.0
+            by = 8.0
+            p.setPen(QPen(QColor(190, 140, 40, 190), 1.0))
+            p.setBrush(QColor(255, 248, 224, 232))
+            p.drawRoundedRect(bx, by, bw, bh, 5.0, 5.0)
+            p.setPen(QColor(110, 72, 8))
+            p.drawText(
+                QRect(int(round(bx)), int(round(by)), int(round(bw)), int(round(bh))),
+                Qt.AlignCenter,
+                self._rotation_badge,
+            )
+            p.restore()
 
         # 外框细边框：深浅主题下均清晰区分预览画布边界
         p.setBrush(Qt.NoBrush)
@@ -437,6 +519,8 @@ class GCodeEditorDialog(QDialog):
         travels: Optional[list[tuple]] = None,
         start_pos: Optional[tuple[float, float]] = None,
         result: Optional[GCodeResult] = None,
+        page_rect: Optional[tuple[float, float, float, float]] = None,
+        rotated_180: bool = False,
         send_callback: Optional[Callable[[list[str], float, str, Optional[dict]], bool]] = None,
         machine_panel=None,
         parent=None,
@@ -447,6 +531,8 @@ class GCodeEditorDialog(QDialog):
         self._machine_panel = machine_panel
         self._parsed: Optional[ParsedGCode] = parsed
         self._result: Optional[GCodeResult] = result
+        self._page_rect = tuple(float(v) for v in page_rect) if page_rect is not None else None
+        self._rotated_180: bool = bool(rotated_180)
         self._dirty: bool = False
         self.confirm_on_close: bool = True
 
@@ -471,15 +557,25 @@ class GCodeEditorDialog(QDialog):
         self.reload_btn = QPushButton(tr("重新载入"))
         self.reload_btn.clicked.connect(self.reload_file)
         self.reload_btn.setEnabled(bool(self._file_path))
-        self.invert_y_check = QCheckBox(tr("翻转 Y 轴预览"))
+        self.invert_x_check = QCheckBox(tr("翻转 X 轴"))
+        self.invert_x_check.setToolTip(
+            tr("仅影响左侧路径显示方向（适配原点在右侧或倒放机台），不改写 G-code 内容。"))
+        self.invert_x_check.toggled.connect(self._on_invert_x_toggled)
+        self.invert_y_check = QCheckBox(tr("翻转 Y 轴"))
         self.invert_y_check.setToolTip(
             tr("仅影响左侧路径显示方向（部分机器原点在左上角时导出的 Y 坐标为负值），不改写 G-code 内容。"))
         self.invert_y_check.toggled.connect(self._on_invert_y_toggled)
+        self.swap_xy_check = QCheckBox(tr("对调 X/Y"))
+        self.swap_xy_check.setToolTip(
+            tr("仅影响左侧路径显示方向（配合 X/Y 翻转适配旋转 90°/180° 装机视角），不改写 G-code 内容。"))
+        self.swap_xy_check.toggled.connect(self._on_swap_xy_toggled)
 
         for w in (self.open_btn, self.save_btn, self.save_as_btn, self.reload_btn):
             bar.addWidget(w)
         bar.addStretch(1)
+        bar.addWidget(self.invert_x_check)
         bar.addWidget(self.invert_y_check)
+        bar.addWidget(self.swap_xy_check)
         root.addLayout(bar)
 
         # ---- 中部分栏：左侧路径预览 + 右侧 G-code 代码编辑 ----
@@ -497,6 +593,14 @@ class GCodeEditorDialog(QDialog):
         self.info_label = QLabel()
         self.info_label.setWordWrap(True)
         root.addWidget(self.info_label)
+
+        # ---- 运行时发送状态提示（自动换行完整展示，不截断报错详情） ----
+        self.runtime_label = QLabel()
+        self.runtime_label.setWordWrap(True)
+        self.runtime_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        set_role(self.runtime_label, "muted")
+        self.runtime_label.setVisible(False)
+        root.addWidget(self.runtime_label)
 
         # ---- 底部图例 + 机器控制/发送按钮 ----
         legend_row = QHBoxLayout()
@@ -560,6 +664,8 @@ class GCodeEditorDialog(QDialog):
             )
         elif strokes is not None:
             self.preview.set_paths(strokes, travels, start_pos=start_pos)
+        badge = tr("已旋转 180°（机台倒放视角）") if self._rotated_180 else ""
+        self.preview.set_page_overlay(self._page_rect, badge)
         self._update_info_label()
         self._update_title()
 
@@ -583,8 +689,14 @@ class GCodeEditorDialog(QDialog):
             return 0.0
         return float(getattr(prof, "accel_xy", 0.0) or 0.0)
 
+    def _on_invert_x_toggled(self, checked: bool) -> None:
+        self.preview.set_invert_x_display(checked)
+
     def _on_invert_y_toggled(self, checked: bool) -> None:
         self.preview.set_invert_y_display(checked)
+
+    def _on_swap_xy_toggled(self, checked: bool) -> None:
+        self.preview.set_swap_xy_display(checked)
 
     def _on_text_changed(self) -> None:
         if not self._dirty:
@@ -600,6 +712,10 @@ class GCodeEditorDialog(QDialog):
         )
         self._parsed = parsed
         self._result = None
+        # 重解析后的坐标变为机器坐标系，清除旧页面外框与 180° 提示避免错位
+        self._page_rect = None
+        self._rotated_180 = False
+        self.preview.set_page_overlay(None, "")
         self.preview.set_paths(
             parsed.strokes,
             parsed.travels,
@@ -663,6 +779,16 @@ class GCodeEditorDialog(QDialog):
                 v3=r.travel_length,
                 v4=format_duration(r.estimated_seconds),
             )
+            if self._rotated_180:
+                info_text += "\u3000|\u3000" + tr("导出视角：已旋转 180°")
+            stripped_n = int(getattr(r, "stripped_forbidden_count", 0) or 0)
+            if stripped_n > 0:
+                cmds = ", ".join(getattr(r, "stripped_forbidden_commands", []) or [])
+                info_text += "\n" + trf(
+                    "已按禁用规则剔除 {v0} 条指令（{v1}）",
+                    v0=stripped_n,
+                    v1=cmds,
+                )
             if getattr(r, "suggested_draw_feed", 0.0) > 0:
                 info_text += trf(
                     '\n提示：当前书写速度按本机加速度跑不满，一半笔画实际可达约 {v0:.0f} mm/min（耗时估算已按真实速度模型计算）',
@@ -689,6 +815,13 @@ class GCodeEditorDialog(QDialog):
             self.pause_btn.setText(tr("暂停"))
             self.pause_btn.setEnabled(False)
         self.abort_btn.setEnabled(st in (State.RUNNING, State.PAUSED))
+        # 同步展示机器面板运行时进度/错误提示，确保在弹窗发送时不被截断
+        msg = (mp.progress_label.text() or "").strip()
+        show_msg = bool(msg and msg != tr("—"))
+        self.runtime_label.setVisible(show_msg)
+        if show_msg:
+            self.runtime_label.setText(msg)
+            self.runtime_label.setToolTip(msg)
 
     def _on_send_clicked(self) -> None:
         if self._send_callback is None:
@@ -852,6 +985,8 @@ class GCodePreviewDialog(GCodeEditorDialog):
         parent=None,
         *,
         start_pos: Optional[tuple[float, float]] = None,
+        page_rect: Optional[tuple[float, float, float, float]] = None,
+        rotated_180: bool = False,
         send_callback: Optional[Callable[[list[str], float, str, Optional[dict]], bool]] = None,
         machine_panel=None,
     ) -> None:
@@ -863,6 +998,8 @@ class GCodePreviewDialog(GCodeEditorDialog):
             travels=travels,
             start_pos=start_pos,
             result=result,
+            page_rect=page_rect,
+            rotated_180=rotated_180,
             send_callback=send_callback,
             machine_panel=machine_panel,
             parent=parent,

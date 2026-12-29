@@ -40,6 +40,7 @@ class Glyph:
     char: str
     strokes: list[list[Vec2]] = field(default_factory=list)
     advance: float = 0.0
+    stroke_widths: Optional[list[list[float]]] = None
 
     @property
     def is_empty(self) -> bool:
@@ -53,14 +54,20 @@ class Glyph:
 
         产出的笔画带 ``role="glyph"`` 标记：线条起伏/弯折只作用于图形
         线条（矢量图/表格线等），不作用于文字笔画。
+        若携带逐点笔宽 ``stroke_widths``，按相同 ``scale`` 换算为 mm。
         """
         ox, oy = origin
         out: list[Stroke] = []
-        for s in self.strokes:
+        sws = self.stroke_widths
+        has_sw = sws is not None and len(sws) == len(self.strokes)
+        for i, s in enumerate(self.strokes):
             if len(s) < 1:
                 continue
+            ws = None
+            if has_sw and sws is not None and len(sws[i]) == len(s):
+                ws = [float(w) * scale for w in sws[i]]
             out.append(Stroke([(ox + x * scale, oy + y * scale) for x, y in s],
-                              role="glyph"))
+                              role="glyph", widths=ws))
         return out
 
 

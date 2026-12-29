@@ -93,12 +93,30 @@ class TransformCommand(_DocCommand):
     ReferenceItem），因此参考层也能复用同一套撤销机制。
     """
 
+    _CMD_ID = 0x5753_0002
+
     def __init__(self, controller: "DocumentController", obj,
-                 new_transform: AffineTransform, text: str = "变换对象") -> None:
+                 new_transform: AffineTransform, text: str = "变换对象",
+                 merge_key: Optional[str] = None) -> None:
         super().__init__(controller, trf('{v0}：{v1}', v0=tr(text), v1=obj.name))
         self._obj = obj
         self._old = obj.transform
         self._new = new_transform
+        self._merge_key = merge_key
+
+    def id(self) -> int:
+        return self._CMD_ID if self._merge_key else -1
+
+    def mergeWith(self, other: QUndoCommand) -> bool:  # noqa: N802
+        if not isinstance(other, TransformCommand):
+            return False
+        if not self._merge_key or other._merge_key != self._merge_key:
+            return False
+        if other._obj is not self._obj:
+            return False
+        # 保留最初的 _old，合并为最新的 _new
+        self._new = other._new
+        return True
 
     def redo(self) -> None:
         self._obj.transform = self._new
@@ -706,8 +724,10 @@ class DocumentController(QObject):
         self.undo_stack.endMacro()
 
     def set_transform(self, obj: DocumentObject, transform: AffineTransform,
-                      text: str = "变换对象") -> None:
-        self.undo_stack.push(TransformCommand(self, obj, transform, text))
+                      text: str = "变换对象",
+                      merge_key: Optional[str] = None) -> None:
+        self.undo_stack.push(
+            TransformCommand(self, obj, transform, text, merge_key=merge_key))
 
     def set_model_transform(self, model, transform: AffineTransform,
                             text: str = "变换对象") -> None:

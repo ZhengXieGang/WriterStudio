@@ -35,6 +35,7 @@ from .config import (
     PEN_M7M9,
     PEN_SERVO_ANGLE,
     PEN_Z,
+    filter_forbidden_lines,
 )
 from .profile import MachineProfile
 
@@ -1595,6 +1596,12 @@ class GrblLink:
         rem = full[start_idx:]
         if not rem:
             return
+        # 断点续写同样遵守当前机器级禁用指令黑名单（不改动历史行以保证模态重放精确）
+        forbidden_spec = str(getattr(pen_cfg, "forbidden_commands", "") or "").strip() if pen_cfg is not None else ""
+        if forbidden_spec:
+            rem, _removed = filter_forbidden_lines(rem, forbidden_spec)
+            if not rem:
+                return
 
         raw_cfg = pen_cfg
         eff_cfg = self._effective_pen_cfg(raw_cfg, cp.pen_hint)

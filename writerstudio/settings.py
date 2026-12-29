@@ -65,6 +65,7 @@ K_GEOMETRY = "ui/geometry"
 K_WINDOW_STATE = "ui/window_state"
 K_UI_THEME = "ui/theme"
 K_UI_LANGUAGE = "ui/language"     # auto / zh / en（auto = 跟随系统 locale）
+K_SHOW_RULERS = "ui/show_rulers"  # 画布顶部/左侧标尺显隐
 K_MAX_RECENT = 10
 
 
@@ -452,6 +453,13 @@ class Settings:
     def set_ui_language(self, preference: str) -> None:
         from .i18n import normalize
         self.set(K_UI_LANGUAGE, normalize(preference))
+
+    def show_rulers(self, default: bool = True) -> bool:
+        """画布顶部/左侧标尺是否显示（默认开启）。"""
+        return self.get_bool(K_SHOW_RULERS, default)
+
+    def set_show_rulers(self, on: bool) -> None:
+        self.set(K_SHOW_RULERS, bool(on))
 
     def page_size(self, default=(297.0, 210.0)) -> tuple[float, float]:
         return (self.get_float(K_PAGE_W, default[0]),

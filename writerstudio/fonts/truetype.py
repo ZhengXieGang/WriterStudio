@@ -1,18 +1,21 @@
-"""TrueType/OpenType 字体解析器（fontTools）。
+"""TrueType/OpenType 字体解析器（fontTools + 零幻觉单线笔路懒加载）。
 
-TTF/OTF 字形是**填充轮廓**（闭合曲线），写字机无法"填充"，因此这里提取轮廓线
-（空心字模式），并把二次/三次贝塞尔曲线离散成折线。这与 GRBL-Plotter / Candle
-等上位机对 TTF 的处理方式一致。
+默认采用 **单线含笔压模式**（``mode="stroke"``）：
+    * 打开/导入 TTF 时仅读取 ``cmap`` / ``hmtx`` / ``head`` / ``hhea`` / ``OS/2``
+      元数据（毫秒级瞬开，绝不遍历 2 万字轮廓）；
+    * 排版或预览实际查询到某个字符时，按「内存缓存 → SQLite 磁盘缓存 →
+      ``ttf_stroke`` 零幻觉骨架 + 笔宽提取（失败自动降级轮廓）」懒转换。
 
-坐标：fontTools 输出的字形坐标已是 **Y 轴向上、基线 y=0**，与项目约定一致，
-无需翻转。
+同时保留 ``mode="outline"``（传统空心轮廓模式）供需要描边效果或缺少图像依赖
+的环境使用。
 
-若需把 TTF 转成"单线字"（骨架提取），属后续增强方向。
+坐标：Y 轴向上、基线 y=0，与项目约定一致。
 """
 
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Optional
 
@@ -104,13 +107,199 @@ def _dist_to_line(p, a, b) -> float:
     return abs(dx * (ay - py) - (ax - px) * dy) / denom
 
 
-def parse_truetype(path: str | Path, name: str | None = None,
-                   tolerance: float | None = None) -> FontFamily:
-    """解析 TTF/OTF 为轮廓模式的 :class:`FontFamily`。
+def _glyph_outline(glyph_set, glyph_name: str, tolerance: float) -> list[list[tuple[float, float]]]:
+    """提取单个字形的离散轮廓折线。"""
+    pen = _FlattenPen(glyph_set, tolerance=tolerance)
+    glyph_set[glyph_name].draw(pen)
+    pen._endPath()
+    return [[(float(x), float(y)) for x, y in s] for s in pen.strokes if len(s) >= 2]
 
-    ``tolerance`` 为曲线离散容差（字体单位）；默认按 em 的 0.2% 自适应
-    （10mm 字号 ≈ 0.02mm，与机器步进分辨率同量级）。固定小容差会让
-    大 upem 的 CJK 字体被海量过采样（Noto Sans 全量解析十几秒）。
+
+def _strokes_bbox_u(strokes: list[list[tuple[float, float]]]) -> Optional[tuple[float, float, float, float]]:
+    xs: list[float] = []
+    ys: list[float] = []
+    for s in strokes:
+        for x, y in s:
+            xs.append(x)
+            ys.append(y)
+    if not xs:
+        return None
+    return (min(xs), min(ys), max(xs), max(ys))
+
+
+def _read_font_metrics(tt, upem: float) -> tuple[float, float, float]:
+    """从 hhea / OS/2 / hmtx 表快速读取 ascent、descent 与默认字宽（避免遍历全量字形）。"""
+    ascent = upem * 0.8
+    descent = -upem * 0.2
+    try:
+        if "hhea" in tt:
+            asc = float(tt["hhea"].ascent)
+            desc = float(tt["hhea"].descent)
+            if asc > 0:
+                ascent = asc
+            if desc < 0:
+                descent = desc
+    except Exception:
+        pass
+    if ascent <= 0 or descent >= 0:
+        try:
+            if "OS/2" in tt:
+                os2 = tt["OS/2"]
+                asc = float(getattr(os2, "sTypoAscender", 0) or 0)
+                desc = float(getattr(os2, "sTypoDescender", 0) or 0)
+                if asc > 0:
+                    ascent = asc
+                if desc < 0:
+                    descent = desc
+        except Exception:
+            pass
+    default_adv = upem * 0.5
+    try:
+        hmtx = tt["hmtx"]
+        sample_advs = [float(hmtx[gn][0]) for gn in list(hmtx.metrics.keys())[:256] if hmtx[gn][0] > 0]
+        if sample_advs:
+            default_adv = sum(sample_advs) / len(sample_advs)
+    except Exception:
+        pass
+    return ascent, descent, default_adv
+
+
+class _LazyTruetypeGlyphs(Mapping):
+    """按字符懒加载的 TTF/OTF 字形映射（支持单线笔压模式与 SQLite 持久化缓存）。"""
+
+    CACHE_LIMIT = 2048
+
+    def __init__(
+        self,
+        path: Path,
+        cmap: dict[int, str],
+        upem: float,
+        tolerance: float,
+        mode: str = "stroke",
+    ) -> None:
+        self._path = Path(path)
+        self._chars: dict[str, int] = {chr(cp): cp for cp in cmap if cp >= 32}
+        self._cmap = cmap
+        self._upem = upem
+        self._tolerance = tolerance
+        self._mode = mode
+        self._cache: dict[str, Glyph] = {}
+        self._tt = None
+        self._glyph_set = None
+        self._hmtx = None
+        self._disk_cache = None
+        if mode == "stroke":
+            from . import ttf_stroke
+            if ttf_stroke.is_available():
+                self._disk_cache = ttf_stroke.TTFStrokeCache(self._path)
+
+    def _ensure_tt(self):
+        if self._tt is None:
+            self._tt = TTFont(str(self._path), fontNumber=0, lazy=True)
+            self._glyph_set = self._tt.getGlyphSet()
+            self._hmtx = self._tt["hmtx"]
+        return self._glyph_set, self._hmtx
+
+    def __len__(self) -> int:
+        return len(self._chars)
+
+    def __iter__(self):
+        return iter(self._chars)
+
+    def __contains__(self, ch: object) -> bool:
+        return ch in self._chars
+
+    def __getitem__(self, ch: str) -> Glyph:
+        g = self._cache.get(ch)
+        if g is not None:
+            return g
+        cp = self._chars[ch]
+        g = self._load_one(ch, cp)
+        if len(self._cache) >= self.CACHE_LIMIT:
+            self._cache.clear()
+        self._cache[ch] = g
+        return g
+
+    def get(self, ch: str, default=None):
+        if ch in self._chars:
+            return self[ch]
+        return default
+
+    def keys(self):
+        return self._chars.keys()
+
+    def values(self):
+        return [self[ch] for ch in self._chars]
+
+    def items(self):
+        return [(ch, self[ch]) for ch in self._chars]
+
+    def _load_one(self, ch: str, cp: int) -> Glyph:
+        # 1) 单线模式先查 SQLite 持久化缓存（毫秒级命中）
+        if self._disk_cache is not None:
+            hit = self._disk_cache.get(cp)
+            if hit is not None:
+                adv, strokes, widths = hit
+                return Glyph(char=ch, strokes=strokes, advance=adv, stroke_widths=widths)
+
+        gn = self._cmap.get(cp)
+        if gn is None:
+            return Glyph(char=ch, strokes=[], advance=self._upem * 0.5)
+
+        try:
+            glyph_set, hmtx = self._ensure_tt()
+            advance = float(hmtx[gn][0]) if gn in hmtx.metrics else self._upem * 0.5
+            outline = _glyph_outline(glyph_set, gn, self._tolerance)
+        except Exception:
+            return Glyph(char=ch, strokes=[], advance=self._upem * 0.5)
+
+        if not outline:
+            # 空白符等无轮廓字符：直接缓存空笔画，避免下次重复走 FreeType
+            if self._disk_cache is not None:
+                self._disk_cache.put(cp, advance, [], [])
+            return Glyph(char=ch, strokes=[], advance=advance)
+
+        # 2) 单线笔压转换（失败自动降级回空心轮廓，绝不崩溃）
+        if self._mode == "stroke":
+            from . import ttf_stroke
+            if ttf_stroke.is_available():
+                bbox_u = _strokes_bbox_u(outline)
+                if bbox_u is not None:
+                    try:
+                        s_u, w_u = ttf_stroke.convert_char_to_glyph_data(ch, self._path, bbox_u)
+                        if self._disk_cache is not None:
+                            self._disk_cache.put(cp, advance, s_u, w_u)
+                        return Glyph(char=ch, strokes=s_u, advance=advance, stroke_widths=w_u)
+                    except Exception:
+                        pass
+
+        return Glyph(char=ch, strokes=outline, advance=advance)
+
+    def close(self) -> None:
+        if self._tt is not None:
+            try:
+                self._tt.close()
+            except Exception:
+                pass
+            self._tt = None
+            self._glyph_set = None
+            self._hmtx = None
+
+    def __del__(self) -> None:
+        self.close()
+
+
+def parse_truetype(
+    path: str | Path,
+    name: str | None = None,
+    tolerance: float | None = None,
+    mode: str = "stroke",
+) -> FontFamily:
+    """解析 TTF/OTF 为懒加载的 :class:`FontFamily`。
+
+    ``mode``：
+        * ``"stroke"``（默认）：零幻觉单线笔路 + 逐点笔宽（带 SQLite 磁盘缓存）；
+        * ``"outline"``：传统空心轮廓模式。
     """
     if not _HAVE_FONTTOOLS:
         raise RuntimeError("需要 fontTools 才能解析 TrueType 字体")
@@ -120,39 +309,28 @@ def parse_truetype(path: str | Path, name: str | None = None,
         upem = float(tt["head"].unitsPerEm)
         if tolerance is None:
             tolerance = max(0.05, upem * 2e-3)
-        glyph_set = tt.getGlyphSet()
-        cmap = tt.getBestCmap() or {}
-        hmtx = tt["hmtx"]
-
-        # 按 unicode 排序，保证空格等也纳入
-        glyphs: dict[str, Glyph] = {}
-        for codepoint, glyph_name in cmap.items():
-            if codepoint < 32:
-                continue
-            try:
-                pen = _FlattenPen(glyph_set, tolerance=tolerance)
-                glyph_set[glyph_name].draw(pen)
-                pen._endPath()
-            except Exception:
-                continue
-            advance = float(hmtx[glyph_name][0]) if glyph_name in hmtx.metrics else upem * 0.5
-            strokes = [[(float(x), float(y)) for x, y in s] for s in pen.strokes if len(s) >= 2]
-            glyphs[chr(codepoint)] = Glyph(char=chr(codepoint), strokes=strokes, advance=advance)
-
-        if not glyphs:
+        cmap = dict(tt.getBestCmap() or {})
+        valid_count = sum(1 for cp in cmap if cp >= 32)
+        if valid_count == 0:
             raise ValueError(f"{path} 中未找到可用字形")
-
-        fam = FontFamily(
-            name=name or path.stem,
-            kind=KIND_TRUETYPE,
-            units_per_em=upem,
-            glyphs=glyphs,
-            source=str(path),
-        )
-        fam.display_name = _family_name(tt) or fam.name
-        return fam
+        ascent, descent, default_adv = _read_font_metrics(tt, upem)
+        disp = _family_name(tt) or (name or path.stem)
     finally:
         tt.close()
+
+    glyphs = _LazyTruetypeGlyphs(path, cmap, upem, tolerance, mode=mode)
+    fam = FontFamily(
+        name=name or path.stem,
+        kind=KIND_TRUETYPE,
+        units_per_em=upem,
+        glyphs=glyphs,  # type: ignore[arg-type]
+        source=str(path),
+        display_name=disp,
+        ascent=ascent,
+        descent=descent,
+        default_advance=default_adv,
+    )
+    return fam
 
 
 def count_truetype_glyphs(path: str | Path) -> int:

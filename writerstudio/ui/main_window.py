@@ -84,7 +84,12 @@ from ..fonts.flow import (
 )
 from .. import filelock, recovery
 from ..fonts.manager import FontManager
-from ..machine.config import machine_to_page, page_to_machine
+from ..machine.config import (
+    filter_forbidden_lines,
+    machine_to_page,
+    merge_forbidden_commands,
+    page_to_machine,
+)
 from ..machine.gcode_gen import generate_from_document
 from ..machine.start_point import (
     MODE_CANVAS,
@@ -296,6 +301,8 @@ class MainWindow(QMainWindow):
         self.statusBar().addPermanentWidget(_status_sep())
         self.statusBar().addPermanentWidget(QLabel(tr("缩放:")))
         self.statusBar().addPermanentWidget(self._status_zoom)
+        self.statusBar().messageChanged.connect(
+            lambda msg: self.statusBar().setToolTip(msg or ""))
         self._update_page_status()
 
         self.canvas.mouseMoved.connect(self._on_mouse_moved)
@@ -362,6 +369,11 @@ class MainWindow(QMainWindow):
         self.act_toggle_guide.setCheckable(True)
         self.act_toggle_guide.setChecked(True)
         self.act_toggle_guide.triggered.connect(self._toggle_page_guide)
+
+        self.act_toggle_rulers = QAction(tr("显示标尺"), self)
+        self.act_toggle_rulers.setCheckable(True)
+        self.act_toggle_rulers.setChecked(True)
+        self.act_toggle_rulers.triggered.connect(self._toggle_rulers)
 
         # -- 旋转纸张（连同内容一起转，避免内容转出纸外） --
         self.act_rotate_cw = QAction(tr("顺时针旋转 90°"), self)
@@ -769,6 +781,8 @@ class MainWindow(QMainWindow):
         m_view.addAction(self.act_fit)
         m_view.addAction(self.act_zoom_100)
         m_view.addAction(self.act_zoom_selection)
+        m_view.addSeparator()
+        m_view.addAction(self.act_toggle_rulers)
         m_view.addSeparator()
         m_view.addAction(self.act_toggle_sidebars)
         m_view.addSeparator()
@@ -1373,6 +1387,8 @@ class MainWindow(QMainWindow):
         if getattr(self, "machine_panel", None) is not None:
             self._update_canvas_origin_marker()
             self._refresh_pen_marker_canvas()
+        if getattr(self, "text_props", None) is not None and not getattr(self, "_applying_text_props", False):
+            self._sync_text_props()
 
     def _on_clean_changed(self, clean: bool) -> None:
         if clean:
@@ -2163,8 +2179,15 @@ class MainWindow(QMainWindow):
         self.canvas.sync_object(obj)
 
     # ------------------------------------------------------- 文字属性面板
+    def _text_object_top_left(self, obj) -> tuple[float, float]:
+        """获取文本对象左上角页面坐标 (min_x, max_y)，空笔画回退变换平移。"""
+        box = obj.world_bbox()
+        if not box.is_empty:
+            return (float(box.x0), float(box.y1))
+        return (float(obj.transform.e), float(obj.transform.f))
+
     def _sync_text_props(self) -> None:
-        """选中单个文本对象时显示属性区并回填其参数；否则隐藏。"""
+        """选中单个文本对象时显示属性区并回填其参数与左上角坐标；否则隐藏。"""
         objs = [o for o in self._selected() if o.source.kind == "text"]
         if len(objs) != 1:
             self.text_props.setVisible(False)
@@ -2175,7 +2198,11 @@ class MainWindow(QMainWindow):
             self.text_props.setVisible(False)
             return
         self.text_props.setVisible(True)
-        self.text_props.set_from_spec(spec)
+        self.text_props.set_from_spec(
+            spec,
+            pos_xy=self._text_object_top_left(objs[0]),
+            locked=bool(objs[0].locked),
+        )
 
     # --------------------------------------------------------- 笔画编辑工具
     def _build_stroke_editor(self) -> None:
@@ -2380,9 +2407,34 @@ class MainWindow(QMainWindow):
         if not objs:
             return
         obj = objs[0]
-        spec = TextSpec.from_data(obj.source.data)
         vals = self.text_props.values()
         field = self.text_props.last_field
+        # 位置微调：仅平移变换，不重排文本也不改变手写随机扰动；
+        # 锁定对象禁止移动，且只按当前改动的单轴计算位移以避免未动轴被小数位截断挪歪
+        if field in ("pos_x", "pos_y"):
+            if obj.locked:
+                self._sync_text_props()
+                return
+            cur_x, cur_y = self._text_object_top_left(obj)
+            dx = (float(vals["pos_x"]) - cur_x) if field == "pos_x" else 0.0
+            dy = (float(vals["pos_y"]) - cur_y) if field == "pos_y" else 0.0
+            if abs(dx) < 1e-6 and abs(dy) < 1e-6:
+                return
+            from ..core.geometry import AffineTransform
+            new_t = AffineTransform.translate(dx, dy) @ obj.transform
+            self._applying_text_props = True
+            try:
+                self.controller.set_transform(
+                    obj,
+                    new_t,
+                    tr("移动文本"),
+                    merge_key=f"text-pos:{obj.id}",
+                )
+                self.canvas.sync_scene()
+            finally:
+                self._applying_text_props = False
+            return
+        spec = TextSpec.from_data(obj.source.data)
         # 覆盖语义：新值直接覆盖旧值（字体=重写回退链首位，其余顺延）
         if vals["font"]:
             spec.font_names = ([vals["font"]]
@@ -2815,9 +2867,15 @@ class MainWindow(QMainWindow):
             project.start_point.clone(),
         )
         self.machine_panel.set_has_file_params(True)
-        # 按参数读取策略决定是否覆盖当前机器参数与写字起点（崩溃恢复强制载入快照内参数）
+        # 按参数读取策略决定是否覆盖当前机器参数与写字起点（崩溃恢复强制载入快照内参数）；
+        # 无论何种策略，本机硬件禁用指令黑名单只做并集保留，绝不被旧项目文件清空
         if force_load_params or self.machine_panel.param_load_mode() == PARAM_MODE_FILE:
-            self.machine_panel.config = project.machine_config.clone()
+            local_fc = self.machine_panel.current_config().forbidden_commands
+            next_cfg = project.machine_config.clone()
+            next_cfg.forbidden_commands = merge_forbidden_commands(
+                local_fc, next_cfg.forbidden_commands
+            )
+            self.machine_panel.config = next_cfg
             self.machine_panel.start_point = project.start_point.clone()
             self.machine_panel._apply_config_to_ui()
         else:
@@ -2843,7 +2901,12 @@ class MainWindow(QMainWindow):
         if not pair:
             return
         cfg, sp = pair
-        self.machine_panel.config = cfg.clone()
+        local_fc = self.machine_panel.current_config().forbidden_commands
+        next_cfg = cfg.clone()
+        next_cfg.forbidden_commands = merge_forbidden_commands(
+            local_fc, next_cfg.forbidden_commands
+        )
+        self.machine_panel.config = next_cfg
         self.machine_panel.start_point = sp.clone()
         self.machine_panel._apply_config_to_ui()
         self._axis_state = self._axis_opts()
@@ -3128,6 +3191,11 @@ class MainWindow(QMainWindow):
     def _toggle_page_guide(self, checked: bool) -> None:
         self.canvas.show_page_guide = bool(checked)
         self.canvas.viewport().update()
+
+    def _toggle_rulers(self, checked: bool) -> None:
+        on = bool(checked)
+        self.canvas.show_rulers = on
+        self.settings.set_show_rulers(on)
 
     def _rotate_page(self, direction: str) -> None:
         """把纸张连同全部内容（对象、参考层）一起旋转，保持版面相对关系。
@@ -3668,9 +3736,12 @@ class MainWindow(QMainWindow):
         # 数据按存档时的轴描述解释，恢复本身不做换算）
         self._axis_state = self._axis_opts()
         self._on_machine_config_changed()
-        # 页面边距/预设
+        # 页面边距/预设与标尺偏好
         self.controller.doc.page.margin = self.settings.page_margin(10.0)
         self.controller.doc.page.preset_name = self.settings.page_preset_name("")
+        rulers_on = self.settings.show_rulers(True)
+        self.canvas.show_rulers = rulers_on
+        self.act_toggle_rulers.setChecked(rulers_on)
         self._rebuild_recent_menu()
         self._update_title()
         # 若用户之前调整并保存过停靠栏布局，则恢复之（否则走首次默认宽度）
@@ -3955,12 +4026,16 @@ class MainWindow(QMainWindow):
             cur = s.points[-1]
         if cfg.return_to_start and ordered and cur != job_start:
             travels.append((cur, job_start))
+        rotated_180 = bool(self.controller.doc.should_rotate_page_180())
+        pg = self.controller.doc.page
         dlg = GCodePreviewDialog(
             result,
             ordered,
             travels,
             self,
             start_pos=job_start,
+            page_rect=(0.0, 0.0, float(pg.width), float(pg.height)),
+            rotated_180=rotated_180,
             send_callback=self._send_raw_gcode,
             machine_panel=self.machine_panel,
         )
@@ -4071,6 +4146,13 @@ class MainWindow(QMainWindow):
                     detail = trf(
                         "{v0} 行，绘制 {v1:.1f} mm，空程 {v2:.1f} mm",
                         v0=len(res.lines), v1=res.draw_length, v2=res.travel_length)
+                    stripped_n = int(getattr(res, "stripped_forbidden_count", 0) or 0)
+                    if stripped_n > 0:
+                        detail += "\n" + trf(
+                            "已按禁用规则剔除 {v0} 条指令（{v1}）",
+                            v0=stripped_n,
+                            v1=", ".join(getattr(res, "stripped_forbidden_commands", []) or []),
+                        )
                 elif fmt == "pdf":
                     n_pages, n_objs = save_pages_pdf(
                         doc, path, indices,
@@ -4114,6 +4196,8 @@ class MainWindow(QMainWindow):
         exported = 0
         rotated_pages = 0
         total_draw = 0.0
+        stripped_total = 0
+        stripped_cmds_all: list[str] = []
         cfg = self._machine_config() if fmt == "gcode" else None
 
         try:
@@ -4131,6 +4215,10 @@ class MainWindow(QMainWindow):
                         rotate_180=rot, page_index=idx)
                     fname.write_text(res.text(), encoding="ascii", errors="replace")
                     total_draw += res.draw_length
+                    stripped_total += int(getattr(res, "stripped_forbidden_count", 0) or 0)
+                    for cmd in (getattr(res, "stripped_forbidden_commands", []) or []):
+                        if cmd not in stripped_cmds_all:
+                            stripped_cmds_all.append(cmd)
                     effective_rot = doc.should_rotate_page_180(idx) if rot is None else rot
                     if effective_rot:
                         rotated_pages += 1
@@ -4162,6 +4250,10 @@ class MainWindow(QMainWindow):
             msg = trf(
                 "已导出 {v0} 页 G-code 到目录：\n{v1}\n其中 {v2} 页已旋转 180°，总绘制 {v3:.1f} mm",
                 v0=exported, v1=str(out_path), v2=rotated_pages, v3=total_draw)
+            if stripped_total > 0:
+                msg += "\n" + trf(
+                    "已按禁用规则剔除 {v0} 条指令（{v1}）",
+                    v0=stripped_total, v1=", ".join(stripped_cmds_all))
         else:
             msg = trf(
                 "已导出 {v0} 个 {v1} 文件到目录：\n{v2}",
@@ -4308,7 +4400,9 @@ class MainWindow(QMainWindow):
                 link.request_status()
             except Exception as exc:
                 self._auto_register_send_pending = False
-                self.statusBar().showMessage(trf('读取失败：{v0}', v0=exc), 5000)
+                msg = trf('读取失败：{v0}', v0=exc)
+                self.statusBar().showMessage(msg, 5000)
+                self.machine_panel.set_progress(msg)
                 return
             self.statusBar().showMessage(tr("正在读取当前笔位并校准…"), 2000)
             return
@@ -4336,6 +4430,26 @@ class MainWindow(QMainWindow):
         if link.state.value in ("running", "paused"):
             QMessageBox.information(self, tr("正在发送"), tr("已有作业在发送中。"))
             return False
+        # 发送前同样执行机器级禁用指令过滤，防止外部文件/手动编辑绕过导出规则
+        forbidden_spec = str(getattr(self._machine_config(), "forbidden_commands", "") or "").strip()
+        removed_info = ""
+        if forbidden_spec:
+            lines, removed = filter_forbidden_lines(lines, forbidden_spec)
+            if removed:
+                cmds: list[str] = []
+                for _, _, cmd in removed:
+                    if cmd not in cmds:
+                        cmds.append(cmd)
+                removed_info = trf(
+                    "已按禁用规则剔除 {v0} 条指令（{v1}）",
+                    v0=len(removed),
+                    v1=", ".join(cmds),
+                )
+                self.statusBar().showMessage(removed_info, 6000)
+                if not lines:
+                    self.machine_panel.set_progress(removed_info)
+                    QMessageBox.information(self, tr("发送到机器"), removed_info)
+                    return False
         self.machine_panel.ensure_pen_up_if_dwelling()
         self.machine_panel.cancel_pen_test()
         try:
@@ -4346,11 +4460,15 @@ class MainWindow(QMainWindow):
                 pen_hint=pen_hint,
             )
         except Exception as exc:
-            self.statusBar().showMessage(trf('发送失败：{v0}', v0=exc), 6000)
+            msg = trf('发送失败：{v0}', v0=exc)
+            self.statusBar().showMessage(msg, 6000)
+            self.machine_panel.set_progress(msg)
             return False
         self.machine_panel.add_draw_length(draw_length)
-        self.machine_panel.set_progress(
-            trf('发送中：0%（0/{v0} 行）', v0=len(lines)))
+        prog = trf('发送中：0%（0/{v0} 行）', v0=len(lines))
+        if removed_info:
+            prog = f"{prog} · {removed_info}"
+        self.machine_panel.set_progress(prog)
         if source_name:
             self.statusBar().showMessage(
                 trf('已发送 {v0}（{v1} 行）', v0=source_name, v1=len(lines)),
@@ -4367,10 +4485,20 @@ class MainWindow(QMainWindow):
                 draw_length=result.draw_length,
             )
         except Exception as exc:
-            self.statusBar().showMessage(trf('发送失败：{v0}', v0=exc), 6000)
+            msg = trf('发送失败：{v0}', v0=exc)
+            self.statusBar().showMessage(msg, 6000)
+            self.machine_panel.set_progress(msg)
             return
         self.machine_panel.add_draw_length(result.draw_length)  # 笔寿命累计
-        self.machine_panel.set_progress(trf('发送中：0%（0/{v0} 行）', v0=len(result.lines)))
+        prog = trf('发送中：0%（0/{v0} 行）', v0=len(result.lines))
+        stripped_n = int(getattr(result, "stripped_forbidden_count", 0) or 0)
+        if stripped_n > 0:
+            prog += " · " + trf(
+                "已按禁用规则剔除 {v0} 条指令（{v1}）",
+                v0=stripped_n,
+                v1=", ".join(getattr(result, "stripped_forbidden_commands", []) or []),
+            )
+        self.machine_panel.set_progress(prog)
 
     def _send_job_from_origin(self) -> None:
         """以机械原点为起点发送：先读笔位，再移到原点，然后按最新配置生成并发送作业。"""
@@ -4383,7 +4511,9 @@ class MainWindow(QMainWindow):
                 link.request_status()
             except Exception as exc:
                 self._origin_job_pending = False
-                self.statusBar().showMessage(trf('读取失败：{v0}', v0=exc), 5000)
+                msg = trf('读取失败：{v0}', v0=exc)
+                self.statusBar().showMessage(msg, 5000)
+                self.machine_panel.set_progress(msg)
                 return
             self.statusBar().showMessage(tr("正在读取笔头位置…"), 2000)
             return
@@ -4398,7 +4528,9 @@ class MainWindow(QMainWindow):
                 link.send_line(line)
             link.goto(0.0, 0.0, feed=cfg.travel_feed)   # 移动到机械原点
         except Exception as exc:
-            self.statusBar().showMessage(trf('移动失败：{v0}', v0=exc), 5000)
+            msg = trf('移动失败：{v0}', v0=exc)
+            self.statusBar().showMessage(msg, 5000)
+            self.machine_panel.set_progress(msg)
             return
         self.statusBar().showMessage(
             trf('笔位 ({v0:.1f}, {v1:.1f}) mm，已移动到机械原点，开始书写…', v0=pos[0], v1=pos[1]),

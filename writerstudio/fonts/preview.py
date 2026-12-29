@@ -107,7 +107,9 @@ def _from_truetype(path: Path, sample: str) -> Optional[FontPreview]:
         from fontTools.ttLib import TTFont
     except Exception:
         return None
-    from .truetype import _FlattenPen
+    from . import ttf_stroke
+    from .truetype import _glyph_outline, _strokes_bbox_u
+
     tt = None
     try:
         tt = TTFont(str(path), fontNumber=0, lazy=True)
@@ -116,23 +118,40 @@ def _from_truetype(path: Path, sample: str) -> Optional[FontPreview]:
         glyph_set = tt.getGlyphSet()
         hmtx = tt["hmtx"]
         tol = max(0.05, upem * 2e-3)
+        disk_cache = ttf_stroke.TTFStrokeCache(path) if ttf_stroke.is_available() else None
         glyphs: dict[str, Glyph] = {}
         for ch in sample:
-            gn = cmap.get(ord(ch))
+            cp = ord(ch)
+            gn = cmap.get(cp)
             if gn is None:
                 continue
-            pen = _FlattenPen(glyph_set, tolerance=tol)
+            adv = float(hmtx[gn][0]) if gn in hmtx.metrics else upem * 0.5
+            # 优先读取/生成单线缓存，让字体面板缩略图与实际排版单线效果一致
+            if disk_cache is not None:
+                hit = disk_cache.get(cp)
+                if hit is not None:
+                    h_adv, h_strokes, h_widths = hit
+                    if h_strokes:
+                        glyphs[ch] = Glyph(char=ch, strokes=h_strokes, advance=h_adv, stroke_widths=h_widths)
+                    continue
             try:
-                glyph_set[gn].draw(pen)
-                pen._endPath()
+                outline = _glyph_outline(glyph_set, gn, tol)
             except Exception:
                 continue
-            strokes = [[(float(x), float(y)) for x, y in s]
-                       for s in pen.strokes if len(s) >= 2]
-            if not strokes:
+            if not outline:
                 continue
-            adv = float(hmtx[gn][0]) if gn in hmtx.metrics else upem * 0.5
-            glyphs[ch] = Glyph(char=ch, strokes=strokes, advance=adv)
+            if disk_cache is not None:
+                bbox_u = _strokes_bbox_u(outline)
+                if bbox_u is not None:
+                    try:
+                        s_u, w_u = ttf_stroke.convert_char_to_glyph_data(ch, path, bbox_u)
+                        disk_cache.put(cp, adv, s_u, w_u)
+                        if s_u:
+                            glyphs[ch] = Glyph(char=ch, strokes=s_u, advance=adv, stroke_widths=w_u)
+                            continue
+                    except Exception:
+                        pass
+            glyphs[ch] = Glyph(char=ch, strokes=outline, advance=adv)
         return _finish(glyphs, upem)
     except Exception:
         return None

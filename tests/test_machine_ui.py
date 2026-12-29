@@ -903,12 +903,14 @@ def test_pen_mode_hides_unavailable_rows(qapp):
     p.pen_mode.setCurrentIndex(p.pen_mode.findData("z"))
     assert shown(p.pen_down_z) and shown(p.pen_up_z) and shown(p.pen_z_feed)
     assert shown(p.stroke_taper) and shown(p.entry_taper)
+    assert shown(p.pressure_check) and shown(p.pressure_depth)
     assert not shown(p.pen_s) and not shown(p.pen_up_s)
     assert not shown(p.laser_power) and not shown(p.laser_preview)
 
     p.pen_mode.setCurrentIndex(p.pen_mode.findData("servo-angle"))
     assert not shown(p.pen_down_z) and not shown(p.pen_z_feed)
     assert not shown(p.stroke_taper) and not shown(p.entry_taper)
+    assert not shown(p.pressure_check) and not shown(p.pressure_depth)
     assert shown(p.pen_s) and shown(p.pen_up_s)
     assert not shown(p.laser_power)
 

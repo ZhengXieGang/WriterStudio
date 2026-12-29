@@ -18,10 +18,10 @@ from typing import Iterable, Optional, Sequence
 
 from .. import _native as native_mod
 from ..core.document import ROTATE_180, Document, DocumentObject, page_rotation
-from ..core.geometry import rdp_simplify
+from ..core.geometry import rdp_simplify_with_widths
 from ..core.strokes import Stroke
 from ..i18n import trf
-from .config import GCodeConfig, PEN_Z, page_to_machine
+from .config import GCodeConfig, PEN_Z, filter_forbidden_lines, page_to_machine
 from .path_optimizer import order_for_writing
 from .profile import motion_time, suggested_feed
 
@@ -35,9 +35,31 @@ class GCodeResult:
     stroke_count: int = 0
     point_count: int = 0
     suggested_draw_feed: float = 0.0   # 按加速度可达性给出的速度建议，0=无
+    stripped_forbidden_count: int = 0
+    stripped_forbidden_commands: list[str] = field(default_factory=list)
 
     def text(self) -> str:
         return "\n".join(self.lines) + "\n"
+
+
+def _apply_forbidden_filter(
+    lines: list[str],
+    cfg: GCodeConfig,
+) -> tuple[list[str], int, list[str]]:
+    """统一按机器级禁用指令黑名单过滤最终 G-code 行。"""
+    spec = str(getattr(cfg, "forbidden_commands", "") or "").strip()
+    if not spec:
+        return lines, 0, []
+    kept, removed = filter_forbidden_lines(lines, spec)
+    if not removed:
+        return kept, 0, []
+    cmds: list[str] = []
+    seen: set[str] = set()
+    for _, _, cmd in removed:
+        if cmd not in seen:
+            seen.add(cmd)
+            cmds.append(cmd)
+    return kept, len(removed), cmds
 
 
 def collect_strokes(objects: Iterable[DocumentObject], *,
@@ -71,9 +93,21 @@ def collect_grouped_strokes(objects: Iterable[DocumentObject], *,
     return strokes, groups
 
 
-def _rdp(points: list, tol: float) -> list:
-    """Douglas–Peucker 抽稀（保首尾点）；与扰动「抽稀容差」共用同一实现。"""
-    return rdp_simplify(points, tol)
+def _rdp_with_widths(points: list, widths: Optional[list[float]], tol: float):
+    """Douglas–Peucker 抽稀并同步保留对应顶点笔宽。"""
+    return rdp_simplify_with_widths(points, widths, tol)
+
+
+def _quantile(vals: list[float], q: float) -> float:
+    """稳健分位数计算（q ∈ [0, 1]）。"""
+    if not vals:
+        return 0.0
+    s = sorted(vals)
+    pos = (len(s) - 1) * max(0.0, min(1.0, q))
+    lo = int(math.floor(pos))
+    hi = min(len(s) - 1, lo + 1)
+    frac = pos - lo
+    return s[lo] + (s[hi] - s[lo]) * frac
 
 
 def generate_gcode(strokes: Sequence[Stroke], config: Optional[GCodeConfig] = None,
@@ -110,8 +144,14 @@ def generate_gcode(strokes: Sequence[Stroke], config: Optional[GCodeConfig] = No
     grp: Optional[list[int]] = (
         [int(groups[i]) for i in idx] if groups is not None else None)
     if not use:
-        return GCodeResult(lines=list(cfg.header) + list(cfg.start_lines())
-                           + list(cfg.end_lines()) + list(cfg.footer))
+        raw_lines = (list(cfg.header) + list(cfg.start_lines())
+                     + list(cfg.end_lines()) + cfg.effective_footer_lines())
+        raw_lines, stripped_n, stripped_cmds = _apply_forbidden_filter(raw_lines, cfg)
+        return GCodeResult(
+            lines=raw_lines,
+            stripped_forbidden_count=stripped_n,
+            stripped_forbidden_commands=stripped_cmds,
+        )
     if cfg.page_size is None:
         raise ValueError("生成 G-code 需要 config.page_size（纸张尺寸）")
     page_h = float(cfg.page_size[1])
@@ -119,17 +159,26 @@ def generate_gcode(strokes: Sequence[Stroke], config: Optional[GCodeConfig] = No
         simplified: list[Stroke] = []
         kept_groups: list[int] = []
         for j, s in enumerate(use):
-            pts = _rdp(list(s.points), cfg.simplify_mm) \
-                if not s.closed else list(s.points)
+            if not s.closed:
+                pts, ws = _rdp_with_widths(list(s.points), s.widths, cfg.simplify_mm)
+            else:
+                pts = list(s.points)
+                ws = list(s.widths) if s.widths is not None else None
             if len(pts) >= 2:
-                simplified.append(Stroke(pts, s.closed, s.role, s.group))
+                simplified.append(Stroke(pts, s.closed, s.role, s.group, ws))
                 if grp is not None:
                     kept_groups.append(grp[j])
         use = simplified
         grp = kept_groups if grp is not None else None
     if not use:
-        return GCodeResult(lines=list(cfg.header) + list(cfg.start_lines())
-                           + list(cfg.end_lines()) + list(cfg.footer))
+        raw_lines = (list(cfg.header) + list(cfg.start_lines())
+                     + list(cfg.end_lines()) + cfg.effective_footer_lines())
+        raw_lines, stripped_n, stripped_cmds = _apply_forbidden_filter(raw_lines, cfg)
+        return GCodeResult(
+            lines=raw_lines,
+            stripped_forbidden_count=stripped_n,
+            stripped_forbidden_commands=stripped_cmds,
+        )
 
     if optimize:
         use = order_for_writing(
@@ -143,16 +192,31 @@ def generate_gcode(strokes: Sequence[Stroke], config: Optional[GCodeConfig] = No
     swap, ix, iy = (bool(cfg.swap_xy), bool(cfg.invert_x), bool(cfg.invert_y))
     ox, oy = float(start_offset[0]), float(start_offset[1])
 
+    # 动态笔压：仅 Z 轴笔控、用户显式开启且笔画带逐点 widths 时生效
+    pressure_depth = max(0.0, min(3.0, float(getattr(cfg, "pressure_depth_mm", 0.0) or 0.0)))
+    pressure_gamma = max(0.3, min(3.0, float(getattr(cfg, "pressure_gamma", 0.85) or 0.85)))
+    do_pressure = (
+        cfg.pen_mode == PEN_Z
+        and bool(getattr(cfg, "pressure_enabled", False))
+        and pressure_depth > 1e-6
+        and abs(cfg.pen_down_z - cfg.pen_up_z) > 1e-6
+        and any(s.widths is not None and len(s.widths) == len(s.points) for s in use)
+    )
+    z_sign = 1.0 if cfg.pen_down_z >= cfg.pen_up_z else -1.0
+    base_depth = abs(cfg.pen_down_z - cfg.pen_up_z)
+
     # 收笔斜抬/入笔斜落的可行性：仅 Z 轴笔控（复合移动里有 Z 词）；斜率
     # 上限 = pen_z_feed/draw_feed（Z 方向 mm / XY 方向 mm），保证斜坡段的
-    # Z 分速度不超过 Z 抬落笔进给，GRBL 无需额外钳制
+    # Z 分速度不超过 Z 抬落笔进给，GRBL 无需额外钳制。
+    # 开启 do_pressure 时同时兼容正向（弹簧笔架）与负向（传统 CNC）。
     do_taper = (cfg.pen_mode == PEN_Z
                 and (cfg.stroke_taper_mm > 0 or cfg.entry_taper_mm > 0)
                 and cfg.draw_feed > 0 and cfg.pen_z_feed > 0
-                and cfg.pen_down_z > cfg.pen_up_z)
+                and (cfg.pen_down_z > cfg.pen_up_z or do_pressure))
     slope_cap = (cfg.pen_z_feed / cfg.draw_feed) if do_taper else 0.0
 
-    if len(use) >= 16 and native_mod.is_available():
+    # 跳过 native 快路径的条件：开启了动态笔压（native 暂不输出逐点变 Z）
+    if not do_pressure and len(use) >= 16 and native_mod.is_available():
         pen_up_block = "\n".join(cfg.pen_up_lines())
         pen_down_block = "\n".join(cfg.pen_down_lines())
         pen_on_delay_line = (
@@ -187,11 +251,12 @@ def generate_gcode(strokes: Sequence[Stroke], config: Optional[GCodeConfig] = No
             lines.extend(cfg.start_lines())
             lines.extend(native_body["lines"])
             lines.extend(cfg.end_lines())
-            lines.extend(cfg.footer)
+            lines.extend(cfg.effective_footer_lines())
             draw_len = native_body["draw_len"]
             travel_len = native_body["travel_len"]
             if cfg.include_comments:
                 lines.append(f"(draw {draw_len:.1f}mm, travel {travel_len:.1f}mm)")
+            lines, stripped_n, stripped_cmds = _apply_forbidden_filter(lines, cfg)
             stroke_lens = native_body["stroke_lens"]
             travel_lens = native_body["travel_lens"]
             est = _estimate_job(stroke_lens, travel_lens, cfg)
@@ -204,6 +269,8 @@ def generate_gcode(strokes: Sequence[Stroke], config: Optional[GCodeConfig] = No
                 point_count=native_body["point_count"],
                 suggested_draw_feed=suggested_feed(
                     stroke_lens, cfg.accel_xy, cfg.draw_feed),
+                stripped_forbidden_count=stripped_n,
+                stripped_forbidden_commands=stripped_cmds,
             )
 
     def _m(p: tuple[float, float]) -> tuple[float, float]:
@@ -213,6 +280,36 @@ def generate_gcode(strokes: Sequence[Stroke], config: Optional[GCodeConfig] = No
     mapped: list[list[tuple[float, float]]] = [
         [_m(p) for p in s.points] for s in use
     ]
+    mapped_widths: list[Optional[list[float]]] = [
+        list(s.widths) if (s.widths is not None and len(s.widths) == len(s.points)) else None
+        for s in use
+    ]
+
+    # 计算全局稳健笔宽分位 [P5, P95]，避免极个别异常点拉垮整页下压动态范围
+    w_lo = w_hi = 0.0
+    if do_pressure:
+        all_ws: list[float] = []
+        for ws in mapped_widths:
+            if ws is not None:
+                all_ws.extend(ws)
+        if all_ws:
+            w_lo = _quantile(all_ws, 0.05)
+            w_hi = _quantile(all_ws, 0.95)
+
+    def _width_to_depth(w_val: float) -> float:
+        """把物理笔宽(mm)映射为相对 pen_up_z 的目标下压深度(mm)，含硬安全上限。"""
+        if not do_pressure:
+            return base_depth
+        span = w_hi - w_lo
+        t = 0.5 if span < 1e-6 else max(0.0, min(1.0, (w_val - w_lo) / span))
+        extra = pressure_depth * (t ** pressure_gamma)
+        return base_depth + extra
+
+    def _depth_to_z(depth: float) -> float:
+        """把下压深度换算为真实 Z 坐标，严格锁死在 [pen_up_z, pen_down_z + sign * pressure_depth] 内。"""
+        max_safe = base_depth + (pressure_depth if do_pressure else 0.0)
+        d_clamped = max(0.0, min(max_safe, depth))
+        return cfg.pen_up_z + z_sign * d_clamped
 
     # 起始点（映射+偏移后）：写之前的停笔位（首条 G0 / 完成后回位点）
     if start_point is not None:
@@ -229,7 +326,7 @@ def generate_gcode(strokes: Sequence[Stroke], config: Optional[GCodeConfig] = No
         """单笔的斜坡计划 ``(入笔长, 入笔ΔZ, 收笔长, 收笔ΔZ, 全长)``。
 
         入/收笔预算各不超过笔画全长的一半（两坡不重叠）；ΔZ 受满行程
-        ``down−up`` 与斜率上限双重封顶。斜坡分不到 Z 行程（极短笔画/极缓
+        ``|down−up|`` 与斜率上限双重封顶。斜坡分不到 Z 行程（极短笔画/极缓
         斜率）时返回 None，该笔按无斜坡发射。
         """
         if not do_taper:
@@ -241,9 +338,8 @@ def generate_gcode(strokes: Sequence[Stroke], config: Optional[GCodeConfig] = No
                  if cfg.entry_taper_mm > 0 else 0.0)
         x_len = (min(cfg.stroke_taper_mm, total / 2)
                  if cfg.stroke_taper_mm > 0 else 0.0)
-        full = cfg.pen_down_z - cfg.pen_up_z
-        dz_e = min(full, slope_cap * e_len) if e_len > 0 else 0.0
-        dz_x = min(full, slope_cap * x_len) if x_len > 0 else 0.0
+        dz_e = min(base_depth, slope_cap * e_len) if e_len > 0 else 0.0
+        dz_x = min(base_depth, slope_cap * x_len) if x_len > 0 else 0.0
         if dz_e <= 1e-9 and dz_x <= 1e-9:
             return None
         return (e_len, dz_e, x_len, dz_x, total)
@@ -261,7 +357,7 @@ def generate_gcode(strokes: Sequence[Stroke], config: Optional[GCodeConfig] = No
     cur = (sx, sy)
     pen_down = False
 
-    for pts in mapped:
+    for pts, ws in zip(mapped, mapped_widths):
         # 移到本笔画起点（抬笔状态）
         if pen_down:
             lines.extend(cfg.pen_up_lines())
@@ -277,28 +373,44 @@ def generate_gcode(strokes: Sequence[Stroke], config: Optional[GCodeConfig] = No
         plan = _plan_taper(pts)
         e_len, dz_e, x_len, dz_x, total = plan or (0.0, 0.0, 0.0, 0.0, 0.0)
         if plan:
-            # 在斜坡边界补点：坡内恒有顶点，与笔画采样密度无关
-            pts = _split_taper_boundaries(pts, e_len, x_len)
-        lines.extend(cfg.pen_down_lines(
-            to_z=(cfg.pen_down_z - dz_e) if dz_e > 0 else None))
+            # 在斜坡边界补点：坡内恒有顶点，同步插值逐点笔宽
+            pts, ws = _split_taper_boundaries(pts, e_len, x_len, widths=ws)
+        use_ws = do_pressure and ws is not None and len(ws) == len(pts)
+        if dz_e > 0:
+            start_z = _depth_to_z(base_depth - dz_e)
+        elif use_ws and ws is not None:
+            start_z = _depth_to_z(_width_to_depth(ws[0]))
+        else:
+            start_z = cfg.pen_down_z
+        lines.extend(cfg.pen_down_lines(to_z=start_z if (dz_e > 0 or use_ws) else None))
+        last_z = start_z
         pen_down = True
-        # 直线插补（斜坡段带 Z 词：边走边落/边走边抬）
+        # 直线插补（斜坡段与动态笔压段均带 Z 词：三轴联动边走边调压）
         cum = 0.0
-        for p in pts[1:]:
+        for idx_p in range(1, len(pts)):
+            p = pts[idx_p]
             if p == cur:
                 continue
             seg = _dist(cur, p)
             cum += seg
-            z_word = None
+            target_depth = _width_to_depth(ws[idx_p]) if (use_ws and ws is not None) else base_depth
+            z_word: Optional[float] = None
             if dz_e > 0 and cum <= e_len:
-                # 入笔斜落：Z 从半压高度线性降到全压
-                z_word = cfg.pen_down_z - dz_e + dz_e * (cum / e_len)
+                # 入笔斜落：从半压线性过渡到当前点目标压深
+                frac = cum / e_len
+                z_word = _depth_to_z((base_depth - dz_e) + (target_depth - (base_depth - dz_e)) * frac)
             elif dz_x > 0 and (total - cum) < x_len:
-                # 收笔斜抬：Z 从全压线性抬起；末端仍留 dz_x 的抬升行程
-                # 交给随后的 pen_up 指令收尾
+                # 收笔斜抬：从当前点目标压深线性过渡到收笔抬升高度
                 frac = (x_len - (total - cum)) / x_len
-                z_word = cfg.pen_down_z - dz_x * frac
+                end_depth = base_depth - dz_x
+                z_word = _depth_to_z(target_depth + (end_depth - target_depth) * frac)
+            elif use_ws:
+                cand_z = _depth_to_z(target_depth)
+                # 仅当变化 >= 0.005mm 时发射 Z 词，避免无意义的冗余字节
+                if abs(cand_z - last_z) >= 0.005:
+                    z_word = cand_z
             if z_word is not None:
+                last_z = z_word
                 lines.append(f"G1 {cfg.fmt_xy(p[0], p[1])}"
                              f" Z{cfg._f(z_word)} F{cfg._ff(cfg.draw_feed)}")
             else:
@@ -313,11 +425,12 @@ def generate_gcode(strokes: Sequence[Stroke], config: Optional[GCodeConfig] = No
     if pen_down:
         lines.extend(cfg.pen_up_lines())
     lines.extend(cfg.end_lines())       # 结束自定义代码 + 回起点（可选）
-    lines.extend(cfg.footer)
+    lines.extend(cfg.effective_footer_lines())
 
     if cfg.include_comments:
         lines.append(f"(draw {draw_len:.1f}mm, travel {travel_len:.1f}mm)")
 
+    lines, stripped_n, stripped_cmds = _apply_forbidden_filter(lines, cfg)
     est = _estimate_job(stroke_lens, travel_lens, cfg)
     return GCodeResult(
         lines=lines,
@@ -328,6 +441,8 @@ def generate_gcode(strokes: Sequence[Stroke], config: Optional[GCodeConfig] = No
         point_count=point_count,
         suggested_draw_feed=suggested_feed(
             stroke_lens, cfg.accel_xy, cfg.draw_feed),
+        stripped_forbidden_count=stripped_n,
+        stripped_forbidden_commands=stripped_cmds,
     )
 
 
@@ -372,13 +487,14 @@ def _dist(a, b) -> float:
     return math.hypot(a[0] - b[0], a[1] - b[1])
 
 
-def _split_taper_boundaries(pts: list, e_len: float, x_len: float) -> list:
-    """在入笔/收笔斜坡的弧长边界处插入中间点。
-
-    斜坡按「沿笔画方向的弧长」划定，但笔画顶点间距不定——一条 20mm 的
-    直线段上斜坡预算只有 1mm 时，不补点的话没有任何顶点落进坡内。在
-    边界处插值拆段后，斜坡发射与顶点采样密度无关，几何保持不变。
-    """
+def _split_taper_boundaries(
+    pts: list,
+    e_len: float,
+    x_len: float,
+    widths: Optional[list[float]] = None,
+) -> tuple[list, Optional[list[float]]]:
+    """在入笔/收笔斜坡的弧长边界处插入中间点（同步插值逐点笔宽）。"""
+    has_w = widths is not None and len(widths) == len(pts)
     total = sum(_dist(a, b) for a, b in zip(pts, pts[1:]))
     bounds = []
     if 1e-9 < e_len < total - 1e-9:
@@ -388,22 +504,27 @@ def _split_taper_boundaries(pts: list, e_len: float, x_len: float) -> list:
         if 1e-9 < b < total - 1e-9:
             bounds.append(b)
     if not bounds:
-        return pts
+        return pts, (list(widths) if has_w and widths is not None else None)
     bounds.sort()
     out = [pts[0]]
+    out_w: Optional[list[float]] = [widths[0]] if has_w and widths is not None else None
     cum = 0.0
     bi = 0
-    for a, b in zip(pts, pts[1:]):
+    for idx, (a, b) in enumerate(zip(pts, pts[1:])):
         seg = _dist(a, b)
         seg_end = cum + seg
         while (bi < len(bounds)
                and bounds[bi] > cum + 1e-9 and bounds[bi] < seg_end - 1e-9):
             t = (bounds[bi] - cum) / seg
             out.append((a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t))
+            if out_w is not None and widths is not None:
+                out_w.append(widths[idx] + (widths[idx + 1] - widths[idx]) * t)
             bi += 1
         out.append(b)
+        if out_w is not None and widths is not None:
+            out_w.append(widths[idx + 1])
         cum = seg_end
-    return out
+    return out, out_w
 
 
 def _estimate_seconds(draw_len: float, travel_len: float,

@@ -34,8 +34,16 @@ BASE_STROKES_KEY = "base_strokes"
 # 笔画 ↔ 可序列化数据
 # ---------------------------------------------------------------------------
 def _strokes_to_data(strokes: list[Stroke]) -> list[dict[str, Any]]:
-    return [{"pts": [[float(x), float(y)] for x, y in s.points],
-             "closed": bool(s.closed)} for s in strokes]
+    out: list[dict[str, Any]] = []
+    for s in strokes:
+        d: dict[str, Any] = {
+            "pts": [[float(x), float(y)] for x, y in s.points],
+            "closed": bool(s.closed),
+        }
+        if s.widths is not None and len(s.widths) == len(s.points):
+            d["widths"] = [float(w) for w in s.widths]
+        out.append(d)
+    return out
 
 
 def _strokes_from_data(data: list) -> list[Stroke]:
@@ -45,7 +53,16 @@ def _strokes_from_data(data: list) -> list[Stroke]:
             pts = [(float(p[0]), float(p[1])) for p in d.get("pts", [])]
         except (TypeError, ValueError, AttributeError):
             continue
-        out.append(Stroke(pts, bool(d.get("closed", False))))
+        raw_ws = d.get("widths")
+        if raw_ws is None:
+            raw_ws = d.get("widths_mm")
+        ws = None
+        if isinstance(raw_ws, list) and len(raw_ws) == len(pts):
+            try:
+                ws = [float(w) for w in raw_ws]
+            except (TypeError, ValueError):
+                ws = None
+        out.append(Stroke(pts, bool(d.get("closed", False)), widths=ws))
     return out
 
 

@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 from typing import Optional
 
-from PySide6.QtCore import QSettings, QSize, QTimer, Signal
+from PySide6.QtCore import QSettings, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import (
     QButtonGroup,
@@ -513,6 +513,19 @@ class MachinePanel(QWidget):
             "消除起笔重压墨坨，起笔更自然；建议 0.5~1mm。仅 Z 轴笔控生效。"))
         pf.addRow(tr("收笔斜抬"), self.stroke_taper)
         pf.addRow(tr("入笔斜落"), self.entry_taper)
+        # 动态笔压：仅 Z 轴笔控生效，根据 TTF 单线字逐点粗细调整下压深度
+        self.pressure_check = QCheckBox(tr("按笔画粗细调 Z 压"))
+        self.pressure_check.setToolTip(
+            tr("启用后，携带笔宽信息的单线字体会在落笔 Z 基础上按粗细额外下压。\n"
+               "兼容弹簧笔架（正向下压）与传统 CNC（负向下压）；默认关闭。"))
+        self.pressure_depth = spin(0.0, 3.0, 0.8, " mm", 0.1, 2)
+        self.pressure_depth.setToolTip(
+            tr("动态笔压最大额外下压深度（相对落笔 Z，安全上限 3.0 mm）。\n"
+               "建议弹簧笔架首次真机测试从 0.3~0.6 mm 起步。"))
+        self.pressure_depth.setEnabled(False)
+        self.pressure_check.toggled.connect(self.pressure_depth.setEnabled)
+        pf.addRow(tr("动态笔压"), self.pressure_check)
+        pf.addRow(tr("额外下压"), self.pressure_depth)
         # 舵机角度（抬/落笔均发 M3 S<角度>）
         self.pen_s = QSpinBox()
         self.pen_s.setRange(0, 30000)
@@ -558,6 +571,13 @@ class MachinePanel(QWidget):
         self.custom_end_edit.setPlaceholderText(tr("如：M5"))
         pf.addRow(tr("开始前代码"), self.custom_start_edit)
         pf.addRow(tr("结束后代码"), self.custom_end_edit)
+        self.forbidden_cmds_edit = QLineEdit()
+        self.forbidden_cmds_edit.setPlaceholderText(
+            tr("如：M5, G28（逗号分隔，留空不启用）"))
+        self.forbidden_cmds_edit.setToolTip(
+            tr("导出与发送 G-code 时自动剔除命中的指令行（不含注释和参数数字）。\n"
+               "适合厂商明确禁止输出 M5 / M3 / G28 等指令的机型。"))
+        pf.addRow(tr("禁用指令"), self.forbidden_cmds_edit)
 
         # ---- 坐标轴（对调/反转：适配机器原点朝向与导轨方向不同的机型）----
         ax = QGroupBox(tr("坐标轴"))
@@ -670,7 +690,13 @@ class MachinePanel(QWidget):
         self._checkpoint_bar.setVisible(False)
         fl.addWidget(self._checkpoint_bar)
 
-        self.progress_label = MarqueeLabel(tr("—"))
+        self.progress_label = QLabel(tr("—"))
+        self.progress_label.setWordWrap(True)
+        self.progress_label.setSizePolicy(
+            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Minimum)
+        self.progress_label.setMaximumHeight(96)
+        self.progress_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.progress_label.setToolTip(tr("—"))
         set_role(self.progress_label, "muted")
         fl.addWidget(self.progress_label)
 
@@ -846,7 +872,9 @@ class MachinePanel(QWidget):
                                   dtr=self.dtr_check.isChecked(),
                                   rts=self.rts_check.isChecked())
             except Exception as exc:
-                self.state_label.setText(trf('连接失败：{v0}', v0=exc))
+                msg = trf('连接失败：{v0}', v0=exc)
+                self.state_label.setText(msg)
+                self.set_progress(msg)
 
     def _on_state(self, st: State) -> None:
         names = {
@@ -1026,16 +1054,16 @@ class MachinePanel(QWidget):
                     f"F {st.feed or 0:.0f} / S {st.speed or 0:.0f}")
             self.statusUpdated.emit(st)
         elif e.kind == "error":
-            self.progress_label.setText(f"{e.text}")
+            self.set_progress(f"{e.text}")
         elif e.kind == "alarm":
-            self.progress_label.setText(f"{e.text}")
+            self.set_progress(f"{e.text}")
         elif e.kind == "version":
             self.connect_btn.setToolTip(trf('固件：{v0}', v0=e.text))
         elif e.kind == "profile" and e.profile is not None:
             self._on_profile(e.profile)
         elif e.kind == "stale":
             self.state_label.setText(tr("无响应？"))
-            self.progress_label.setText(trf('{v0}（检查 USB/固件）', v0=e.text))
+            self.set_progress(trf('{v0}（检查 USB/固件）', v0=e.text))
         elif e.kind == "checkpoint" and e.checkpoint is not None:
             self._save_checkpoint(e.checkpoint)
         elif e.kind == "checkpoint_cleared":
@@ -1055,7 +1083,7 @@ class MachinePanel(QWidget):
                 except Exception:
                     pass
         elif e.kind == "line" and "作业" in e.text:
-            self.progress_label.setText(e.text)
+            self.set_progress(e.text)
 
     # --------------------------------------------------------------- 断点续写
     def _load_saved_checkpoint(self) -> None:
@@ -1121,7 +1149,7 @@ class MachinePanel(QWidget):
         try:
             self.link.resume_from_checkpoint(cp, pen_cfg=self.current_config())
         except Exception as exc:
-            self.progress_label.setText(trf('命令失败：{v0}', v0=exc))
+            self.set_progress(trf('命令失败：{v0}', v0=exc))
             return False
         self._checkpoint_bar.setVisible(False)
         acked, total = self.link.progress()
@@ -1138,7 +1166,7 @@ class MachinePanel(QWidget):
         try:
             fn(*args)
         except Exception as exc:
-            self.progress_label.setText(trf('命令失败：{v0}', v0=exc))
+            self.set_progress(trf('命令失败：{v0}', v0=exc))
 
     def _on_profile(self, prof) -> None:
         """能力探测完成：显示固件参数摘要（只读快照，不给建议）。
@@ -1184,7 +1212,8 @@ class MachinePanel(QWidget):
         # 只显示当前方式真正可调的项（隐藏而不是标灰）：表单里看不到的
         # 控件不会占位，面板也不会被挤出一排无意义的灰框。
         for w in (self.pen_down_z, self.pen_up_z,
-                  self.pen_z_feed, self.stroke_taper, self.entry_taper):
+                  self.pen_z_feed, self.stroke_taper, self.entry_taper,
+                  self.pressure_check, self.pressure_depth):
             self._set_pen_row_visible(w, is_z)
         self._set_pen_row_visible(
             self.pen_s, mode in (PEN_M3M5, PEN_SERVO_ANGLE))
@@ -1234,7 +1263,7 @@ class MachinePanel(QWidget):
             self.state_label.setText(tr("未连接"))
             return False
         if self.link.state is State.RUNNING:
-            self.progress_label.setText(tr("作业进行中，无法测试抬落笔"))
+            self.set_progress(tr("作业进行中，无法测试抬落笔"))
             return False
         if self.link.state is State.PAUSED:
             # 软件已抬笔暂停（非控制器硬件 Hold）时允许手动调深并即时测试落笔/抬笔
@@ -1242,11 +1271,11 @@ class MachinePanel(QWidget):
             if self.link.status is not None:
                 st_name = (self.link.status.state or "").strip().lower().split(":")[0]
             if st_name in ("hold", "door"):
-                self.progress_label.setText(tr("控制器处于保持状态，请先恢复或中止"))
+                self.set_progress(tr("控制器处于保持状态，请先恢复或中止"))
                 return False
             return True
         if self.link.state is State.ALARM:
-            self.progress_label.setText(tr("机器处于报警状态，请先回零或解锁"))
+            self.set_progress(tr("机器处于报警状态，请先回零或解锁"))
             return False
         return True
 
@@ -1266,7 +1295,7 @@ class MachinePanel(QWidget):
         try:
             cmds = self.link.pen_down(cfg, to_z=to_z)
         except Exception as exc:
-            self.progress_label.setText(trf('命令失败：{v0}', v0=exc))
+            self.set_progress(trf('命令失败：{v0}', v0=exc))
             return []
         if hold_ms is None:
             if cfg.pen_mode == PEN_LASER:
@@ -1281,13 +1310,13 @@ class MachinePanel(QWidget):
         if ms > 0:
             self._pen_test_timer.start(ms)
             if cfg.pen_mode == PEN_LASER:
-                self.progress_label.setText(
+                self.set_progress(
                     tr("激光预览出光中，请手动点「抬笔」关闭（5 秒后自动关闭）"))
             else:
-                self.progress_label.setText(
+                self.set_progress(
                     tr("笔已落笔停留，请手动点「抬笔」结束（60 秒后自动抬笔）"))
         else:
-            self.progress_label.setText(tr("已发送落笔指令"))
+            self.set_progress(tr("已发送落笔指令"))
         return cmds
 
     def pen_up_now(self) -> list[str]:
@@ -1299,9 +1328,9 @@ class MachinePanel(QWidget):
         try:
             cmds = self.link.pen_up(cfg)
         except Exception as exc:
-            self.progress_label.setText(trf('命令失败：{v0}', v0=exc))
+            self.set_progress(trf('命令失败：{v0}', v0=exc))
             return []
-        self.progress_label.setText(tr("已发送抬笔指令"))
+        self.set_progress(tr("已发送抬笔指令"))
         return cmds
 
     def _on_pen_test_timeout(self) -> None:
@@ -1320,9 +1349,9 @@ class MachinePanel(QWidget):
                 return
         try:
             self.link.pen_up(cfg or self.current_config())
-            self.progress_label.setText(tr("停留超时，已自动抬笔"))
+            self.set_progress(tr("停留超时，已自动抬笔"))
         except Exception as exc:
-            self.progress_label.setText(trf('命令失败：{v0}', v0=exc))
+            self.set_progress(trf('命令失败：{v0}', v0=exc))
 
     def _set_pen_row_visible(self, widget, visible: bool) -> None:
         """同时隐藏/显示表单行里的控件与它的标签。"""
@@ -1495,10 +1524,13 @@ class MachinePanel(QWidget):
         c.travel_feed = self.travel_feed.value()
         c.custom_start_gcode = self.custom_start_edit.text().strip()
         c.custom_end_gcode = self.custom_end_edit.text().strip()
+        c.forbidden_commands = self.forbidden_cmds_edit.text().strip()
         c.return_to_start = self.return_start_check.isChecked()
         c.simplify_mm = self.simplify_spin.value()
         c.stroke_taper_mm = self.stroke_taper.value()
         c.entry_taper_mm = self.entry_taper.value()
+        c.pressure_enabled = self.pressure_check.isChecked()
+        c.pressure_depth_mm = self.pressure_depth.value()
         c.order_mode = self.order_combo.currentData() or "reading"
         c.swap_xy = self.swap_xy_check.isChecked()
         c.invert_x = self.invert_x_check.isChecked()
@@ -1554,10 +1586,15 @@ class MachinePanel(QWidget):
             self.travel_feed.setValue(c.travel_feed)
             self.custom_start_edit.setText(c.custom_start_gcode)
             self.custom_end_edit.setText(c.custom_end_gcode)
+            self.forbidden_cmds_edit.setText(str(getattr(c, "forbidden_commands", "") or ""))
             self.return_start_check.setChecked(c.return_to_start)
             self.simplify_spin.setValue(float(getattr(c, "simplify_mm", 0.0) or 0.0))
             self.stroke_taper.setValue(float(getattr(c, "stroke_taper_mm", 0.0) or 0.0))
             self.entry_taper.setValue(float(getattr(c, "entry_taper_mm", 0.0) or 0.0))
+            p_on = bool(getattr(c, "pressure_enabled", False))
+            self.pressure_check.setChecked(p_on)
+            self.pressure_depth.setValue(float(getattr(c, "pressure_depth_mm", 0.8) or 0.8))
+            self.pressure_depth.setEnabled(p_on)
             idx = self.order_combo.findData(getattr(c, "order_mode", "reading"))
             self.order_combo.setCurrentIndex(max(0, idx))
             self.single_step_check.setChecked(bool(getattr(self.link, "single_step", False)))
@@ -1628,3 +1665,4 @@ class MachinePanel(QWidget):
 
     def set_progress(self, text: str) -> None:
         self.progress_label.setText(text)
+        self.progress_label.setToolTip(text)

@@ -109,15 +109,29 @@ def _round(v: float) -> float:
 
 
 def stroke_to_data(s: Stroke) -> dict:
-    return {
+    data: dict[str, Any] = {
         "pts": [[_round(x), _round(y)] for x, y in s.points],
         "closed": bool(s.closed),
     }
+    if s.widths is not None and len(s.widths) == len(s.points):
+        # 仅在存在逐点笔宽时写出可选字段，保持旧项目文件零冗余
+        data["widths"] = [_round(w) for w in s.widths]
+    return data
 
 
 def stroke_from_data(d: dict) -> Stroke:
     pts = [(float(p[0]), float(p[1])) for p in d.get("pts", [])]
-    return Stroke.from_fast(pts, bool(d.get("closed", False)))
+    raw_ws = d.get("widths")
+    if raw_ws is None:
+        # 兼容 Panache 协作格式的可选 widths_mm 字段
+        raw_ws = d.get("widths_mm")
+    widths: Optional[list[float]] = None
+    if isinstance(raw_ws, list) and len(raw_ws) == len(pts):
+        try:
+            widths = [float(w) for w in raw_ws]
+        except (TypeError, ValueError):
+            widths = None
+    return Stroke.from_fast(pts, bool(d.get("closed", False)), widths=widths)
 
 
 def object_to_data(obj: DocumentObject) -> dict:

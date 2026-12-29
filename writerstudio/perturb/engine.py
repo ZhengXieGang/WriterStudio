@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 from typing import Iterable, Optional, Sequence
 
 from .. import _native as native_mod
-from ..core.geometry import AffineTransform, Vec2, rdp_simplify
+from ..core.geometry import AffineTransform, Vec2, rdp_simplify_with_widths
 from ..core.strokes import ROLE_GLYPH, ROLE_STRUCTURE, Stroke
 from .params import PerturbParams
 
@@ -190,7 +190,22 @@ def _trim_stroke(s: Stroke, trim_start: float, trim_end: float) -> Stroke:
     out = [p for p, a in zip(pts, arc) if lo + 1e-9 <= a <= hi - 1e-9]
     out.insert(0, _point_at(lo))
     out.append(_point_at(hi))
-    return Stroke(out, False, s.role, s.group)
+    new_ws = None
+    if s.widths is not None and len(s.widths) == len(pts):
+        ws_orig = s.widths
+
+        def _width_at(t: float) -> float:
+            for i in range(1, len(arc)):
+                if arc[i] >= t:
+                    seg = arc[i] - arc[i - 1]
+                    u = 0.0 if seg < 1e-12 else (t - arc[i - 1]) / seg
+                    return ws_orig[i - 1] + (ws_orig[i] - ws_orig[i - 1]) * u
+            return ws_orig[-1]
+
+        new_ws = [w for w, a in zip(ws_orig, arc) if lo + 1e-9 <= a <= hi - 1e-9]
+        new_ws.insert(0, _width_at(lo))
+        new_ws.append(_width_at(hi))
+    return Stroke(out, False, s.role, s.group, new_ws)
 
 
 def _maybe_simplify(strokes: list[Stroke], params: PerturbParams) -> list[Stroke]:
@@ -208,8 +223,8 @@ def _maybe_simplify(strokes: list[Stroke], params: PerturbParams) -> list[Stroke
         if s.closed:
             out.append(s)
             continue
-        pts = rdp_simplify(list(s.points), tol)
-        out.append(Stroke(pts, False, s.role, s.group) if len(pts) >= 2 else s)
+        pts, ws = rdp_simplify_with_widths(list(s.points), s.widths, tol)
+        out.append(Stroke(pts, False, s.role, s.group, ws) if len(pts) >= 2 else s)
     return out
 
 
@@ -226,7 +241,8 @@ def smooth_stroke(s: Stroke, amount: float) -> Stroke:
         ny = (pts[i - 1][1] + pts[i + 1][1]) * 0.5
         out.append((px + (nx - px) * a, py + (ny - py) * a))
     out.append(pts[-1])
-    return Stroke(out, s.closed, s.role, s.group)
+    new_ws = list(s.widths) if s.widths is not None else None
+    return Stroke(out, s.closed, s.role, s.group, new_ws)
 
 
 def _smoothstep(t: float) -> float:
@@ -301,24 +317,29 @@ def _arc_lengths(pts: list[Vec2]) -> list[float]:
     return arc
 
 
-def _resample_long_segments(pts: list[Vec2], max_seg: float) -> list[Vec2]:
-    """把折线里超过 ``max_seg`` 的长直段按弧长细分（端点保持原位）。
-
-    表格线/下划线等来自渲染器的 2 点线段没有内部顶点，起伏对它们原本是
-    空操作（顶点位移只见于内部点）；先细分出中间采样点，法向噪声才有
-    施加对象，直线才能被「画弯」。已经足够密的笔画不受影响。
-    """
+def _resample_long_segments(
+    pts: list[Vec2],
+    max_seg: float,
+    widths: Optional[list[float]] = None,
+) -> tuple[list[Vec2], Optional[list[float]]]:
+    """把折线里超过 ``max_seg`` 的长直段按弧长细分（端点保持原位，同步插值笔宽）。"""
+    has_w = widths is not None and len(widths) == len(pts)
     if max_seg <= 0.0 or len(pts) < 2:
-        return pts
+        return pts, (list(widths) if has_w and widths is not None else None)
     out: list[Vec2] = [pts[0]]
-    for a, b in zip(pts, pts[1:]):
+    out_w: Optional[list[float]] = [widths[0]] if has_w and widths is not None else None
+    for idx, (a, b) in enumerate(zip(pts, pts[1:])):
         d = math.hypot(b[0] - a[0], b[1] - a[1])
         n_ins = int(d / max_seg)
         for k in range(1, n_ins + 1):
             t = k / (n_ins + 1)
             out.append((a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t))
+            if out_w is not None and widths is not None:
+                out_w.append(widths[idx] + (widths[idx + 1] - widths[idx]) * t)
         out.append(b)
-    return out
+        if out_w is not None and widths is not None:
+            out_w.append(widths[idx + 1])
+    return out, out_w
 
 
 # 结构长线识别：表格线/边框/下划线/坐标轴这类互相连接的线条，整条线的
@@ -509,7 +530,7 @@ def _wobble_stroke(s: Stroke, rng: random.Random, amplitude: float,
     wavelength = wavelength if wavelength > 1e-6 else 1.0
     tremor_wl = max(1.8, min(4.0, wavelength * 0.14))
     step = max(0.2, min(wavelength, tremor_wl) / 6.0)
-    pts = _resample_long_segments(pts, step)
+    pts, resampled_ws = _resample_long_segments(pts, step, s.widths)
     n = len(pts)
     arc = _arc_lengths(pts)
     total = arc[-1]
@@ -591,7 +612,7 @@ def _wobble_stroke(s: Stroke, rng: random.Random, amplitude: float,
         taper = min(1.0, 4.0 * t * (1.0 - t)) if n > 2 else 1.0
         off = dev[i] * taper
         new_pts.append((x + nx * off, y + ny * off))
-    return Stroke(new_pts, s.closed, s.role, s.group)
+    return Stroke(new_pts, s.closed, s.role, s.group, resampled_ws)
 
 
 def _add_flare(s: Stroke, flare: float) -> Stroke:
@@ -630,7 +651,10 @@ def _add_flare(s: Stroke, flare: float) -> Stroke:
            pts[-1][1] + d_out[1] * flare * 0.55 + ty * flare * 0.12)
     tip = (pts[-1][0] + d_out[0] * flare + tx * flare * 0.30,
            pts[-1][1] + d_out[1] * flare + ty * flare * 0.30)
-    return Stroke([entry] + list(pts) + [mid, tip], False, s.role, s.group)
+    new_ws = None
+    if s.widths is not None and len(s.widths) == len(pts):
+        new_ws = [s.widths[0] * 0.45] + list(s.widths) + [s.widths[-1] * 0.65, s.widths[-1] * 0.35]
+    return Stroke([entry] + list(pts) + [mid, tip], False, s.role, s.group, new_ws)
 
 
 def _finish_stroke(s: Stroke, rng: random.Random, params: PerturbParams,
@@ -740,7 +764,8 @@ def perturb_layout(layout, params: PerturbParams,
         for line in layout.lines:
             for c in line.chars:
                 for s in c.strokes:
-                    if s.role != ROLE_GLYPH and wobble_active:
+                    # 含逐点笔宽时跳过无笔宽支持的 Rust 批处理路径，避免丢弃笔锋信息
+                    if s.widths is not None or (s.role != ROLE_GLYPH and wobble_active):
                         use_native_batch = False
                         break
                 if not use_native_batch:

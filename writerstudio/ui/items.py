@@ -701,6 +701,39 @@ class TransformGraphicsItem(QGraphicsObject):
         for v in sc.views():
             v.setRenderHint(QPainter.SmoothPixmapTransform, on)
 
+    def _notify_drag_guide(self, pt: Optional[tuple[float, float]]) -> None:
+        """通知画布视图更新或清除拖动左上角辅助垂线。"""
+        sc = self.scene()
+        if sc is None:
+            return
+        for v in sc.views():
+            fn = getattr(v, "set_drag_guide_point", None)
+            if callable(fn):
+                fn(pt)
+
+    def _drag_group_top_left(self) -> Optional[tuple[float, float]]:
+        """计算当前拖动对象（含多选组）在预览变换下的联合包围盒左上角 (min_x, max_y)。"""
+        rect: Optional[QRectF] = None
+        items = [(self, self._pending)] + [(it, it._pending) for it, _ in self._group]
+        for it, t in items:
+            lb = it._local_bbox()
+            if lb.isEmpty():
+                continue
+            xf = t if t is not None else it.model.transform
+            corners = (
+                xf.apply((lb.left(), lb.top())),
+                xf.apply((lb.right(), lb.top())),
+                xf.apply((lb.left(), lb.bottom())),
+                xf.apply((lb.right(), lb.bottom())),
+            )
+            xs = [c[0] for c in corners]
+            ys = [c[1] for c in corners]
+            r = QRectF(min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys))
+            rect = r if rect is None else rect.united(r)
+        if rect is None or rect.isEmpty():
+            return None
+        return (float(rect.left()), float(rect.bottom()))
+
     def mouseMoveEvent(self, event: QGraphicsSceneMouseEvent) -> None:
         if self._drag_kind == 'move':
             delta = event.scenePos() - self._start_scene
@@ -716,6 +749,7 @@ class TransformGraphicsItem(QGraphicsObject):
                 it._pending = shift @ start
                 it.setTransform(qtransform_from(it._pending))
                 it.update()
+            self._notify_drag_guide(self._drag_group_top_left())
             event.accept()
             return
         if self._drag_kind == 'handle':
@@ -827,6 +861,7 @@ class TransformGraphicsItem(QGraphicsObject):
         self._pending = None
         self._pending_delta = None
         if kind is not None:
+            self._notify_drag_guide(None)
             self._drag_paint_hint_changed()
         event.accept()
 
@@ -897,10 +932,16 @@ class ObjectGraphicsItem(TransformGraphicsItem):
         self._fast_rect = QRectF()
         self._native_mesh: Optional[native_mod.NativeStrokeMesh] = None
         self._native_bbox = QRectF()
+        self._has_variable_widths = False
+        self._max_stroke_width = 0.0
         self._paint_exposed: Optional[QRectF] = None
         self._paint_widget = None
         self._hover_overflow = False
         super().__init__(obj, controller)
+
+    def _use_native_for_item(self) -> bool:
+        """当前对象是否走 Rust 等宽快路径（携带逐点笔宽时走变宽笔迹绘制）。"""
+        return (not self._has_variable_widths) and self._use_native()
 
     @staticmethod
     def _use_native() -> bool:
@@ -944,7 +985,18 @@ class ObjectGraphicsItem(TransformGraphicsItem):
         self._disp_rect = QRectF()
         self._fast_pix = None       # 拖拽预览也一起作废（内容已变）
 
-        if self._use_native():
+        has_vw = False
+        max_w = 0.0
+        for s in self.model.local_strokes:
+            if s.widths is not None and len(s.widths) == len(s.points) and s.widths:
+                has_vw = True
+                mw = max(s.widths)
+                if mw > max_w:
+                    max_w = mw
+        self._has_variable_widths = has_vw
+        self._max_stroke_width = max_w
+
+        if self._use_native_for_item():
             mesh = native_mod.NativeStrokeMesh.from_strokes(self.model.local_strokes)
             self._native_mesh = mesh
             self._native_bbox = mesh.bbox()
@@ -1129,7 +1181,7 @@ class ObjectGraphicsItem(TransformGraphicsItem):
         painter.restore()
 
     def _paint_content(self, painter: QPainter) -> None:
-        if self._use_native():
+        if self._use_native_for_item():
             # 若运行时从降级切回原生（或尚未构建网格），惰性补建一次网格
             if self._native_mesh is None and self.model.local_strokes:
                 mesh = native_mod.NativeStrokeMesh.from_strokes(self.model.local_strokes)
@@ -1151,6 +1203,15 @@ class ObjectGraphicsItem(TransformGraphicsItem):
             self._draw_fast_preview(painter)
             return
         bbox = self._local_bbox()
+        # 高倍特写放大时若位图缓存受 4096px/4M 像素预算封顶而低于视口分辨率，
+        # 直接走视口裁剪的实时矢量绘制，彻底消除放大锯齿与马赛克
+        if self._has_variable_widths and not bbox.isEmpty():
+            target_ppm = self._painter_ppm(painter)
+            _, _, eff = self._cache_pixmap_size(
+                self._cache_bbox(bbox, target_ppm), target_ppm)
+            if eff < target_ppm * 0.92:
+                self._paint_strokes(painter)
+                return
         if not self._paint_with_display_cache(painter, bbox):
             self._paint_strokes(painter)
 
@@ -1272,13 +1333,15 @@ class ObjectGraphicsItem(TransformGraphicsItem):
     _DISPLAY_CACHE_ASYNC_ELEMS = 12000
 
     def _cache_padding(self, ppm: float) -> float:
-        # 圆头描边以路径为中心向两侧各伸半个笔宽（约 0.8 设备像素），
-        # 抗锯齿还会再摊开约 1 像素。位图若严格贴着几何包围盒，对象最
-        # 外缘就会像被削掉一点；留 2 像素（本地单位）足够覆盖两者。
-        return 2.0 / max(ppm, 1e-6)
+        # 圆头描边以路径为中心向两侧各伸半个笔宽（变宽笔迹需按最大物理笔宽预留），
+        # 抗锯齿还会再摊开约 1 像素。
+        base = 2.0 / max(ppm, 1e-6)
+        if self._has_variable_widths and self._max_stroke_width > 0.0:
+            return max(base, self._max_stroke_width * 0.65 + 0.5 / max(ppm, 1e-6))
+        return base
 
     def display_cache_target_ppm(self, view_ppm: float) -> float:
-        if self._use_native():
+        if self._use_native_for_item():
             return 0.0
         return super().display_cache_target_ppm(view_ppm)
 
@@ -1288,7 +1351,7 @@ class ObjectGraphicsItem(TransformGraphicsItem):
         return self._path.elementCount()
 
     def display_cache_async_threshold(self) -> int:
-        if self._use_native():
+        if self._use_native_for_item() or self._has_variable_widths:
             return 0
         return self._DISPLAY_CACHE_ASYNC_ELEMS
 
@@ -1327,6 +1390,50 @@ class ObjectGraphicsItem(TransformGraphicsItem):
         self._fast_pix = None
 
     def _paint_strokes(self, painter: QPainter, width: float = 1.6) -> None:
+        if self._has_variable_widths:
+            # 变宽笔迹模式：按物理 mm 笔宽逐段呈现起落笔粗细变化
+            exposed = self._paint_exposed
+            clip_rect = None
+            if exposed is not None and exposed.isValid() and not exposed.isEmpty():
+                pad = max(1.0, self._max_stroke_width + 1.0)
+                clip_rect = exposed.adjusted(-pad, -pad, pad, pad)
+            var_pen = QPen(COLOR_INK)
+            var_pen.setCosmetic(False)
+            var_pen.setCapStyle(Qt.RoundCap)
+            var_pen.setJoinStyle(Qt.RoundJoin)
+            cos_pen = QPen(COLOR_INK)
+            cos_pen.setCosmetic(True)
+            cos_pen.setWidthF(width)
+            cos_pen.setCapStyle(Qt.RoundCap)
+            cos_pen.setJoinStyle(Qt.RoundJoin)
+            painter.setBrush(Qt.NoBrush)
+            for s in self.model.local_strokes:
+                pts = s.points
+                if len(pts) < 2:
+                    continue
+                if clip_rect is not None:
+                    sb = s.bbox()
+                    if (sb.x1 < clip_rect.left() or sb.x0 > clip_rect.right()
+                            or sb.y1 < clip_rect.top() or sb.y0 > clip_rect.bottom()):
+                        continue
+                ws = s.widths
+                if ws is not None and len(ws) == len(pts):
+                    for i in range(len(pts) - 1):
+                        w_seg = max(0.05, 0.5 * (ws[i] + ws[i + 1]))
+                        var_pen.setWidthF(w_seg)
+                        painter.setPen(var_pen)
+                        painter.drawLine(QPointF(pts[i][0], pts[i][1]),
+                                         QPointF(pts[i + 1][0], pts[i + 1][1]))
+                else:
+                    painter.setPen(cos_pen)
+                    sp = QPainterPath()
+                    sp.moveTo(*pts[0])
+                    for p in pts[1:]:
+                        sp.lineTo(*p)
+                    if s.closed:
+                        sp.closeSubpath()
+                    painter.drawPath(sp)
+            return
         pen = QPen(COLOR_INK)
         pen.setCosmetic(True)
         pen.setWidthF(width)
@@ -1337,7 +1444,7 @@ class ObjectGraphicsItem(TransformGraphicsItem):
         painter.drawPath(self._path)
 
     def _drag_paint_hint_changed(self) -> None:
-        if self._use_native():
+        if self._use_native_for_item():
             self._fast_pix = None
             self._fast_rect = QRectF()
             self.update()
@@ -1357,7 +1464,7 @@ class ObjectGraphicsItem(TransformGraphicsItem):
         self.update()
 
     def _ensure_fast_preview(self) -> None:
-        if self._use_native():
+        if self._use_native_for_item():
             return
         if self._drag_kind != 'handle':
             return

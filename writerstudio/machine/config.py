@@ -21,8 +21,9 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import asdict, dataclass, field
-from typing import Any
+from typing import Any, Sequence
 
 # 抬落笔方式（按驱动形式分类）
 PEN_Z = "z"                       # 步进 Z 轴：抬/落笔各走一段受控 Z 进给
@@ -200,6 +201,12 @@ class GCodeConfig:
     # 默认开（1.5/0.5，P40 推荐）；设 0 关闭。非 Z 模式自动忽略。
     stroke_taper_mm: float = 1.5
     entry_taper_mm: float = 0.5
+    # 动态笔压（仅 Z 轴笔控生效）：当笔画携带逐点笔宽 widths 时，按粗细
+    # 相对分位在 pen_down_z 基础上沿下压方向额外下压 [0, pressure_depth_mm]。
+    # 默认关闭，保证既有用户配置与无笔宽作业行为 100% 不变。
+    pressure_enabled: bool = False
+    pressure_depth_mm: float = 0.8
+    pressure_gamma: float = 0.85
     # 机器 XY 加速度（mm/s²）：连接后能力探测（``$$`` 的 $120/$121 取小）。
     # 0 = 未知/未探测。只用于耗时估算与书写速度建议，不改变生成的指令。
     accel_xy: float = 0.0
@@ -207,7 +214,8 @@ class GCodeConfig:
     feed_decimals: int = 0
 
     header: list[str] = field(default_factory=lambda: ["G21", "G90", "G94", "G17"])
-    footer: list[str] = field(default_factory=lambda: ["M5"])
+    footer: list[str] = field(default_factory=list)
+    forbidden_commands: str = ""     # 机器级禁用指令黑名单（逗号/换行分隔，如 "M5, G28"）
     include_comments: bool = True
     line_numbers: bool = False
 
@@ -336,7 +344,40 @@ class GCodeConfig:
             kw["page_size"] = tuple(kw["page_size"])
         if kw.get("return_xy") is not None:
             kw["return_xy"] = tuple(kw["return_xy"])
+        if "pressure_enabled" in kw:
+            kw["pressure_enabled"] = bool(kw["pressure_enabled"])
+        if "pressure_depth_mm" in kw:
+            kw["pressure_depth_mm"] = max(0.0, min(3.0, float(kw["pressure_depth_mm"])))
+        if "pressure_gamma" in kw:
+            kw["pressure_gamma"] = max(0.3, min(3.0, float(kw["pressure_gamma"])))
+        if "forbidden_commands" in kw:
+            raw_fc = kw["forbidden_commands"]
+            if isinstance(raw_fc, (list, tuple)):
+                kw["forbidden_commands"] = ", ".join(str(x).strip() for x in raw_fc if str(x).strip())
+            else:
+                kw["forbidden_commands"] = str(raw_fc or "")
         return cls(**kw)
+
+    def effective_footer_lines(self) -> list[str]:
+        """按当前笔控模式返回生效的页脚指令。
+
+        * 除激光（``laser``）与主轴（``m3m5``）外的所有笔控模式（含步进 Z 轴、
+          舵机、冷却输出与自定义模式）均不是主轴/激光设备，若 ``footer`` 仅包含
+          历史旧版默认的 ``["M5"]``，自动忽略以免误触发掉笔或继电器动作；
+        * ``footer`` 为空时，仅激光与主轴模式补 ``M5``。
+        """
+        cleaned = [str(s).strip() for s in (self.footer or []) if str(s).strip()]
+        if not cleaned:
+            if self.pen_mode in (PEN_LASER, PEN_M3M5):
+                return ["M5"]
+            return []
+        if (
+            self.pen_mode not in (PEN_LASER, PEN_M3M5)
+            and len(cleaned) == 1
+            and normalize_gcode_command(cleaned[0]) == "M5"
+        ):
+            return []
+        return cleaned
 
     # -- 抬落笔指令 ---------------------------------------------------------
     def pen_up_lines(self) -> list[str]:
@@ -514,3 +555,102 @@ class GCodeConfig:
 
     def fmt_xy(self, x: float, y: float) -> str:
         return f"X{self._f(x)} Y{self._f(y)}"
+
+
+_GCODE_WORD_RE = re.compile(r"([A-Za-z])\s*(-?\d+(?:\.\d+)?)")
+_GCODE_SYS_CMD_RE = re.compile(r"\$[A-Za-z0-9]+")
+_GCODE_PAREN_COMMENT_RE = re.compile(r"\([^)]*\)")
+_FORBIDDEN_SPLIT_RE = re.compile(r"[,，;；\s]+")
+
+
+def normalize_gcode_command(token: str) -> str:
+    """将 G-code/GRBL 指令词规范化（如 ``m05`` → ``M5``、``G00`` → ``G0``、``$h`` → ``$H``）。"""
+    s = str(token or "").strip().upper()
+    if not s:
+        return ""
+    if s.startswith("$"):
+        return s
+    m = re.fullmatch(r"([A-Z])\s*(\d+(?:\.\d+)?)", s)
+    if not m:
+        return s
+    letter, num_str = m.group(1), m.group(2)
+    if "." in num_str:
+        int_part, frac_part = num_str.split(".", 1)
+        int_norm = str(int(int_part))
+        frac_norm = frac_part.rstrip("0")
+        return f"{letter}{int_norm}.{frac_norm}" if frac_norm else f"{letter}{int_norm}"
+    return f"{letter}{int(num_str)}"
+
+
+def merge_forbidden_commands(*specs: str | Sequence[str]) -> str:
+    """合并多段禁用指令配置并去重保序，返回逗号分隔字符串。"""
+    merged: list[str] = []
+    seen: set[str] = set()
+    for spec in specs:
+        for cmd in parse_forbidden_commands(spec):
+            if cmd not in seen:
+                seen.add(cmd)
+                merged.append(cmd)
+    return ", ".join(merged)
+
+
+def parse_forbidden_commands(spec: str | Sequence[str]) -> list[str]:
+    """解析禁用指令配置（支持逗号/中文逗号/分号/空白/换行分隔，去重保序）。"""
+    if isinstance(spec, str):
+        raw_items = _FORBIDDEN_SPLIT_RE.split(spec)
+    else:
+        raw_items = []
+        for item in spec:
+            raw_items.extend(_FORBIDDEN_SPLIT_RE.split(str(item or "")))
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in raw_items:
+        norm = normalize_gcode_command(raw)
+        if norm and norm not in seen:
+            seen.add(norm)
+            out.append(norm)
+    return out
+
+
+def filter_forbidden_lines(
+    lines: Sequence[str],
+    forbidden_spec: str | Sequence[str],
+) -> tuple[list[str], list[tuple[int, str, str]]]:
+    """剔除命中禁用指令集合的 G-code 行，返回 ``(保留行, 剔除记录)``。
+
+    剔除记录元素为 ``(1-based 行号, 原行文本, 命中的规范化指令)``。
+    剥离括号与分号注释后再按独立指令词匹配，不会误伤 ``M50``、注释文本或坐标。
+    """
+    blocked = set(parse_forbidden_commands(forbidden_spec))
+    if not blocked:
+        return list(lines), []
+    kept: list[str] = []
+    removed: list[tuple[int, str, str]] = []
+    for idx, line in enumerate(lines, start=1):
+        code = _GCODE_PAREN_COMMENT_RE.sub(" ", str(line))
+        semi = code.find(";")
+        if semi >= 0:
+            code = code[:semi]
+        hit = ""
+        # 先匹配 GRBL 系统指令（如 $H、$X、$SLP）
+        for m in _GCODE_SYS_CMD_RE.finditer(code):
+            cand = normalize_gcode_command(m.group(0))
+            if cand in blocked:
+                hit = cand
+                break
+        if not hit:
+            for m in _GCODE_WORD_RE.finditer(code):
+                letter = m.group(1).upper()
+                num = m.group(2)
+                # 仅把无负号的字母+数字指令词纳入匹配（如 M5/G28），跳过负坐标等参数
+                if num.startswith("-"):
+                    continue
+                cand = normalize_gcode_command(f"{letter}{num}")
+                if cand in blocked:
+                    hit = cand
+                    break
+        if hit:
+            removed.append((idx, str(line), hit))
+        else:
+            kept.append(str(line))
+    return kept, removed

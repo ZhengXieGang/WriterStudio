@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
-from typing import Iterable
+from typing import Iterable, Optional
 
 from .geometry import BBox, Vec2
 
@@ -45,19 +45,26 @@ class Stroke:
     role: str = ""
     group: int = -1
 
+    widths: Optional[list[float]] = None
+
     def __post_init__(self) -> None:
         # 允许传入元组/列表混合，统一成 list[tuple]
         self.points = [(float(x), float(y)) for x, y in self.points]
+        if self.widths is not None:
+            ws = [float(w) for w in self.widths]
+            self.widths = ws if len(ws) == len(self.points) else None
 
     @classmethod
     def from_fast(cls, points: list[Vec2], closed: bool = False,
-                  role: str = "", group: int = -1) -> Stroke:
+                  role: str = "", group: int = -1,
+                  widths: Optional[list[float]] = None) -> Stroke:
         """零校验快速构造（调用方已保证 points 为 list[tuple[float, float]]）。"""
         obj = object.__new__(cls)
         obj.points = points
         obj.closed = closed
         obj.role = role
         obj.group = group
+        obj.widths = widths
         return obj
 
     def __len__(self) -> int:
@@ -88,11 +95,25 @@ class Stroke:
 
     def transformed(self, transform) -> Stroke:
         """返回应用仿射变换后的新笔画（依赖 duck typing，避免循环导入）。"""
+        new_widths = None
+        if self.widths is not None:
+            # 笔宽随仿射线性缩放因子（面积开方）同步缩放，避免缩放字号后笔锋比例失真
+            det = abs(transform.a * transform.d - transform.b * transform.c)
+            scale = math.sqrt(det) if det > 1e-12 else 1.0
+            new_widths = [w * scale for w in self.widths]
         return Stroke(transform.apply_many(self.points), self.closed,
-                      self.role, self.group)
+                      self.role, self.group, new_widths)
+
+    def reversed(self) -> Stroke:
+        """返回方向翻转后的新笔画（同步翻转 points 与 widths）。"""
+        new_widths = list(reversed(self.widths)) if self.widths is not None else None
+        return Stroke(list(reversed(self.points)), self.closed,
+                      self.role, self.group, new_widths)
 
     def clone(self) -> Stroke:
-        return Stroke(list(self.points), self.closed, self.role, self.group)
+        new_widths = list(self.widths) if self.widths is not None else None
+        return Stroke(list(self.points), self.closed, self.role, self.group,
+                      new_widths)
 
 
 def strokes_bbox(strokes: Iterable[Stroke]) -> BBox:

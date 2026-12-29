@@ -43,6 +43,18 @@ class TextPropsPanel(QWidget):
         form.setFieldGrowthPolicy(QFormLayout.ExpandingFieldsGrow)
         form.setRowWrapPolicy(QFormLayout.WrapLongRows)
 
+        self.pos_x_spin = spin(-2000.0, 2000.0, 0.0, " mm", step=1.0, decimals=1)
+        self.pos_x_spin.setToolTip(
+            tr("文本框左上角 X 坐标（mm，页面左下角为原点）。"))
+        self.pos_x_spin.valueChanged.connect(lambda _v: self._on_change("pos_x"))
+        form.addRow(tr("位置 X"), self.pos_x_spin)
+
+        self.pos_y_spin = spin(-2000.0, 2000.0, 0.0, " mm", step=1.0, decimals=1)
+        self.pos_y_spin.setToolTip(
+            tr("文本框左上角 Y 坐标（mm，页面左下角为原点）。"))
+        self.pos_y_spin.valueChanged.connect(lambda _v: self._on_change("pos_y"))
+        form.addRow(tr("位置 Y"), self.pos_y_spin)
+
         self.font_combo = QComboBox()
         self.font_combo.setSizeAdjustPolicy(
             QComboBox.AdjustToMinimumContentsLengthWithIcon)
@@ -117,12 +129,24 @@ class TextPropsPanel(QWidget):
             self.font_combo.setCurrentIndex(max(0, idx))
 
     # ------------------------------------------------------------------ 接口
-    def set_from_spec(self, spec: TextSpec) -> None:
-        """按对象的源参数回填（不触发 propsChanged）。"""
+    def set_from_spec(
+        self,
+        spec: TextSpec,
+        *,
+        pos_xy: Optional[tuple[float, float]] = None,
+        locked: bool = False,
+    ) -> None:
+        """按对象的源参数与左上角坐标回填（不触发 propsChanged）。"""
         with block_signals(
+            self.pos_x_spin, self.pos_y_spin,
             self.font_combo, self.size_spin, self.cs_spin, self.ls_spin,
             self.fw_spin, self.fixed_lh_spin, self.fh_spin,
         ):
+            if pos_xy is not None:
+                self.pos_x_spin.setValue(float(pos_xy[0]))
+                self.pos_y_spin.setValue(float(pos_xy[1]))
+            self.pos_x_spin.setEnabled(not locked)
+            self.pos_y_spin.setEnabled(not locked)
             primary = spec.font_names[0] if spec.font_names else ""
             self._reload_fonts(primary)
             self.size_spin.setValue(spec.size)
@@ -134,7 +158,9 @@ class TextPropsPanel(QWidget):
         self._last_field = ""
 
     def values(self) -> dict:
-        return {"font": self.font_combo.currentData(),
+        return {"pos_x": self.pos_x_spin.value(),
+                "pos_y": self.pos_y_spin.value(),
+                "font": self.font_combo.currentData(),
                 "size": self.size_spin.value(),
                 "char_spacing": self.cs_spin.value(),
                 "line_spacing": self.ls_spin.value(),

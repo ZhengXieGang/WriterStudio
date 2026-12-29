@@ -187,7 +187,7 @@ def optimize_order(strokes: Sequence[Stroke],
             for idx, rev in native_res:
                 s = merged[idx]
                 if rev:
-                    s = Stroke(list(reversed(s.points)), s.closed, s.role, s.group)
+                    s = s.reversed()
                 ordered.append(s)
             return ordered
 
@@ -216,7 +216,7 @@ def optimize_order(strokes: Sequence[Stroke],
         s = alive[idx]
         _drop(idx, s)
         if rev:
-            s = Stroke(list(reversed(s.points)), s.closed, s.role, s.group)
+            s = s.reversed()
         ordered.append(s)
         cur = s.points[-1]
     return ordered
@@ -287,7 +287,8 @@ def _merge_touching(strokes: list[Stroke], tolerance: float) -> list[Stroke]:
         return strokes
     open_strokes = [s for s in strokes if not s.closed]
     closed = [s for s in strokes if s.closed]
-    if len(open_strokes) >= 64 and native_mod.is_available():
+    has_any_widths = any(s.widths is not None for s in open_strokes)
+    if not has_any_widths and len(open_strokes) >= 64 and native_mod.is_available():
         chains = native_mod.merge_touching_native(open_strokes, tolerance)
         if chains is not None:
             result: list[Stroke] = []
@@ -331,20 +332,34 @@ def _merge_touching(strokes: list[Stroke], tolerance: float) -> list[Stroke]:
             continue
         _drop(i, s)
         chain = list(s.points)
+        chain_w = list(s.widths) if s.widths is not None else None
         # 向后接：取原始顺序最靠前的未用笔画，正向（起点）优先
         while True:
             cands = grid.within(chain[-1], tolerance)
             if not cands:
                 break
             cands.sort(key=lambda e: (e[2], e[3]))
-            _, _, j, is_end = cands[0]
+            picked = None
+            for cand in cands:
+                t_cand = open_strokes[cand[2]]
+                # 不跨「有笔宽 ↔ 无笔宽」强行合并，避免丢失笔锋信息
+                if (chain_w is not None) == (t_cand.widths is not None):
+                    picked = cand
+                    break
+            if picked is None:
+                break
+            _, _, j, is_end = picked
             t = open_strokes[j]
             if is_end:
                 chain.extend(list(reversed(t.points))[1:])
+                if chain_w is not None and t.widths is not None:
+                    chain_w.extend(list(reversed(t.widths))[1:])
             else:
                 chain.extend(t.points[1:])
+                if chain_w is not None and t.widths is not None:
+                    chain_w.extend(t.widths[1:])
             _drop(j, t)
-        result.append(Stroke(chain, False, s.role, s.group))
+        result.append(Stroke(chain, False, s.role, s.group, chain_w))
     result.extend(closed)
     return result
 

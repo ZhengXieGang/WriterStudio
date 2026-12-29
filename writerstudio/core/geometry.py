@@ -226,17 +226,14 @@ class AffineTransform:
             @ cls.translate(-ox, -oy)
 
 
-def rdp_simplify(points: list[Vec2], tol: float) -> list[Vec2]:
-    """Douglas–Peucker 抽稀（迭代实现，保首尾点）。
-
-    ``tol <= 0`` 或点数 < 3 时原样返回。G-code 导出抽稀（垂直距离
-    容差抽稀）与扰动输出的「抽稀容差」参数共用。
-    """
-    if tol <= 0 or len(points) < 3:
-        return points
-    keep = [False] * len(points)
+def rdp_simplify_indices(points: list[Vec2], tol: float) -> list[int]:
+    """Douglas–Peucker 抽稀（迭代实现，保首尾点），返回保留的原始下标列表。"""
+    n = len(points)
+    if tol <= 0 or n < 3:
+        return list(range(n))
+    keep = [False] * n
     keep[0] = keep[-1] = True
-    stack = [(0, len(points) - 1)]
+    stack = [(0, n - 1)]
     while stack:
         i, j = stack.pop()
         if j <= i + 1:
@@ -262,4 +259,30 @@ def rdp_simplify(points: list[Vec2], tol: float) -> list[Vec2]:
             keep[imax] = True
             stack.append((i, imax))
             stack.append((imax, j))
-    return [p for p, k in zip(points, keep) if k]
+    return [i for i, k in enumerate(keep) if k]
+
+
+def rdp_simplify(points: list[Vec2], tol: float) -> list[Vec2]:
+    """Douglas–Peucker 抽稀（迭代实现，保首尾点）。
+
+    ``tol <= 0`` 或点数 < 3 时原样返回。G-code 导出抽稀（垂直距离
+    容差抽稀）与扰动输出的「抽稀容差」参数共用。
+    """
+    if tol <= 0 or len(points) < 3:
+        return points
+    idxs = rdp_simplify_indices(points, tol)
+    return [points[i] for i in idxs]
+
+
+def rdp_simplify_with_widths(
+    points: list[Vec2],
+    widths: list[float] | None,
+    tol: float,
+) -> tuple[list[Vec2], list[float] | None]:
+    """带逐点笔宽的 Douglas–Peucker 抽稀，同步保留对应顶点的笔宽。"""
+    if widths is None or len(widths) != len(points):
+        return rdp_simplify(points, tol), None
+    if tol <= 0 or len(points) < 3:
+        return points, list(widths)
+    idxs = rdp_simplify_indices(points, tol)
+    return [points[i] for i in idxs], [widths[i] for i in idxs]

@@ -13,9 +13,10 @@ from __future__ import annotations
 import time
 from typing import Callable, Optional
 
-from PySide6.QtCore import QPoint, QPointF, QRectF, Qt, QTimer, Signal
+from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QColor,
+    QFont,
     QImage,
     QPainter,
     QPainterPath,
@@ -24,7 +25,7 @@ from PySide6.QtGui import (
     QPolygonF,
     QTransform,
 )
-from PySide6.QtWidgets import QGraphicsScene, QGraphicsView
+from PySide6.QtWidgets import QGraphicsScene, QGraphicsView, QWidget
 
 from ..core.document import (
     DEFAULT_GUIDE_LINE_WIDTH,
@@ -91,6 +92,192 @@ MARKER_HIT_PX = 10.0     # 笔位标记点击命中半径(px)
 MARKER_RADIUS_PX = 7.0   # 笔位标记绘制半径(px)
 ORIGIN_AXIS_PX = 34.0    # 坐标轴箭头长度(px)
 ORIGIN_RADIUS_PX = 4.0   # 原点圆圈半径(px)
+RULER_SIZE = 22          # 画布顶部/左侧标尺槽位宽度(px)
+COLOR_RULER_GUIDE = QColor(0, 145, 195)   # 拖动对齐垂线与标尺指示色
+_RULER_STEPS = (1, 2, 5, 10, 20, 50, 100, 200, 500)
+
+
+def _pick_ruler_step(zoom: float) -> tuple[float, int]:
+    """按当前像素/mm 缩放比选取合适的主刻度步长与细分格数。"""
+    z = max(1e-4, float(zoom))
+    for step in _RULER_STEPS:
+        if step * z >= 48.0:
+            sub = 5 if step in (5, 10, 50, 100, 500) else 2
+            return float(step), sub
+    return 1000.0, 5
+
+
+def _ruler_palette() -> tuple[QColor, QColor, QColor, QColor, QColor]:
+    """返回 (背景, 纸张区间背景, 刻度线, 文字, 边框) 随当前主题联动。"""
+    bg = _bg_color()
+    if bg.lightness() < 128:
+        return (
+            QColor(44, 46, 51),
+            QColor(58, 62, 70),
+            QColor(150, 156, 166),
+            QColor(210, 214, 222),
+            QColor(72, 76, 84),
+        )
+    return (
+        QColor(236, 238, 242),
+        QColor(250, 251, 253),
+        QColor(135, 142, 154),
+        QColor(60, 64, 72),
+        QColor(198, 202, 210),
+    )
+
+
+class _RulerCorner(QWidget):
+    """顶部/左侧标尺交叉处的单位角标（显示 mm）。"""
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+
+    def paintEvent(self, event) -> None:
+        bg, _, _, text_col, border_col = _ruler_palette()
+        p = QPainter(self)
+        p.fillRect(self.rect(), bg)
+        f = QFont(self.font())
+        f.setPointSize(7)
+        p.setFont(f)
+        p.setPen(text_col)
+        p.drawText(self.rect(), Qt.AlignCenter, "mm")
+        p.setPen(QPen(border_col, 1))
+        p.drawLine(self.width() - 1, 0, self.width() - 1, self.height() - 1)
+        p.drawLine(0, self.height() - 1, self.width() - 1, self.height() - 1)
+
+
+class _CanvasRuler(QWidget):
+    """轻量画布标尺：与状态栏页面坐标（mm，左下角为原点）完全一致。"""
+
+    def __init__(self, view: "CanvasView", orientation: Qt.Orientation) -> None:
+        super().__init__(view)
+        self._view = view
+        self._orient = orientation
+        self._mouse_mm: Optional[float] = None
+        self._guide_mm: Optional[float] = None
+        self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+
+    def set_markers(
+        self,
+        mouse_mm: Optional[float],
+        guide_mm: Optional[float],
+    ) -> None:
+        if self._mouse_mm != mouse_mm or self._guide_mm != guide_mm:
+            self._mouse_mm = mouse_mm
+            self._guide_mm = guide_mm
+            self.update()
+
+    def paintEvent(self, event) -> None:
+        view = self._view
+        w, h = self.width(), self.height()
+        if w <= 0 or h <= 0:
+            return
+        bg, paper_bg, tick_col, text_col, border_col = _ruler_palette()
+        p = QPainter(self)
+        p.fillRect(self.rect(), bg)
+
+        page = view.controller.doc.page
+        zoom = view.current_zoom()
+        step, sub = _pick_ruler_step(zoom)
+        sub_step = step / sub
+
+        horiz = self._orient == Qt.Horizontal
+        vp_span = view.viewport().width() if horiz else view.viewport().height()
+        if vp_span <= 0:
+            return
+
+        # 用视图变换直接反算视口两端对应的页面 mm 范围
+        s0 = view.mapToScene(QPoint(0, 0))
+        s1 = view.mapToScene(QPoint(view.viewport().width(), view.viewport().height()))
+        if horiz:
+            mm_min, mm_max = min(s0.x(), s1.x()), max(s0.x(), s1.x())
+            page_lo, page_hi = 0.0, float(page.width)
+        else:
+            mm_min, mm_max = min(s0.y(), s1.y()), max(s0.y(), s1.y())
+            page_lo, page_hi = 0.0, float(page.height)
+
+        def _mm_to_px(mm: float) -> float:
+            pt = view.mapFromScene(QPointF(mm, 0.0) if horiz else QPointF(0.0, mm))
+            return float(pt.x() if horiz else pt.y())
+
+        # 纸张范围底色略区分纸外工作台区域
+        p_lo = _mm_to_px(page_lo)
+        p_hi = _mm_to_px(page_hi)
+        a_px, b_px = min(p_lo, p_hi), max(p_lo, p_hi)
+        if horiz:
+            p.fillRect(QRectF(a_px, 0, max(0.0, b_px - a_px), h - 1), paper_bg)
+        else:
+            p.fillRect(QRectF(0, a_px, w - 1, max(0.0, b_px - a_px)), paper_bg)
+
+        f = QFont(self.font())
+        f.setPointSize(7)
+        p.setFont(f)
+        fm = p.fontMetrics()
+
+        import math
+        first = math.floor(mm_min / sub_step) * sub_step
+        last = mm_max + sub_step
+        k0 = int(round(first / sub_step))
+        k1 = int(math.ceil(last / sub_step))
+        # 极端缩小时兜底避免循环过长
+        if k1 - k0 > 1200:
+            sub = 1
+            sub_step = step
+            k0 = int(math.floor(mm_min / step))
+            k1 = int(math.ceil(mm_max / step))
+
+        tick_pen = QPen(tick_col, 1)
+        for k in range(k0, k1 + 1):
+            val = k * sub_step
+            px = _mm_to_px(val)
+            if px < -2 or px > (w if horiz else h) + 2:
+                continue
+            is_major = (sub <= 1) or (k % sub == 0)
+            tick_len = 8 if is_major else 4
+            p.setPen(tick_pen)
+            if horiz:
+                p.drawLine(QPointF(px, h - 1), QPointF(px, h - 1 - tick_len))
+                if is_major:
+                    p.setPen(text_col)
+                    label = f"{val:.0f}"
+                    p.drawText(QPointF(px + 2, fm.ascent() + 1), label)
+            else:
+                p.drawLine(QPointF(w - 1, px), QPointF(w - 1 - tick_len, px))
+                if is_major:
+                    p.setPen(text_col)
+                    label = f"{val:.0f}"
+                    p.save()
+                    p.translate(fm.ascent() + 1, px - 2)
+                    p.rotate(-90)
+                    p.drawText(QPointF(0, 0), label)
+                    p.restore()
+
+        # 鼠标位置细指示线
+        if self._mouse_mm is not None:
+            mpx = _mm_to_px(self._mouse_mm)
+            p.setPen(QPen(QColor(tick_col.red(), tick_col.green(), tick_col.blue(), 190), 1))
+            if horiz:
+                p.drawLine(QPointF(mpx, 0), QPointF(mpx, h - 1))
+            else:
+                p.drawLine(QPointF(0, mpx), QPointF(w - 1, mpx))
+
+        # 拖动对象左上角高亮刻度标记
+        if self._guide_mm is not None:
+            gpx = _mm_to_px(self._guide_mm)
+            p.setPen(QPen(COLOR_RULER_GUIDE, 1.5))
+            if horiz:
+                p.drawLine(QPointF(gpx, 0), QPointF(gpx, h - 1))
+            else:
+                p.drawLine(QPointF(0, gpx), QPointF(w - 1, gpx))
+
+        # 底/右分隔边线
+        p.setPen(QPen(border_col, 1))
+        if horiz:
+            p.drawLine(0, h - 1, w - 1, h - 1)
+        else:
+            p.drawLine(w - 1, 0, w - 1, h - 1)
 
 # ---- 缩放后的显示缓存重建 ------------------------------------------------
 # 对象在平移/缩放期间直接用按“上次静止时分辨率”渲染的位图（与笔画数
@@ -164,6 +351,14 @@ class CanvasView(QGraphicsView):
                                      tuple[float, float],
                                      tuple[float, float]]] = None
         self._show_page_guide = True    # 是否绘制页边距参考线
+        self._show_rulers = True        # 是否显示顶部/左侧标尺
+        self._drag_guide_pt: Optional[tuple[float, float]] = None
+        self._mouse_scene_pos: Optional[tuple[float, float]] = None
+        self._h_ruler = _CanvasRuler(self, Qt.Horizontal)
+        self._v_ruler = _CanvasRuler(self, Qt.Vertical)
+        self._ruler_corner = _RulerCorner(self)
+        self.setViewportMargins(RULER_SIZE, RULER_SIZE, 0, 0)
+        self._layout_rulers()
         # 背景缓存对应的页面几何（变化时失效缓存）
         self._bg_page_key: Optional[tuple] = None
         # 视口浮动控件（笔画编辑操作条）：(widget, 锚定位置)，滚动后被
@@ -291,6 +486,100 @@ class CanvasView(QGraphicsView):
         if key != self._bg_page_key:
             self._bg_page_key = key
             self.resetCachedContent()
+        self._update_rulers()
+
+    def _layout_rulers(self) -> None:
+        """按当前视图内矩形摆放顶部标尺、左侧标尺与角标。"""
+        show = self._show_rulers
+        self._h_ruler.setVisible(show)
+        self._v_ruler.setVisible(show)
+        self._ruler_corner.setVisible(show)
+        if not show:
+            return
+        vp = self.viewport().geometry()
+        top = vp.top() - RULER_SIZE
+        left = vp.left() - RULER_SIZE
+        self._ruler_corner.setGeometry(left, top, RULER_SIZE, RULER_SIZE)
+        self._h_ruler.setGeometry(vp.left(), top, vp.width(), RULER_SIZE)
+        self._v_ruler.setGeometry(left, vp.top(), RULER_SIZE, vp.height())
+        self._ruler_corner.raise_()
+        self._h_ruler.raise_()
+        self._v_ruler.raise_()
+
+    def _update_rulers(self) -> None:
+        if not getattr(self, "_show_rulers", False):
+            return
+        mx = self._mouse_scene_pos[0] if self._mouse_scene_pos is not None else None
+        my = self._mouse_scene_pos[1] if self._mouse_scene_pos is not None else None
+        gx = self._drag_guide_pt[0] if self._drag_guide_pt is not None else None
+        gy = self._drag_guide_pt[1] if self._drag_guide_pt is not None else None
+        self._h_ruler.set_markers(mx, gx)
+        self._v_ruler.set_markers(my, gy)
+        self._h_ruler.update()
+        self._v_ruler.update()
+        self._ruler_corner.update()
+
+    def _drag_guide_dirty_rects(self, pt: Optional[tuple[float, float]]) -> list[QRect]:
+        """计算单组辅助垂线与坐标读数气泡在视口内的局部脏矩形列表。"""
+        if pt is None:
+            return []
+        vp_rect = self.viewport().rect()
+        vp = QPointF(self.mapFromScene(QPointF(pt[0], pt[1])))
+        vx, vy = int(round(vp.x())), int(round(vp.y()))
+        pad = 6
+        rects = [
+            QRect(vx - pad, 0, pad * 2 + 1, max(0, vy) + pad + 1),
+            QRect(0, vy - pad, max(0, vx) + pad + 1, pad * 2 + 1),
+        ]
+        # 与 _draw_drag_guides 气泡定位逻辑保持一致并留足余量
+        txt = f"{pt[0]:.1f}, {pt[1]:.1f}"
+        f = QFont(self.font())
+        f.setPointSize(8)
+        fm = self.fontMetrics()
+        tw = max(fm.horizontalAdvance(txt), int(len(txt) * 8)) + 16
+        th = max(fm.height(), 18) + 12
+        lx = int(vp.x()) + 6
+        ly = int(vp.y()) - th - 4
+        if ly < 2:
+            ly = int(vp.y()) + 6
+        if lx + tw > vp_rect.width() - 2:
+            lx = int(vp.x()) - tw - 6
+        rects.append(QRect(lx - 4, ly - 4, tw + 8, th + 8))
+        return [r.intersected(vp_rect) for r in rects if r.intersects(vp_rect)]
+
+    def set_drag_guide_point(self, pt: Optional[tuple[float, float]]) -> None:
+        """设置拖动对象的左上角辅助垂线坐标（mm）；传 None 清除（仅局部重绘脏区）。"""
+        norm = (float(pt[0]), float(pt[1])) if pt is not None else None
+        if norm != self._drag_guide_pt:
+            old_pt = self._drag_guide_pt
+            self._drag_guide_pt = norm
+            self._update_rulers()
+            dirty = self._drag_guide_dirty_rects(old_pt) + self._drag_guide_dirty_rects(norm)
+            for r in dirty:
+                if not r.isEmpty():
+                    self.viewport().update(r)
+
+    @property
+    def show_rulers(self) -> bool:
+        return self._show_rulers
+
+    @show_rulers.setter
+    def show_rulers(self, on: bool) -> None:
+        flag = bool(on)
+        if flag == self._show_rulers:
+            return
+        self._show_rulers = flag
+        if flag:
+            self.setViewportMargins(RULER_SIZE, RULER_SIZE, 0, 0)
+        else:
+            self.setViewportMargins(0, 0, 0, 0)
+        self._layout_rulers()
+        self._update_rulers()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._layout_rulers()
+        self._update_rulers()
 
     @property
     def show_page_guide(self) -> bool:
@@ -384,6 +673,7 @@ class CanvasView(QGraphicsView):
         """主题热切换时更新工作台底色并失效背景缓存。"""
         self.setBackgroundBrush(_bg_color())
         self.resetCachedContent()
+        self._update_rulers()
         self.viewport().update()
 
     def drawBackground(self, painter: QPainter, rect: QRectF) -> None:
@@ -561,11 +851,47 @@ class CanvasView(QGraphicsView):
             painter.restore()
         painter.save()
         painter.resetTransform()
+        if self._drag_guide_pt is not None:
+            self._draw_drag_guides(painter, self._drag_guide_pt)
         if self._origin is not None:
             self._draw_machine_origin(painter)
         if self._marker is not None:
             self._draw_pen_marker(painter)
         painter.restore()
+
+    def _draw_drag_guides(
+        self,
+        painter: QPainter,
+        pt: tuple[float, float],
+    ) -> None:
+        """在视口中绘制拖动对象左上角到顶部/左侧标尺的虚线垂线与坐标读数。"""
+        vp = QPointF(self.mapFromScene(QPointF(pt[0], pt[1])))
+        pen = QPen(COLOR_RULER_GUIDE)
+        pen.setWidthF(1.0)
+        pen.setStyle(Qt.DashLine)
+        painter.setPen(pen)
+        painter.drawLine(QPointF(vp.x(), 0.0), vp)
+        painter.drawLine(QPointF(0.0, vp.y()), vp)
+
+        # 在交点右上旁显示紧凑坐标读数（避开对象自身遮挡）
+        txt = f"{pt[0]:.1f}, {pt[1]:.1f}"
+        f = QFont(self.font())
+        f.setPointSize(8)
+        painter.setFont(f)
+        fm = painter.fontMetrics()
+        tw = fm.horizontalAdvance(txt) + 8
+        th = fm.height() + 4
+        lx = vp.x() + 6.0
+        ly = vp.y() - th - 4.0
+        if ly < 2.0:
+            ly = vp.y() + 6.0
+        if lx + tw > self.viewport().width() - 2:
+            lx = vp.x() - tw - 6.0
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor(0, 125, 175, 220))
+        painter.drawRoundedRect(QRectF(lx, ly, tw, th), 3.0, 3.0)
+        painter.setPen(QColor(255, 255, 255))
+        painter.drawText(QRectF(lx, ly, tw, th), Qt.AlignCenter, txt)
 
     def _draw_machine_origin(self, painter: QPainter) -> None:
         """机械原点：圆圈十字 + 两根不同颜色的轴箭头（X 红、Y 绿，屏幕像素尺寸）。"""
@@ -632,6 +958,8 @@ class CanvasView(QGraphicsView):
         painter.drawPolygon(tri)
 
     def leaveEvent(self, event) -> None:
+        self._mouse_scene_pos = None
+        self._update_rulers()
         se = self.stroke_editor
         if se is not None and se.active:
             se.update_hover(None)        # 鼠标移出画布 → 清除悬停高亮
@@ -670,6 +998,7 @@ class CanvasView(QGraphicsView):
         delta = new_scene - old_scene
         self.translate(delta.x(), delta.y())
         self.zoomChanged.emit(self.current_zoom())
+        self._update_rulers()
         self._schedule_cache_refresh()
 
     # ------------------------------------------------- 显示缓存的延迟重建
@@ -682,7 +1011,7 @@ class CanvasView(QGraphicsView):
                 continue
             if isinstance(it, ReferenceGraphicsItem):
                 return True
-            if not it._use_native():
+            if not it._use_native_for_item():
                 return True
         return False
 
@@ -939,6 +1268,7 @@ class CanvasView(QGraphicsView):
         self.setTransform(QTransform().scale(z, -z))
         self.centerOn(page.width / 2.0, page.height / 2.0)
         self.zoomChanged.emit(self.current_zoom())
+        self._update_rulers()
         self._schedule_cache_refresh()
 
     def zoom_100(self) -> None:
@@ -948,6 +1278,7 @@ class CanvasView(QGraphicsView):
         page = self.controller.doc.page
         self.centerOn(page.width / 2.0, page.height / 2.0)
         self.zoomChanged.emit(self.current_zoom())
+        self._update_rulers()
         self._schedule_cache_refresh()
 
     def selection_bbox(self) -> Optional[QRectF]:
@@ -973,6 +1304,7 @@ class CanvasView(QGraphicsView):
         self.setTransform(QTransform().scale(z, -z))
         self.centerOn(rect.center())
         self.zoomChanged.emit(self.current_zoom())
+        self._update_rulers()
         self._schedule_cache_refresh()
         return True
 
@@ -1006,6 +1338,7 @@ class CanvasView(QGraphicsView):
             # （开销与无缓存模式相同）；对象/参考图拖动不触发滚动，仍享
             # 受缓存加速。
             self.resetCachedContent()
+        self._update_rulers()
         # viewport 上的浮动控件（笔画编辑操作条）会被滚动的 blit 一起
         # 挪走——复位到注册的锚定位置
         for w, pos in self._overlays:
@@ -1058,6 +1391,8 @@ class CanvasView(QGraphicsView):
         if event.buttons() != Qt.NoButton:
             self.interactionStarted.emit()
         scene_pos = self.mapToScene(event.position().toPoint())
+        self._mouse_scene_pos = (float(scene_pos.x()), float(scene_pos.y()))
+        self._update_rulers()
         self.mouseMoved.emit(scene_pos)
         se = self.stroke_editor
         if se is not None and se.active:
