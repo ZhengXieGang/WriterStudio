@@ -79,6 +79,7 @@ from ..fonts.flow import (
     collect_flow_chain,
     detach_flow_clone,
     find_empty_tail_flow_pages,
+    prepare_flow_head_removal,
     reflow_flow_chain,
     sync_flow_style,
 )
@@ -892,6 +893,7 @@ class MainWindow(QMainWindow):
 
     def _on_page_changed(self, _idx: int) -> None:
         self._auto_register_send_pending = False
+        self._origin_job_pending = False
         self.canvas.sync_scene()
         self._refresh_object_panel()
         self._refresh_selection()
@@ -913,8 +915,9 @@ class MainWindow(QMainWindow):
         doc = self.controller.doc
         if doc.page_count <= 1:
             return
+        removed_objs = list(doc.objects)
         flow_ids = []
-        for o in doc.objects:
+        for o in removed_objs:
             if o.source.kind == "text":
                 fid = str(o.source.data.get("flow_id", "") or "").strip()
                 if fid and fid not in flow_ids:
@@ -922,11 +925,20 @@ class MainWindow(QMainWindow):
         if not flow_ids:
             self.controller.remove_page()
             return
+        # 预保存所有受影响且将存活的节点快照，确保删掉链首页后 Ctrl+Z 能完整还原全文与索引
+        removed_ids = {id(o) for o in removed_objs}
+        surviving = [o for o in self._chain_objs_for(*flow_ids) if id(o) not in removed_ids]
+        pre = {id(o): snapshot_object(o) for o in surviving}
         stack = self.controller.undo_stack
         stack.beginMacro(tr("删除页面"))
         try:
+            prepare_flow_head_removal(doc, removed_objs)
             self.controller.remove_page()
-            self._reflow_affected_flows_in_macro(flow_ids)
+            for fid in flow_ids:
+                reflow_flow_chain(doc, fid, self.font_manager)
+            entries = [(o, pre[id(o)], snapshot_object(o)) for o in surviving]
+            if entries:
+                self.controller.replace_objects(entries, tr("串联重排"))
         finally:
             stack.endMacro()
         self.canvas.sync_scene()
@@ -1177,7 +1189,9 @@ class MainWindow(QMainWindow):
         self.machine_dock.setObjectName("dock_machine")
         self.machine_dock.setAllowedAreas(Qt.LeftDockWidgetArea | Qt.RightDockWidgetArea)
         persist_cp = not isinstance(getattr(self.settings, "_b", None), _MemoryBackend)
-        self.machine_panel = MachinePanel(parent=self, persist_checkpoint=persist_cp)
+        self.machine_panel = MachinePanel(
+            parent=self, persist_checkpoint=persist_cp, settings=self.settings
+        )
         self.machine_panel.generateRequested.connect(self._generate_preview)
         self.machine_panel.openGcodeRequested.connect(self._open_gcode_dialog)
         self.machine_panel.exportRequested.connect(self._export_gcode)
@@ -1502,13 +1516,22 @@ class MainWindow(QMainWindow):
                 if fid and fid not in flow_ids:
                     flow_ids.append(fid)
         if flow_ids and objs:
+            doc = self.controller.doc
+            removed_ids = {id(o) for o in objs}
+            surviving = [o for o in self._chain_objs_for(*flow_ids) if id(o) not in removed_ids]
+            pre = {id(o): snapshot_object(o) for o in surviving}
             stack = self.controller.undo_stack
             stack.beginMacro(tr("删除"))
             try:
+                prepare_flow_head_removal(doc, objs)
                 self.controller.remove_objects(objs)
                 if refs:
                     self.controller.remove_references(refs)
-                self._reflow_affected_flows_in_macro(flow_ids)
+                for fid in flow_ids:
+                    reflow_flow_chain(doc, fid, self.font_manager)
+                entries = [(o, pre[id(o)], snapshot_object(o)) for o in surviving]
+                if entries:
+                    self.controller.replace_objects(entries, tr("串联重排"))
             finally:
                 stack.endMacro()
             self.canvas.sync_scene()
@@ -1679,36 +1702,121 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(
             trf('缺字未绘制：{v0}{v1}（请添加含该字符的字体）', v0=shown, v1=more), 8000)
 
-    def _check_bounds(self):
-        """检查书写对象是否超出页面，返回 (对象列表, 是否越界)。"""
-        page = self.controller.doc.page
-        pb = page.bbox()
+    def _check_bounds(self, page_indices=None):
+        """检查书写对象是否超出页面（默认当前页），返回越界对象列表。"""
+        doc = self.controller.doc
+        if page_indices is None:
+            idxs = [doc.current_page_index]
+        else:
+            idxs = [int(i) for i in page_indices if 0 <= int(i) < doc.page_count]
         out = []
-        for o in self.controller.doc.objects:
-            if not o.visible:
-                continue
-            b = o.world_bbox()
-            if b.is_empty:
-                continue
-            if (b.x0 < pb.x0 - 1e-6 or b.y0 < pb.y0 - 1e-6
-                    or b.x1 > pb.x1 + 1e-6 or b.y1 > pb.y1 + 1e-6):
-                out.append(o)
+        for idx in idxs:
+            pg = doc.pages[idx]
+            pb = pg.page.bbox()
+            for o in pg.objects:
+                if not o.visible:
+                    continue
+                b = o.world_bbox()
+                if b.is_empty:
+                    continue
+                if (b.x0 < pb.x0 - 1e-6 or b.y0 < pb.y0 - 1e-6
+                        or b.x1 > pb.x1 + 1e-6 or b.y1 > pb.y1 + 1e-6):
+                    out.append(o)
         return out
 
-    def _warn_bounds(self) -> bool:
-        """生成/导出前提示越界内容，返回是否应继续。"""
-        out = self._check_bounds()
-        if not out:
+    def _check_bounds_report(self, page_indices=None) -> tuple[list[tuple[int, object]], list[tuple[int, object, str]]]:
+        """检查所选页（默认当前页）的页面越界与机器物理行程越界。
+
+        返回 ``(page_oob, travel_oob)``：
+        * ``page_oob``: ``[(page_index, obj), ...]``
+        * ``travel_oob``: ``[(page_index, obj, detail), ...]``
+        """
+        doc = self.controller.doc
+        if page_indices is None:
+            idxs = [doc.current_page_index]
+        else:
+            idxs = [int(i) for i in page_indices if 0 <= int(i) < doc.page_count]
+
+        page_oob: list[tuple[int, object]] = []
+        travel_oob: list[tuple[int, object, str]] = []
+
+        prof = getattr(self.machine_panel.link, "profile", None)
+        max_travel = list(getattr(prof, "max_travel", ()) or ()) if prof is not None else []
+        max_x = float(max_travel[0]) if len(max_travel) >= 1 and float(max_travel[0]) > 0 else 0.0
+        max_y = float(max_travel[1]) if len(max_travel) >= 2 and float(max_travel[1]) > 0 else 0.0
+        swap, ix, iy = self._axis_opts()
+        lo_x, hi_x = (-max_x, 0.0) if ix else (0.0, max_x)
+        lo_y, hi_y = (-max_y, 0.0) if iy else (0.0, max_y)
+        tol_p = 1e-6
+        tol_m = 1e-3
+
+        for idx in idxs:
+            pg = doc.pages[idx]
+            page = pg.page
+            pb = page.bbox()
+            do_rot = doc.should_rotate_page_180(idx)
+            anchor = self._start_anchor(page_index=idx, rotate_180=do_rot)
+            off_x, off_y = anchor[1] if anchor is not None else (0.0, 0.0)
+
+            for o in pg.objects:
+                if not o.visible:
+                    continue
+                b = o.world_bbox()
+                if b.is_empty:
+                    continue
+                if (b.x0 < pb.x0 - tol_p or b.y0 < pb.y0 - tol_p
+                        or b.x1 > pb.x1 + tol_p or b.y1 > pb.y1 + tol_p):
+                    page_oob.append((idx, o))
+
+                if max_x > 0 or max_y > 0:
+                    corners = [(b.x0, b.y0), (b.x1, b.y0), (b.x0, b.y1), (b.x1, b.y1)]
+                    if do_rot:
+                        corners = [(page.width - cx, page.height - cy) for cx, cy in corners]
+                    mpts = []
+                    for cx, cy in corners:
+                        mx, my = page_to_machine((cx, cy), page.height, swap, ix, iy)
+                        mpts.append((mx + off_x, my + off_y))
+                    xs = [p[0] for p in mpts]
+                    ys = [p[1] for p in mpts]
+                    bad_axes = []
+                    if max_x > 0 and (min(xs) < lo_x - tol_m or max(xs) > hi_x + tol_m):
+                        bad_axes.append(f"X[{min(xs):.1f}..{max(xs):.1f}]∉[{lo_x:.0f},{hi_x:.0f}]")
+                    if max_y > 0 and (min(ys) < lo_y - tol_m or max(ys) > hi_y + tol_m):
+                        bad_axes.append(f"Y[{min(ys):.1f}..{max(ys):.1f}]∉[{lo_y:.0f},{hi_y:.0f}]")
+                    if bad_axes:
+                        travel_oob.append((idx, o, ", ".join(bad_axes)))
+        return page_oob, travel_oob
+
+    def _warn_bounds(self, page_indices=None) -> bool:
+        """生成/导出前提示页面或机器物理行程越界内容，返回是否应继续。"""
+        page_oob, travel_oob = self._check_bounds_report(page_indices=page_indices)
+        if not page_oob and not travel_oob:
             return True
-        names = "、".join(o.name for o in out[:5])
-        more = trf(' 等 {v0} 个', v0=len(out)) if len(out) > 5 else ""
+        multi = page_indices is not None and len(list(page_indices)) > 1
+        lines: list[str] = []
+        if page_oob:
+            fmt_p = [
+                (f"P{idx + 1} {o.name}" if multi else o.name)
+                for idx, o in page_oob[:5]
+            ]
+            more_p = trf(' 等 {v0} 个', v0=len(page_oob)) if len(page_oob) > 5 else ""
+            lines.append(trf("超出页面范围：{v0}{v1}", v0="、".join(fmt_p), v1=more_p))
+        if travel_oob:
+            fmt_t = [
+                (f"P{idx + 1} {o.name} ({detail})" if multi else f"{o.name} ({detail})")
+                for idx, o, detail in travel_oob[:5]
+            ]
+            more_t = trf(' 等 {v0} 个', v0=len(travel_oob)) if len(travel_oob) > 5 else ""
+            lines.append(trf("超出机器物理行程：{v0}{v1}", v0="、".join(fmt_t), v1=more_t))
+        summary = "\n".join(lines)
         if not self.isVisible():
             # 无人值守（测试/批处理）时只记状态栏，不弹模态框
-            self.statusBar().showMessage(trf('内容超出页面：{v0}{v1}', v0=names, v1=more), 8000)
+            self.statusBar().showMessage(summary.replace("\n", "；"), 8000)
             return True
+        title = tr("内容超出机器行程") if travel_oob and not page_oob else tr("内容超出页面")
         return ask_yes_no(
-            self, tr("内容超出页面"),
-            trf('以下内容超出页面范围：\n{v0}{v1}\n\n仍要继续吗？', v0=names, v1=more),
+            self, title,
+            trf('{v0}\n\n仍要继续吗？', v0=summary),
             default_yes=True, warning=True)
 
     # ------------------------------------------------------------ 文本命令
@@ -1763,9 +1871,21 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, tr("无法生成"), tr("所选字体无法绘制该文本（缺字）。"))
             return
         self._place_object(obj)
-        self.controller.add_object(obj)
         if fid:
-            reflow_flow_chain(self.controller.doc, fid, self.font_manager)
+            stack = self.controller.undo_stack
+            stack.beginMacro(tr("新建文本"))
+            try:
+                existing = self._chain_objs_for(fid)
+                pre = {id(o): snapshot_object(o) for o in existing}
+                self.controller.add_object(obj)
+                reflow_flow_chain(self.controller.doc, fid, self.font_manager)
+                entries = [(o, pre[id(o)], snapshot_object(o)) for o in existing]
+                if entries:
+                    self.controller.replace_objects(entries, tr("串联重排"))
+            finally:
+                stack.endMacro()
+        else:
+            self.controller.add_object(obj)
         self.canvas.sync_scene()
         self.canvas.select_object(obj)
         self._report_missing(obj)
@@ -2288,6 +2408,7 @@ class MainWindow(QMainWindow):
     def _exit_stroke_edit(self) -> None:
         if self.stroke_editor is not None and self.stroke_editor.active:
             self.stroke_editor.detach()
+            self.canvas.setDragMode(QGraphicsView.RubberBandDrag)
             self.canvas.viewport().unsetCursor()
             self._stroke_bar.hide()
             self.canvas.viewport().update()
@@ -2327,7 +2448,7 @@ class MainWindow(QMainWindow):
         obj.local_strokes = strokes
         self.controller.replace_objects(
             [(obj, old, snapshot_object(obj))], tr("编辑笔画"),
-            merge_key=f"stroke-edit:{obj.id}")
+            merge_key=f"stroke-edit:{obj.id}:{index}")
         self.canvas.sync_scene()
 
     def _delete_stroke(self, obj, index) -> None:
@@ -2356,7 +2477,7 @@ class MainWindow(QMainWindow):
         obj.local_strokes = strokes
         self.controller.replace_objects(
             [(obj, old, snapshot_object(obj))], tr("编辑笔画"),
-            merge_key=f"stroke-edit:{obj.id}")
+            merge_key=f"stroke-edit:{obj.id}:{','.join(str(i) for i, _ in pairs)}")
         self.canvas.sync_scene()
 
     def _delete_strokes(self, obj, indices) -> None:
@@ -2788,9 +2909,10 @@ class MainWindow(QMainWindow):
         # 大项目快照可能阻塞串口发送，作业运行时跳过本轮，保留定时器。
         if self.machine_panel.link.state is LinkState.RUNNING:
             return
-        if not self.controller.doc.objects:
+        if not any(pg.objects or pg.references for pg in self.controller.doc.pages):
             return
-        recovery.write(self._collect_project())
+        # 恢复快照省略完整撤销历史日志，减小大文档周期写盘体积与卡顿
+        recovery.write(self._collect_project(include_history=False))
 
     def maybe_offer_recovery(self) -> bool:
         """启动时若有异常退出留下的快照，问一句是否恢复。
@@ -2813,10 +2935,9 @@ class MainWindow(QMainWindow):
             recovery.clear()
             return False
         try:
-            project = recovery.load()
+            _, project = recovery.load_with_path(unlink_corrupt=True)
         except Exception as exc:
             QMessageBox.warning(self, tr("恢复失败"), str(exc))
-            recovery.clear()
             return False
         self._apply_project(project, force_load_params=True)
         self._set_current_path(None)      # 恢复到未命名文档，另存为准
@@ -2825,8 +2946,8 @@ class MainWindow(QMainWindow):
                                      8000)
         return True
 
-    def _collect_project(self) -> ProjectData:
-        """把当前界面状态汇总为项目数据（含撤销历史日志）。"""
+    def _collect_project(self, *, include_history: bool = True) -> ProjectData:
+        """把当前界面状态汇总为项目数据（可选包含撤销历史日志）。"""
         dirs = [str(d) for d in getattr(self.font_manager, "_extra_dirs", [])]
         return ProjectData(
             document=self.controller.doc,
@@ -2835,8 +2956,8 @@ class MainWindow(QMainWindow):
             search_dirs=dirs,
             metadata={},
             # 撤销历史日志（已撤销的 redo 分支随保存丢弃，与文档一致）
-            history=self.controller.saved_history(),
-            history_pool=self.controller.saved_history_pool(),
+            history=self.controller.saved_history() if include_history else [],
+            history_pool=self.controller.saved_history_pool() if include_history else None,
         )
 
     def _apply_project(
@@ -3009,12 +3130,17 @@ class MainWindow(QMainWindow):
             dlg.activateWindow()
         return True
 
-    def _load_project_path(self, path: str) -> bool:
+    def _load_project_path(self, path: str, *, interactive: bool = True) -> bool:
         try:
             project = load_project(path)
         except Exception as exc:
-            QMessageBox.critical(self, tr("打开失败"), f"{path}\n\n{exc}")
+            if interactive:
+                QMessageBox.critical(self, tr("打开失败"), f"{path}\n\n{exc}")
+            else:
+                self.statusBar().showMessage(trf("打开失败：{v0}", v0=exc), 6000)
             return False
+        # 先查是否被其他活实例打开，再登记本实例锁，避免先 claim 覆盖或取消误占锁
+        self._warn_if_shared(path, interactive=interactive)
         n = self._apply_project(project)
         self._set_current_path(path)
         self._mark_clean()
@@ -3029,7 +3155,6 @@ class MainWindow(QMainWindow):
         else:
             msg += tr("（保留上次参数）")
         self.statusBar().showMessage(msg, 4000)
-        self._warn_if_shared(path)
         return True
 
     def _set_current_path(self, path: str | None) -> None:
@@ -3044,12 +3169,18 @@ class MainWindow(QMainWindow):
         else:
             self._file_stamp = None
 
-    def _warn_if_shared(self, path: str) -> None:
+    def _warn_if_shared(self, path: str, *, interactive: bool = True) -> None:
         """同一文件已被别的活实例打开时提醒一句（后保存的会整份覆盖）。"""
         who = filelock.others(path)
         if not who:
             return
         pids = "、".join(str(w.get("pid")) for w in who[:3])
+        if not interactive or not self.isVisible():
+            self.statusBar().showMessage(
+                trf('提示：「{v0}」已在另一个实例（PID {v1}）中打开', v0=Path(path).name, v1=pids),
+                8000,
+            )
+            return
         QMessageBox.warning(
             self, tr("该文件已在另一个实例中打开"),
             trf('「{v0}」已被另一个 WriterStudio 实例（PID {v1}）打开。\n\n两个实例各编各的，后保存的那份会整份覆盖先保存的——建议只留一个实例编辑这个文件。\n\n万一被覆盖：未保存的改动会定期快照到\n{v2}（recovery-<PID>.wsproj），可从最新一份快照里找回。', v0=Path(path).name, v1=pids, v2=recovery.home_dir()))
@@ -3645,10 +3776,19 @@ class MainWindow(QMainWindow):
         cfg = self.machine_panel.current_config()
         mx, my = marker[0], marker[1]
         try:
-            # 先取消落笔停留定时器，再显式抬笔后移动，避免划伤纸张或滞后抬笔
+            # 先取消落笔停留定时器，再校验抬笔未被禁用指令拦截，并统一走保序队列
             self.machine_panel.cancel_pen_test()
-            for line in cfg.pen_up_lines():
-                link.send_line(line)
+            from ..machine.config import is_effective_pen_lift_line
+            raw_up = cfg.pen_up_lines()
+            kept_up = link._filter_lines_for_send(raw_up, cfg)
+            raw_eff_up = [ln for ln in raw_up if is_effective_pen_lift_line(ln)]
+            kept_eff_up = [ln for ln in kept_up if is_effective_pen_lift_line(ln)]
+            if raw_eff_up and not kept_eff_up:
+                self.statusBar().showMessage(
+                    tr("抬笔指令被禁用规则拦截，已取消移动以免拖笔划纸"), 6000)
+                return
+            if kept_up:
+                link._send_or_queue_manual(kept_up, pen_cfg=cfg)
             link.goto(mx, my, feed=cfg.travel_feed)
         except Exception as exc:
             self.statusBar().showMessage(trf('移动失败：{v0}', v0=exc), 5000)
@@ -3849,9 +3989,14 @@ class MainWindow(QMainWindow):
             return
         self.global_perturb.flush()     # 挂起的扰动参数调整立即应用
         self._persist_settings()
-        # 停掉字体面板的后台加载线程，避免退出后线程回调已销毁的控件
+        # 停掉字体面板与画布显示缓存的后台线程，避免退出后线程回调已销毁的对象
         try:
             self.font_panel.shutdown()
+        except Exception:
+            pass
+        try:
+            from .items import shutdown_display_cache
+            shutdown_display_cache()
         except Exception:
             pass
         # 断开串口：不主动断的话读线程是 daemon、串口不会关闭，
@@ -4029,6 +4174,13 @@ class MainWindow(QMainWindow):
             travels.append((cur, job_start))
         rotated_180 = bool(self.controller.doc.should_rotate_page_180())
         pg = self.controller.doc.page
+        swap, ix, iy = self._axis_opts()
+        off_x, off_y = anchor[1] if anchor is not None else (0.0, 0.0)
+        page_h = float(pg.height)
+
+        def _inv_m2p(m: tuple[float, float]) -> tuple[float, float]:
+            return machine_to_page((m[0] - off_x, m[1] - off_y), page_h, swap, ix, iy)
+
         dlg = GCodePreviewDialog(
             result,
             ordered,
@@ -4037,6 +4189,7 @@ class MainWindow(QMainWindow):
             start_pos=job_start,
             page_rect=(0.0, 0.0, float(pg.width), float(pg.height)),
             rotated_180=rotated_180,
+            machine_to_page_fn=_inv_m2p,
             send_callback=self._send_raw_gcode,
             machine_panel=self.machine_panel,
         )
@@ -4106,8 +4259,8 @@ class MainWindow(QMainWindow):
                 return (page_idx + 1) % 2 == 1
             return None
 
-        if fmt == "gcode" and doc.current_page_index in indices and doc.objects:
-            if not self._warn_bounds():
+        if fmt == "gcode" and any(doc.pages[i].objects for i in indices):
+            if not self._warn_bounds(page_indices=indices):
                 return
 
         single_file = (len(indices) == 1) or (fmt == "pdf" and req.merge_pdf)
@@ -4482,13 +4635,14 @@ class MainWindow(QMainWindow):
             )
         return True
 
-    def _dispatch_job(self, result, source_name: str = "") -> None:
+    def _dispatch_job(self, result, source_name: str = "", pre_lines=()) -> None:
         name = source_name or (Path(self.project_path).name if self.project_path else "")
         try:
             queued = self.machine_panel.link.load_job(
                 result.lines,
                 source_name=name,
                 draw_length=result.draw_length,
+                pre_lines=pre_lines,
             )
         except Exception as exc:
             msg = trf('发送失败：{v0}', v0=exc)
@@ -4531,22 +4685,26 @@ class MainWindow(QMainWindow):
         self._origin_move_and_send(pos)
 
     def _origin_move_and_send(self, pos) -> None:
+        from ..machine import grbl
+        from ..machine.config import is_effective_pen_lift_line
         link = self.machine_panel.link
         cfg = self.machine_panel.current_config()
         result = self._build_gcode(optimize=True)
-        try:
-            for line in cfg.pen_up_lines():       # 先抬笔，避免划伤纸面
-                link.send_line(line)
-            link.goto(0.0, 0.0, feed=cfg.travel_feed)   # 移动到机械原点
-        except Exception as exc:
-            msg = trf('移动失败：{v0}', v0=exc)
-            self.statusBar().showMessage(msg, 5000)
+        raw_up = cfg.pen_up_lines()
+        kept_up = link._filter_lines_for_send(raw_up, cfg)
+        raw_eff_up = [ln for ln in raw_up if is_effective_pen_lift_line(ln)]
+        kept_eff_up = [ln for ln in kept_up if is_effective_pen_lift_line(ln)]
+        if raw_eff_up and not kept_eff_up:
+            msg = tr("抬笔指令被禁用规则拦截，已取消移动与发送以免拖笔划纸")
+            self.statusBar().showMessage(msg, 6000)
             self.machine_panel.set_progress(msg)
             return
+        # 把抬笔与移回机械原点并入作业前置流控队列，杜绝 send_line 迟到 ok 串台弹出作业 _pending
+        pre_lines = [*kept_up, grbl.goto_command(0.0, 0.0, feed=cfg.travel_feed)]
         self.statusBar().showMessage(
-            trf('笔位 ({v0:.1f}, {v1:.1f}) mm，已移动到机械原点，开始书写…', v0=pos[0], v1=pos[1]),
+            trf('笔位 ({v0:.1f}, {v1:.1f}) mm，正在移动到机械原点并开始书写…', v0=pos[0], v1=pos[1]),
             4000)
-        self._dispatch_job(result)
+        self._dispatch_job(result, pre_lines=pre_lines)
 
     def _on_machine_link_event(self, event) -> None:
         """断连或报警时取消挂起的自动校准发送，防止重连后误触发旧请求。"""

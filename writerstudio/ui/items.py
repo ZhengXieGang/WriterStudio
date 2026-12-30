@@ -147,6 +147,29 @@ def take_display_cache(token: int):
     with _CACHE_LOCK:
         return _CACHE_RESULTS.pop(token, None)
 
+
+def shutdown_display_cache(timeout: float = 2.0) -> None:
+    """优雅停止后台显示缓存渲染线程并清空队列。"""
+    global _CACHE_THREAD
+    th = _CACHE_THREAD
+    if th is None or not th.is_alive():
+        return
+    try:
+        while not _CACHE_JOBS.empty():
+            try:
+                _CACHE_JOBS.get_nowait()
+            except queue.Empty:
+                break
+        _CACHE_JOBS.put(None)
+        th.join(timeout=timeout)
+    except Exception:
+        pass
+    finally:
+        if _CACHE_THREAD is th and not th.is_alive():
+            _CACHE_THREAD = None
+        with _CACHE_LOCK:
+            _CACHE_RESULTS.clear()
+
 # 参考图位图的总像素预算：位图按 4 字节/像素常驻（3000×2250 的 A4 扫描件
 # ≈ 27 MB/张，几张就把内存吃掉一大块）。参考层只用于对位，按显示尺寸给到
 # 约 8 像素/毫米（≈200 DPI）足够看清模板线条，故再叠一个总像素上限。
@@ -1713,10 +1736,11 @@ class ObjectGraphicsItem(TransformGraphicsItem):
             pts[Handle.L] = QPointF(r.left(), r.center().y())
             if Handle.B in self._frame_handles():
                 pts[Handle.B] = QPointF(r.center().x(), r.top())
-            pts[Handle.TR] = QPointF(r.right(), r.top())
-            pts[Handle.BR] = QPointF(r.right(), r.bottom())
-            pts[Handle.TL] = QPointF(r.left(), r.top())
-            pts[Handle.BL] = QPointF(r.left(), r.bottom())
+            # 本地 Y 向上：r.bottom() 是屏幕顶缘（TL/TR），r.top() 是屏幕底缘（BL/BR）
+            pts[Handle.TR] = QPointF(r.right(), r.bottom())
+            pts[Handle.BR] = QPointF(r.right(), r.top())
+            pts[Handle.TL] = QPointF(r.left(), r.bottom())
+            pts[Handle.BL] = QPointF(r.left(), r.top())
         return pts
 
     def _selection_box(self) -> QRectF:

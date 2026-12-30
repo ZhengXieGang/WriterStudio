@@ -599,6 +599,8 @@ class PerturbPanel(QWidget):
             self._sync_preset_combos(self._params)
 
     def set_params(self, p: PerturbParams) -> None:
+        # 切换对象前先取消未触发的防抖定时回调，避免把上一对象的参数写回新对象
+        self.cancel_pending()
         self._params = p.clone()
         self._load(self._params)
 

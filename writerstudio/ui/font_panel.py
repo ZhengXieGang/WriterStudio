@@ -56,7 +56,7 @@ from .theme import semantic_color
 _KIND_LABEL = {
     "hershey": "Hershey 单线",
     "stroke-json": "单线笔画库",
-    "truetype": "TrueType 轮廓",
+    "truetype": "TrueType 单线",
     "gcode": "gcode 字库",
     "gfont": "gfont 单线",
 }
@@ -514,6 +514,9 @@ class FontPanel(QDockWidget):
     def _rescan(self) -> None:
         """真正重扫磁盘：内置/用户/外部目录重新登记并清空旧内存缓存。"""
         self._stop_worker()
+        if self._worker is not None:
+            self._worker.wait(5000)
+            self._worker = None
         self._thumbs.clear()
         self._counts.clear()
         self.manager.refresh()

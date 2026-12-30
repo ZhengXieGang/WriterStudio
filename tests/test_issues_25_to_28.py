@@ -108,6 +108,13 @@ def test_gcode_preview_page_overlay_and_clear_on_reparse(qapp, monkeypatch):
             dlg._reparse_from_text()
             captured["page_rect_after"] = dlg.preview._page_rect
             captured["badge_after"] = dlg.preview._rotation_badge
+            # 模拟切换为独立外部 .gcode（无页面逆映射）后再重解析：必须清除页面外框与旋转提示
+            dlg._machine_to_page_fn = None
+            dlg._orig_page_rect = None
+            dlg._orig_rotated_180 = False
+            dlg._reparse_from_text()
+            captured["ext_page_rect_after"] = dlg.preview._page_rect
+            captured["ext_badge_after"] = dlg.preview._rotation_badge
             return 0
 
         monkeypatch.setattr(GCodePreviewDialog, "exec", _fake_exec)
@@ -118,8 +125,10 @@ def test_gcode_preview_page_overlay_and_clear_on_reparse(qapp, monkeypatch):
         assert "180°" in captured["badge"]
         assert "180°" in captured["info"]
         assert captured["ix"] is True and captured["sw"] is True
-        assert captured["page_rect_after"] is None
-        assert captured["badge_after"] == ""
+        assert captured["page_rect_after"] == (0.0, 0.0, float(pg.width), float(pg.height))
+        assert "180°" in captured["badge_after"]
+        assert captured["ext_page_rect_after"] is None
+        assert captured["ext_badge_after"] == ""
     finally:
         win.close()
 
@@ -396,7 +405,8 @@ def test_send_raw_gcode_and_mcp_forbidden_commands(qapp, tmp_path: Path):
         })
         assert res_set["ok"] is True
         info = tools.tool_get_machine_settings({})
-        assert info["forbidden_commands"] == "M5"
+        # 安全契约：MCP 只能与本机已有禁令取并集（保留 G28），禁止削弱或清空用户禁令
+        assert info["forbidden_commands"] == "M5, G28"
 
         out_file = tmp_path / "filtered.gcode"
         exp = tools.tool_export_gcode({"path": str(out_file)})

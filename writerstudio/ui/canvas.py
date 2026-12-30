@@ -1173,7 +1173,7 @@ class CanvasView(QGraphicsView):
                 self._stage_sync_cache(it, view_ppm)
             if new_pix is not None:
                 self._cache_batch[it] = (new_pix, new_ppm, new_rect, old_pix)
-            if time.monotonic() - start >= CACHE_REFRESH_SLICE_MS:
+            if time.monotonic() - start >= CACHE_REFRESH_SLICE_MS / 1000.0:
                 break
         if self._cache_queue:
             QTimer.singleShot(

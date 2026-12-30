@@ -521,6 +521,7 @@ class GCodeEditorDialog(QDialog):
         result: Optional[GCodeResult] = None,
         page_rect: Optional[tuple[float, float, float, float]] = None,
         rotated_180: bool = False,
+        machine_to_page_fn: Optional[Callable[[tuple[float, float]], tuple[float, float]]] = None,
         send_callback: Optional[Callable[[list[str], float, str, Optional[dict]], bool]] = None,
         machine_panel=None,
         parent=None,
@@ -532,7 +533,10 @@ class GCodeEditorDialog(QDialog):
         self._parsed: Optional[ParsedGCode] = parsed
         self._result: Optional[GCodeResult] = result
         self._page_rect = tuple(float(v) for v in page_rect) if page_rect is not None else None
+        self._orig_page_rect = self._page_rect
         self._rotated_180: bool = bool(rotated_180)
+        self._orig_rotated_180: bool = self._rotated_180
+        self._machine_to_page_fn = machine_to_page_fn
         self._dirty: bool = False
         self.confirm_on_close: bool = True
 
@@ -712,15 +716,35 @@ class GCodeEditorDialog(QDialog):
         )
         self._parsed = parsed
         self._result = None
-        # 重解析后的坐标变为机器坐标系，清除旧页面外框与 180° 提示避免错位
-        self._page_rect = None
-        self._rotated_180 = False
-        self.preview.set_page_overlay(None, "")
-        self.preview.set_paths(
-            parsed.strokes,
-            parsed.travels,
-            start_pos=parsed.start_pos,
-        )
+        if self._machine_to_page_fn is not None and self._orig_page_rect is not None:
+            # 页面生成的预览持有坐标逆映射：将机器路径映回页面坐标系，避免编辑后画面倒转跳变
+            inv = self._machine_to_page_fn
+            mapped_strokes = [
+                Stroke([inv(p) for p in s.points], s.closed, s.role, s.group)
+                for s in parsed.strokes
+                if s.points
+            ]
+            mapped_travels = [(inv(a), inv(b)) for a, b in parsed.travels]
+            mapped_start = inv(parsed.start_pos) if parsed.start_pos is not None else None
+            self._page_rect = self._orig_page_rect
+            self._rotated_180 = self._orig_rotated_180
+            badge = tr("已按 180° 旋转导出") if self._rotated_180 else ""
+            self.preview.set_page_overlay(self._page_rect, badge)
+            self.preview.set_paths(
+                mapped_strokes,
+                mapped_travels,
+                start_pos=mapped_start,
+            )
+        else:
+            # 独立打开的外部 G-code 无逆映射：保持机器坐标系，清除旧页面外框避免错位
+            self._page_rect = None
+            self._rotated_180 = False
+            self.preview.set_page_overlay(None, "")
+            self.preview.set_paths(
+                parsed.strokes,
+                parsed.travels,
+                start_pos=parsed.start_pos,
+            )
         self._update_info_label()
         return parsed
 
@@ -898,6 +922,10 @@ class GCodeEditorDialog(QDialog):
         self._file_path = p
         self._dirty = False
         self._reparse_timer.stop()
+        # 切换为外部 G-code 文件时清空旧的页面逆映射，避免误将外部机器坐标映回原页面
+        self._machine_to_page_fn = None
+        self._orig_page_rect = None
+        self._orig_rotated_180 = False
         with block_signals(self.text):
             self.text.setPlainText(content)
         self._reparse_from_text()
@@ -987,6 +1015,7 @@ class GCodePreviewDialog(GCodeEditorDialog):
         start_pos: Optional[tuple[float, float]] = None,
         page_rect: Optional[tuple[float, float, float, float]] = None,
         rotated_180: bool = False,
+        machine_to_page_fn: Optional[Callable[[tuple[float, float]], tuple[float, float]]] = None,
         send_callback: Optional[Callable[[list[str], float, str, Optional[dict]], bool]] = None,
         machine_panel=None,
     ) -> None:
@@ -1000,6 +1029,7 @@ class GCodePreviewDialog(GCodeEditorDialog):
             result=result,
             page_rect=page_rect,
             rotated_180=rotated_180,
+            machine_to_page_fn=machine_to_page_fn,
             send_callback=send_callback,
             machine_panel=machine_panel,
             parent=parent,

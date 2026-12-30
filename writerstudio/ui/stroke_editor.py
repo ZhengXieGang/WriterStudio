@@ -551,7 +551,7 @@ class StrokeEditor(QObject):
                     if 0 <= i < len(self.world)}
             self._drag = {"kind": "move", "start": (pos.x(), pos.y()),
                           "orig": orig}
-        self.preview = Stroke(list(s.points), s.closed)
+        self.preview = s.clone()
         if self._drag["kind"] == "bend":
             # 弯折手势全程全视口重绘（见 on_move bend 分支的说明）
             self._repaint_all()
@@ -576,8 +576,10 @@ class StrokeEditor(QObject):
             dx, dy = pos.x() - sx, pos.y() - sy
             new_map: dict[int, Stroke] = {}
             for i, pts in d["orig"].items():
+                src_s = self.world[i]
+                ws = list(src_s.widths) if src_s.widths is not None and len(src_s.widths) == len(pts) else None
                 new_map[i] = Stroke([(x + dx, y + dy) for x, y in pts],
-                                    self.world[i].closed)
+                                    src_s.closed, src_s.role, src_s.group, ws)
             self._multi_preview = new_map
             self.preview = new_map.get(self._primary)
             # 只重画受影响区域：原位置 ∪ 预览新位置（都要覆盖）
@@ -615,7 +617,9 @@ class StrokeEditor(QObject):
             for (x, y), s_a in zip(d["orig"], d["arc"]):
                 w = math.exp(-((s_a - d["s0"]) ** 2) / sigma2)
                 pts.append((x + dx * w, y + dy * w))
-        self.preview = Stroke(pts, self.world[self._primary].closed)
+        prim = self.world[self._primary]
+        prim_ws = list(prim.widths) if prim.widths is not None and len(prim.widths) == len(pts) else None
+        self.preview = Stroke(pts, prim.closed, prim.role, prim.group, prim_ws)
         if kind == "bend":
             # 弯折手势全程全视口失效：黄圈半径 σ 伸出笔画包围盒、只有
             # 1.2px 细环，软件管线下按区域重绘已验证无残留（DPR 1.0/1.5
@@ -692,7 +696,7 @@ class StrokeEditor(QObject):
                 indices, locals_ = [], []
                 for i, st in changed.items():
                     inv = obj.transform.invert()
-                    xform = Stroke([inv.apply(p) for p in st.points], st.closed)
+                    xform = st.transformed(inv)
                     indices.append(i)
                     locals_.append(xform)
                     self.world[i] = st
@@ -721,8 +725,7 @@ class StrokeEditor(QObject):
         preview = self.preview
         if self.commit_stroke is not None:
             inv = self.obj.transform.invert()
-            local = Stroke([inv.apply(p) for p in preview.points],
-                           preview.closed)
+            local = preview.transformed(inv)
             # commit 内部会同步文档并经 on_document_synced 重建 world
             # 缓存（顺带清空 self.preview）——绝不能在 commit 之后再把
             # self.preview 写回缓存，否则 None 会进缓存，悬停/重新扰动
