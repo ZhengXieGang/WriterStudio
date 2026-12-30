@@ -290,7 +290,7 @@ def make_latex_object(source: str, target_width_mm: Optional[float] = None,
                             # 回退/忠实编译产出不同笔画：进指纹——装上 TeX
                             # 后「重新生成」会自动切换到编译路径
                             "tex_native": bool(r.native)}
-    fp = _render_fingerprint(SOURCE_LATEX, data, None)
+    fp = _render_fingerprint(SOURCE_LATEX, data, manager)
     strokes = _apply_object_perturb(raw, p)
     obj = DocumentObject(
         name=name or tr("LaTeX 文档"),

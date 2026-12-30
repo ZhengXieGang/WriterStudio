@@ -68,6 +68,7 @@ _DRAWABLE_TYPES = frozenset({
 })
 
 _MAX_INSERT_DEPTH = 16
+_MAX_DXF_STROKES = 200_000
 
 
 @dataclass
@@ -800,9 +801,15 @@ def _collect_entities_strokes(
     seen_layer_keys: set[str],
     warnings: list[str],
     text_counter: list[int],
+    visiting: Optional[set[str]] = None,
 ) -> None:
     """递归收集实体列表里的笔画，支持图层过滤与 INSERT 块嵌套展开。"""
+    if visiting is None:
+        visiting = set()
     for ent in entities:
+        if len(out) >= _MAX_DXF_STROKES:
+            warnings.append(f"DXF 笔画总数已达安全上限 {_MAX_DXF_STROKES}，已截断")
+            return
         # 块内 0 层继承父 INSERT 所在图层
         layer_name = ent.layer or "0"
         eff_layer = (parent_layer if (parent_layer and layer_name == "0")
@@ -814,6 +821,9 @@ def _collect_entities_strokes(
                 warnings.append("DXF 块嵌套过深，已跳过部分 INSERT 引用")
                 continue
             bname = ent.first(2, "")
+            if bname in visiting:
+                warnings.append(f"DXF 块 '{bname}' 存在循环引用，已跳过")
+                continue
             blk = doc.blocks.get(bname)
             if blk is None:
                 continue
@@ -824,14 +834,22 @@ def _collect_entities_strokes(
             if cols * rows > 10000:
                 cols, rows = 1, 1
                 warnings.append(f"块 {bname} 阵列数量过大，已退化为单个实例")
-            for r in range(rows):
-                for c in range(cols):
-                    sub_mat = _compose_mat(mat, _insert_matrix(ent, blk, c, r))
-                    _collect_entities_strokes(
-                        doc, blk.entities, sub_mat, tolerance, want_layers,
-                        eff_layer, depth + 1, out, seen_layers,
-                        seen_layer_keys, warnings, text_counter,
-                    )
+            visiting.add(bname)
+            try:
+                for r in range(rows):
+                    for c in range(cols):
+                        if len(out) >= _MAX_DXF_STROKES:
+                            warnings.append(f"DXF 笔画总数已达安全上限 {_MAX_DXF_STROKES}，已截断")
+                            return
+                        sub_mat = _compose_mat(mat, _insert_matrix(ent, blk, c, r))
+                        _collect_entities_strokes(
+                            doc, blk.entities, sub_mat, tolerance, want_layers,
+                            eff_layer, depth + 1, out, seen_layers,
+                            seen_layer_keys, warnings, text_counter,
+                            visiting=visiting,
+                        )
+            finally:
+                visiting.discard(bname)
             continue
 
         # 记录出现过的可绘制图层
@@ -942,16 +960,25 @@ def inspect_dxf(path: str | Path) -> dict[str, Any]:
     seen: set[str] = set()
     drawable_count = 0
 
-    def _scan_layers(ents: Iterable[_DxfEntity], parent_layer: Optional[str], depth: int) -> None:
+    def _scan_layers(ents: Iterable[_DxfEntity], parent_layer: Optional[str],
+                     depth: int, visiting: set[str]) -> None:
         nonlocal drawable_count
         for ent in ents:
+            if drawable_count >= _MAX_DXF_STROKES:
+                return
             layer_name = ent.layer or "0"
             eff = parent_layer if (parent_layer and layer_name == "0") else layer_name
             if ent.etype == "INSERT":
                 if depth < _MAX_INSERT_DEPTH:
-                    blk = doc.blocks.get(ent.first(2, ""))
-                    if blk is not None:
-                        _scan_layers(blk.entities, eff, depth + 1)
+                    bname = ent.first(2, "")
+                    if bname not in visiting:
+                        blk = doc.blocks.get(bname)
+                        if blk is not None:
+                            visiting.add(bname)
+                            try:
+                                _scan_layers(blk.entities, eff, depth + 1, visiting)
+                            finally:
+                                visiting.discard(bname)
                 continue
             if ent.etype in _DRAWABLE_TYPES:
                 drawable_count += 1
@@ -960,7 +987,7 @@ def inspect_dxf(path: str | Path) -> dict[str, Any]:
                     seen.add(k)
                     layers.append(eff)
 
-    _scan_layers(active, None, 0)
+    _scan_layers(active, None, 0, set())
     return {
         "layers": layers,
         "unit_name": doc.unit_name,

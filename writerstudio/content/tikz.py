@@ -22,10 +22,11 @@ from pathlib import Path
 from typing import Optional, Sequence
 
 from ..i18n import tr, trf
-from ..core.strokes import Stroke
+from ..core.strokes import ROLE_STRUCTURE, Stroke
 
 from .latex_doc import (
     LatexResult,
+    _sandbox_tex_env,
     compile_tex_source,
     find_engine,
     find_engine_for,
@@ -108,7 +109,11 @@ def _has_package(name: str) -> bool:
     if not kpse:
         return False
     try:
-        r = subprocess.run([kpse, name], capture_output=True, text=True, timeout=8)
+        r = subprocess.run(
+            [kpse, name], capture_output=True, text=True, encoding="utf-8",
+            errors="replace",
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), timeout=8,
+        )
         return r.returncode == 0 and bool(r.stdout.strip())
     except Exception:
         return False
@@ -132,8 +137,11 @@ def system_fonts() -> list[str]:
     if not exe:
         return []
     try:
-        proc = subprocess.run([exe, ":", "family"], capture_output=True,
-                              text=True, timeout=10)
+        proc = subprocess.run(
+            [exe, ":", "family"], capture_output=True, text=True,
+            encoding="utf-8", errors="replace",
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), timeout=10,
+        )
     except Exception:
         return []
     names: set[str] = set()
@@ -259,9 +267,12 @@ def _has_tikz_package(engine: str) -> bool:
                                              r"\end{tikzpicture}"),
                 encoding="utf-8")
             subprocess.run(
-                [engine, "-interaction=nonstopmode", "-halt-on-error",
-                 "-output-directory", tmp, str(p)],
-                capture_output=True, text=True, timeout=40)
+                [engine, "-no-shell-escape", "-interaction=nonstopmode",
+                 "-halt-on-error", "-output-directory", tmp, str(p)],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                env=_sandbox_tex_env(),
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), timeout=40,
+            )
             return (Path(tmp) / "probe.pdf").exists()
     except Exception:
         return False
@@ -465,7 +476,7 @@ def _render_tikz_with_app_fonts(tex_src: str,
         for s in raw:
             pts = [((x - box.x0) * scale, (box.y1 - y) * scale)
                    for x, y in s.points]
-            strokes.append(Stroke(pts, s.closed))
+            strokes.append(Stroke(pts, s.closed, role=ROLE_STRUCTURE))
 
         # 3) 文字：丢掉 TeX 轮廓，用本软件字体链重排到原位
         if words:

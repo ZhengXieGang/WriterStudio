@@ -115,6 +115,15 @@ def find_engine_for(source: str, force_xetex: bool = False
     return engine, need
 
 
+def _sandbox_tex_env() -> dict[str, str]:
+    """构造 TeX 沙箱环境变量，禁用越权文件读写。"""
+    import os as _os
+    env = dict(_os.environ)
+    env["openin_any"] = "p"
+    env["openout_any"] = "p"
+    return env
+
+
 def _probe_engine(engine: str) -> bool:
     """试编译一个最小文档，确认引擎与格式文件均可用。"""
     try:
@@ -123,9 +132,12 @@ def _probe_engine(engine: str) -> bool:
             p.write_text("\\documentclass{article}\\begin{document}x\\end{document}",
                          encoding="utf-8")
             subprocess.run(
-                [engine, "-interaction=nonstopmode", "-halt-on-error",
-                 "-output-directory", tmp, str(p)],
-                capture_output=True, text=True, timeout=30,
+                [engine, "-no-shell-escape", "-interaction=nonstopmode",
+                 "-halt-on-error", "-output-directory", tmp, str(p)],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                env=_sandbox_tex_env(),
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                timeout=30,
             )
             return (Path(tmp) / "probe.pdf").exists()
     except Exception:
@@ -249,11 +261,15 @@ def run_tex(tex_src: str, tmpdir: str, engine: str, converter: str,
     tex_file = tmp_path / "doc.tex"
     tex_file.write_text(tex_src, encoding="utf-8")
 
-    cmd = [engine, "-interaction=nonstopmode", "-halt-on-error",
-           "-output-directory", str(tmp_path), str(tex_file)]
+    cmd = [engine, "-no-shell-escape", "-interaction=nonstopmode",
+           "-halt-on-error", "-output-directory", str(tmp_path), str(tex_file)]
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True,
-                              timeout=timeout, cwd=str(tmp_path))
+        proc = subprocess.run(
+            cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+            env=_sandbox_tex_env(),
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            timeout=timeout, cwd=str(tmp_path),
+        )
     except subprocess.TimeoutExpired:
         return None, None, f"{engine} 编译超时（>{timeout}s）"
 
@@ -267,8 +283,11 @@ def run_tex(tex_src: str, tmpdir: str, engine: str, converter: str,
     else:  # dvisvgm
         cmd2 = ["dvisvgm", "--pdf", str(pdf), "-o", str(svg_out)]
     try:
-        proc2 = subprocess.run(cmd2, capture_output=True, text=True,
-                               timeout=timeout)
+        proc2 = subprocess.run(
+            cmd2, capture_output=True, text=True, encoding="utf-8", errors="replace",
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            timeout=timeout,
+        )
     except subprocess.TimeoutExpired:
         return pdf, None, "PDF→SVG 转换超时"
 

@@ -608,7 +608,8 @@ def _import_via_pdftocairo(
         proc = subprocess.run(
             [cairo, "-svg", "-f", str(page_num), "-l", str(page_num),
              str(pdf_path), str(out_base)],
-            capture_output=True, text=True, timeout=60,
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), timeout=60,
         )
         candidates = sorted(Path(tmp).glob("page*.svg"))
         if proc.returncode != 0 or not candidates:
@@ -781,8 +782,15 @@ def _pdf_read_token(data: bytes, pos: int) -> tuple[Any, int]:
     return word, i
 
 
-def _pdf_parse_object(data: bytes, pos: int) -> tuple[Any, int]:
+_MAX_PDF_PARSE_DEPTH = 64
+_MAX_PDF_STREAM_BYTES = 64 * 1024 * 1024
+_MAX_PDF_STROKES = 200_000
+
+
+def _pdf_parse_object(data: bytes, pos: int, _depth: int = 0) -> tuple[Any, int]:
     """解析 PDF 对象（字典、数组、流、数字、布尔、引用、名称、字符串）。"""
+    if _depth > _MAX_PDF_PARSE_DEPTH:
+        return None, pos
     tok, pos = _pdf_read_token(data, pos)
     if tok is None:
         return None, pos
@@ -794,7 +802,7 @@ def _pdf_parse_object(data: bytes, pos: int) -> tuple[Any, int]:
                 pos = pos2
                 break
             key = str(nxt)
-            val, pos = _pdf_parse_object(data, pos2)
+            val, pos = _pdf_parse_object(data, pos2, _depth + 1)
             d[key] = val
         # 检查是否紧跟 stream
         ws = _pdf_skip_ws(data, pos)
@@ -829,7 +837,7 @@ def _pdf_parse_object(data: bytes, pos: int) -> tuple[Any, int]:
             if data[p_check:p_check + 1] == b"]":
                 pos = p_check + 1
                 break
-            item, pos = _pdf_parse_object(data, pos)
+            item, pos = _pdf_parse_object(data, pos, _depth + 1)
             arr.append(item)
         return arr, pos
 
@@ -984,7 +992,11 @@ class _PurePdf:
         return val
 
     def resolve(self, val: Any) -> Any:
+        seen: set[int] = set()
         while isinstance(val, _PdfRef):
+            if val.num in seen:
+                return None
+            seen.add(val.num)
             nxt = self.get_obj(val)
             if nxt is val:
                 break
@@ -1000,11 +1012,15 @@ class _PurePdf:
         for f in filters:
             fname = str(f)
             if fname == "/FlateDecode":
+                decomp = zlib.decompressobj()
                 try:
-                    out = zlib.decompress(out)
+                    out = decomp.decompress(out, _MAX_PDF_STREAM_BYTES + 1)
                 except zlib.error:
                     # 容错尝试剥离尾部换行后再解压
-                    out = zlib.decompress(out.rstrip(b"\r\n"))
+                    decomp = zlib.decompressobj()
+                    out = decomp.decompress(out.rstrip(b"\r\n"), _MAX_PDF_STREAM_BYTES + 1)
+                if len(out) > _MAX_PDF_STREAM_BYTES or decomp.unconsumed_tail:
+                    raise _UnsupportedBuiltinPdfError("PDF 流解压结果超过 64MB 安全上限")
             elif fname == "/ASCIIHexDecode":
                 cleaned = re.sub(rb"\s+", b"", out).split(b">")[0]
                 if len(cleaned) % 2:
@@ -1217,8 +1233,13 @@ def _interpret_content_stream(
     depth: int,
     out: list[Stroke],
     has_text: list[bool],
+    visiting: Optional[set[int]] = None,
 ) -> None:
     """解释单个 PDF 内容流（页内容或 Form XObject），收集路径为 pt 笔画。"""
+    if len(out) >= _MAX_PDF_STROKES:
+        return
+    if visiting is None:
+        visiting = set()
     tokens = _tokenize_content_stream(stream)
     stack: list[tuple[tuple[float, float, float, float, float, float], bool]] = []
     ctm = init_ctm
@@ -1367,24 +1388,32 @@ def _interpret_content_stream(
             cur_pts = []
             cur_closed = False
             cur_is_rect = False
-        elif op == "Do" and operands and depth < _MAX_XOBJ_DEPTH:
+        elif op == "Do" and operands and depth < _MAX_XOBJ_DEPTH and len(out) < _MAX_PDF_STROKES:
             xname = str(operands[-1])
             if isinstance(resources, dict):
                 xobjs = pdf.resolve(resources.get("/XObject"))
                 if isinstance(xobjs, dict):
-                    xobj = pdf.resolve(xobjs.get(xname))
+                    raw_xobj = xobjs.get(xname)
+                    xobj = pdf.resolve(raw_xobj)
                     if isinstance(xobj, _PdfStream) and str(xobj.header.get("/Subtype", "")) == "/Form":
-                        fmat_raw = pdf.resolve(xobj.header.get("/Matrix"))
-                        if isinstance(fmat_raw, list) and len(fmat_raw) >= 6:
-                            fmat = tuple(float(pdf.resolve(v)) for v in fmat_raw[:6])
-                            sub_ctm = _mat_mul(ctm, fmat)  # type: ignore[arg-type]
-                        else:
-                            sub_ctm = ctm
-                        sub_res = pdf.resolve(xobj.header.get("/Resources")) or resources
-                        _interpret_content_stream(
-                            pdf, pdf.decode_stream(xobj), sub_res,
-                            sub_ctm, tolerance_pt, depth + 1, out, has_text,
-                        )
+                        xid = id(xobj)
+                        if xid not in visiting:
+                            fmat_raw = pdf.resolve(xobj.header.get("/Matrix"))
+                            if isinstance(fmat_raw, list) and len(fmat_raw) >= 6:
+                                fmat = tuple(float(pdf.resolve(v)) for v in fmat_raw[:6])
+                                sub_ctm = _mat_mul(ctm, fmat)  # type: ignore[arg-type]
+                            else:
+                                sub_ctm = ctm
+                            sub_res = pdf.resolve(xobj.header.get("/Resources")) or resources
+                            visiting.add(xid)
+                            try:
+                                _interpret_content_stream(
+                                    pdf, pdf.decode_stream(xobj), sub_res,
+                                    sub_ctm, tolerance_pt, depth + 1, out, has_text,
+                                    visiting=visiting,
+                                )
+                            finally:
+                                visiting.discard(xid)
         operands.clear()
 
 
@@ -1453,7 +1482,7 @@ def _pack_page_xobjects_blob(pdf: _PurePdf, resources: Any) -> bytes:
     buf = bytearray()
     buf.extend(struct.pack("<I", len(root_map)))
     for nm, xidx in root_map.items():
-        nb = nm.encode("utf-8")
+        nb = nm.encode("latin-1", "replace")
         buf.extend(struct.pack("<I", len(nb)))
         buf.extend(nb)
         buf.extend(struct.pack("<I", xidx))
@@ -1766,8 +1795,8 @@ def import_pdf(
         )
 
     cairo = find_pdftocairo()
-    if engine == "auto" and native_mod.is_available():
-        b_mode = "font" if (eff_mode == "outline" and manager is not None) else eff_mode
+    if engine == "auto" and native_mod.is_available() and not (eff_mode == "outline" and cairo):
+        b_mode = "font" if (eff_mode == "outline" and not cairo and manager is not None) else eff_mode
         try:
             res = _import_via_builtin(
                 p, page_index, target_width_mm, tolerance,
