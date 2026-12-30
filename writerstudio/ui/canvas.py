@@ -460,6 +460,13 @@ class CanvasView(QGraphicsView):
         se = self.stroke_editor
         if se is not None:
             se.on_document_synced()
+        # 外部撤销/删对象/切页后若已无图元处于拖动中，清除可能残留的辅助垂线
+        dragging = any(
+            getattr(it, "_drag_kind", None) == "move"
+            for it in (*self._items.values(), *self._ref_items.values())
+        )
+        if not dragging and self._drag_guide_pt is not None:
+            self.set_drag_guide_point(None)
 
     def sync_object(self, obj) -> None:
         """只同步单个书写对象（轻量；供拖动重排等高频路径使用）。
@@ -575,6 +582,11 @@ class CanvasView(QGraphicsView):
             self.setViewportMargins(0, 0, 0, 0)
         self._layout_rulers()
         self._update_rulers()
+
+    def focusOutEvent(self, event) -> None:  # noqa: N802
+        if self._drag_guide_pt is not None:
+            self.set_drag_guide_point(None)
+        super().focusOutEvent(event)
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)

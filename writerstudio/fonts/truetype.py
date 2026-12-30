@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import math
+import threading
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Optional
@@ -168,6 +169,7 @@ class _LazyTruetypeGlyphs(Mapping):
     """按字符懒加载的 TTF/OTF 字形映射（支持单线笔压模式与 SQLite 持久化缓存）。"""
 
     CACHE_LIMIT = 2048
+    is_lazy = True
 
     def __init__(
         self,
@@ -184,6 +186,7 @@ class _LazyTruetypeGlyphs(Mapping):
         self._tolerance = tolerance
         self._mode = mode
         self._cache: dict[str, Glyph] = {}
+        self._lock = threading.RLock()
         self._tt = None
         self._glyph_set = None
         self._hmtx = None
@@ -194,11 +197,12 @@ class _LazyTruetypeGlyphs(Mapping):
                 self._disk_cache = ttf_stroke.TTFStrokeCache(self._path)
 
     def _ensure_tt(self):
-        if self._tt is None:
-            self._tt = TTFont(str(self._path), fontNumber=0, lazy=True)
-            self._glyph_set = self._tt.getGlyphSet()
-            self._hmtx = self._tt["hmtx"]
-        return self._glyph_set, self._hmtx
+        with self._lock:
+            if self._tt is None:
+                self._tt = TTFont(str(self._path), fontNumber=0, lazy=True)
+                self._glyph_set = self._tt.getGlyphSet()
+                self._hmtx = self._tt["hmtx"]
+            return self._glyph_set, self._hmtx
 
     def __len__(self) -> int:
         return len(self._chars)
@@ -210,14 +214,16 @@ class _LazyTruetypeGlyphs(Mapping):
         return ch in self._chars
 
     def __getitem__(self, ch: str) -> Glyph:
-        g = self._cache.get(ch)
-        if g is not None:
-            return g
-        cp = self._chars[ch]
+        with self._lock:
+            g = self._cache.get(ch)
+            if g is not None:
+                return g
+            cp = self._chars[ch]
         g = self._load_one(ch, cp)
-        if len(self._cache) >= self.CACHE_LIMIT:
-            self._cache.clear()
-        self._cache[ch] = g
+        with self._lock:
+            if len(self._cache) >= self.CACHE_LIMIT:
+                self._cache.clear()
+            self._cache[ch] = g
         return g
 
     def get(self, ch: str, default=None):
@@ -246,10 +252,12 @@ class _LazyTruetypeGlyphs(Mapping):
         if gn is None:
             return Glyph(char=ch, strokes=[], advance=self._upem * 0.5)
 
+        # 仅在持有锁时读取非线程安全的 fontTools 表；耗时的单线转换在锁外执行
         try:
-            glyph_set, hmtx = self._ensure_tt()
-            advance = float(hmtx[gn][0]) if gn in hmtx.metrics else self._upem * 0.5
-            outline = _glyph_outline(glyph_set, gn, self._tolerance)
+            with self._lock:
+                glyph_set, hmtx = self._ensure_tt()
+                advance = float(hmtx[gn][0]) if gn in hmtx.metrics else self._upem * 0.5
+                outline = _glyph_outline(glyph_set, gn, self._tolerance)
         except Exception:
             return Glyph(char=ch, strokes=[], advance=self._upem * 0.5)
 
@@ -276,14 +284,15 @@ class _LazyTruetypeGlyphs(Mapping):
         return Glyph(char=ch, strokes=outline, advance=advance)
 
     def close(self) -> None:
-        if self._tt is not None:
-            try:
-                self._tt.close()
-            except Exception:
-                pass
-            self._tt = None
-            self._glyph_set = None
-            self._hmtx = None
+        with self._lock:
+            if self._tt is not None:
+                try:
+                    self._tt.close()
+                except Exception:
+                    pass
+                self._tt = None
+                self._glyph_set = None
+                self._hmtx = None
 
     def __del__(self) -> None:
         self.close()

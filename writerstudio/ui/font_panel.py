@@ -779,16 +779,28 @@ class FontPanel(QDockWidget):
         if not paths:
             return
         ok, fail = 0, []
+        imported_ttf = False
         for p in paths:
             try:
                 self.manager.import_font(p)
                 ok += 1
+                if Path(p).suffix.lower() in (".ttf", ".otf", ".ttc", ".woff", ".woff2"):
+                    imported_ttf = True
             except Exception as exc:
                 fail.append(f"{p}: {exc}")
         filedialog.remember(paths[0])
         self.refresh()
         if fail:
             QMessageBox.warning(self, tr("部分导入失败"), "\n".join(fail[:10]))
+        if imported_ttf:
+            from ..fonts import ttf_stroke
+            if not ttf_stroke.is_available():
+                QMessageBox.information(
+                    self,
+                    tr("TTF 单线转换依赖缺失"),
+                    tr("当前环境缺少 TTF 单线转换依赖（opencv-contrib-python-headless / scipy / Pillow），"
+                       "已自动以空心轮廓模式导入。"),
+                )
 
     def _add_dir(self) -> None:
         d = QFileDialog.getExistingDirectory(

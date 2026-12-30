@@ -8,6 +8,10 @@ pyserial>=3.5
 matplotlib>=3.7        # LaTeX 公式（mathtext）渲染（自动引入 numpy）
 markdown-it-py>=3.0    # Markdown 解析
 svgelements>=1.9       # SVG 矢量图导入
+# TTF/OTF 单线笔压转换依赖（与 pyproject.toml 同步；必须用 headless 变体避免与 PySide6 Qt 插件冲突）
+Pillow>=10.0
+scipy>=1.11
+opencv-contrib-python-headless>=4.8
 
 # AI 排版桥（MCP stdio 服务，可选）：pip install ".[ai]"
 # mcp>=1.2,<2

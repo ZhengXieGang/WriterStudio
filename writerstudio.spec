@@ -38,7 +38,15 @@ a = Analysis(
     pathex=[str(ROOT)],
     binaries=native_binaries,
     datas=datas,
-    hiddenimports=["PySide6.QtPdf"],
+    hiddenimports=[
+        "PySide6.QtPdf",
+        "cv2",
+        "cv2.ximgproc",
+        "scipy.ndimage",
+        "scipy.ndimage._nd_image",
+        "scipy._cyutility",
+        "PIL._imagingft",
+    ],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
@@ -66,7 +74,7 @@ bridge_a = Analysis(
     hooksconfig={},
     runtime_hooks=[],
     excludes=["tkinter", "pytest", "PySide6", "PyQt5", "PyQt6", "PySide2",
-              "matplotlib", "PySide6.QtNetwork"],
+              "matplotlib", "PySide6.QtNetwork", "cv2", "scipy", "PIL"],
     noarchive=False,
 )
 bridge_pyz = PYZ(bridge_a.pure)

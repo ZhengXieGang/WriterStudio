@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import atexit
 import hashlib
 import json
 import math
@@ -24,8 +25,8 @@ import os
 import sqlite3
 import sys
 import threading
+from collections import OrderedDict
 from dataclasses import dataclass, field
-from functools import lru_cache
 from pathlib import Path
 from typing import Optional, Sequence
 
@@ -56,6 +57,24 @@ _STRK_LOCK = threading.Lock()
 _STRK_CACHE: Optional[dict[str, list[list[tuple[float, float]]]]] = None
 _CACHE_LOCK = threading.Lock()
 _DB_CONNS: dict[str, sqlite3.Connection] = {}
+_PIL_FONT_TLS = threading.local()
+_PIL_OPEN_LOCK = threading.Lock()
+_PIL_TLS_CACHE_MAX = 16
+
+
+def close_all_caches() -> None:
+    """关闭进程内已打开的全部 SQLite 字形缓存连接（退出清理/测试释放句柄用）。"""
+    with _CACHE_LOCK:
+        conns = list(_DB_CONNS.values())
+        _DB_CONNS.clear()
+    for conn in conns:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+atexit.register(close_all_caches)
 
 
 def is_available() -> bool:
@@ -233,10 +252,23 @@ class TTFStrokeCache:
 # 图像渲染与快速采样
 # ---------------------------------------------------------------------------
 
-@lru_cache(maxsize=32)
 def _load_pil_font(font_path: str, px_size: int):
-    """缓存 FreeType 字体句柄，避免每字重读磁盘字体文件。"""
-    return ImageFont.truetype(font_path, px_size)
+    """按线程独立缓存 FreeType 字体句柄，避免跨线程共享非线程安全的 FT_Face。"""
+    cache: Optional[OrderedDict] = getattr(_PIL_FONT_TLS, "fonts", None)
+    if cache is None:
+        cache = OrderedDict()
+        _PIL_FONT_TLS.fonts = cache
+    key = (str(font_path), int(px_size))
+    font = cache.get(key)
+    if font is not None:
+        cache.move_to_end(key)
+        return font
+    with _PIL_OPEN_LOCK:
+        font = ImageFont.truetype(key[0], key[1])
+    cache[key] = font
+    while len(cache) > _PIL_TLS_CACHE_MAX:
+        cache.popitem(last=False)
+    return font
 
 
 def _render_ttf_glyph(

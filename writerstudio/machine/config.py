@@ -399,7 +399,9 @@ class GCodeConfig:
         elif self.pen_mode == PEN_M7M9:
             lines.append("M9")
         else:
-            lines.append(self.pen_up_command or "M5")
+            cmd = str(self.pen_up_command or "").strip()
+            if cmd:
+                lines.append(cmd)
         if self.pen_off_delay > 0:
             lines.append(f"G4 P{self._f(self.pen_off_delay)}")
         return [ln for ln in lines if ln]
@@ -424,7 +426,9 @@ class GCodeConfig:
         elif self.pen_mode == PEN_M7M9:
             lines.append("M7")
         else:
-            lines.append(self.pen_down_command or "M3")
+            cmd = str(self.pen_down_command or "").strip()
+            if cmd:
+                lines.append(cmd)
         if self.pen_on_delay > 0:
             lines.append(f"G4 P{self._f(self.pen_on_delay)}")
         return [ln for ln in lines if ln]

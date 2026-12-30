@@ -1227,4 +1227,29 @@ TRANSLATIONS: dict[str, str] = {
     '位置 X': 'Pos X',
     '文本框左上角 Y 坐标（mm，页面左下角为原点）。': 'Top-left Y coordinate of the text box (mm, page bottom-left origin).',
     '位置 Y': 'Pos Y',
+    '上方': 'up',
+    '下方': 'down',
+    '向画布{v0}移动（发送 {v1}）': 'Move {v0} on canvas (sends {v1})',
+    'TTF 单线转换依赖缺失': 'Missing TTF single-stroke dependencies',
+    '当前环境缺少 TTF 单线转换依赖（opencv-contrib-python-headless / scipy / Pillow），已自动以空心轮廓模式导入。': (
+        'This environment is missing TTF single-stroke dependencies '
+        '(opencv-contrib-python-headless / scipy / Pillow); imported in outline mode instead.'
+    ),
+    '已拦截禁用指令：{v0}（共 {v1} 行）': 'Blocked forbidden command(s): {v0} ({v1} line(s))',
+    '作业为空（或全部指令被禁用规则拦截），未发送': 'Job is empty (or all lines were blocked by forbidden rules); not sent.',
+    '警告：抬笔/关光指令被禁用规则拦截（{v0}），请检查禁用指令并手动确认笔位或激光状态': (
+        'Warning: pen-up / laser-off command blocked by forbidden rules ({v0}); '
+        'check blocked commands and confirm pen/laser state manually.'
+    ),
+    '断点剩余指令已全部被禁用规则拦截，无需续写': 'All remaining checkpoint lines were blocked by forbidden rules; nothing to resume.',
+    '断点无剩余可执行指令（可能已被禁用规则拦截），已清除断点': 'No executable lines remain in checkpoint (possibly blocked by forbidden rules); checkpoint cleared.',
+    '未配置落笔指令，未发送': 'Pen-down command is not configured; nothing sent.',
+    '落笔指令已被禁用规则拦截，未发送': 'Pen-down command was blocked by forbidden rules; nothing sent.',
+    '未配置抬笔指令，未发送': 'Pen-up command is not configured; nothing sent.',
+    '抬笔指令已被禁用规则拦截，未发送': 'Pen-up command was blocked by forbidden rules; nothing sent.',
+    '停留超时，但抬笔指令未配置或被禁用规则拦截，请手动确认笔位': (
+        'Dwell timed out, but pen-up command is empty or blocked by forbidden rules; '
+        'please check pen state manually.'
+    ),
+    '作业为空或全部指令已被禁用规则拦截，未发送': 'Job is empty or all lines were blocked by forbidden rules; not sent.',
 }

@@ -22,7 +22,7 @@ from collections import deque
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import Any, Callable, Optional, Protocol
+from typing import Any, Callable, Optional, Protocol, Sequence
 
 from ..i18n import tr, trf
 from . import grbl
@@ -36,6 +36,7 @@ from .config import (
     PEN_SERVO_ANGLE,
     PEN_Z,
     filter_forbidden_lines,
+    merge_forbidden_commands,
 )
 from .profile import MachineProfile
 
@@ -383,7 +384,9 @@ class GrblLink:
         self._extra_inflight = 0
         self._job_lines_cache: list[str] = []
         self._job_full_lines: list[str] = []
+        self._job_line_map: Optional[list[int]] = None
         self._job_base_offset = 0
+        self._forbidden_spec: str = ""
         self._job_orig_total = 0
         self._job_source_name = ""
         self._job_draw_length = 0.0
@@ -517,7 +520,7 @@ class GrblLink:
         with self._lock:
             if not self._paused or self._pause_snap is None:
                 return None
-            return (self._job_base_offset + self._pause_snap.line_index,
+            return (self._map_job_index_to_global(self._pause_snap.line_index),
                     self._pause_snap.xy)
 
     @property
@@ -831,6 +834,7 @@ class GrblLink:
             self._job_acked = 0
             self._job_lines = 0
             self._job_base_offset = 0
+            self._job_line_map = None
             self._job_orig_total = 0
             self._job_full_lines = []
             self._job_source_name = ""
@@ -875,6 +879,96 @@ class GrblLink:
         ser.write(data)
         self._log_serial("TX", _format_serial_bytes(data))
 
+    def set_forbidden_commands(self, spec: str) -> None:
+        """同步机器级禁用指令黑名单，统一保护所有串口输出路径。"""
+        norm = merge_forbidden_commands(str(spec or ""))
+        with self._lock:
+            self._forbidden_spec = norm
+
+    def _effective_forbidden_spec(self, pen_cfg=None) -> str:
+        """合并链接级与传入配置中的禁用指令黑名单。"""
+        with self._lock:
+            link_spec = self._forbidden_spec
+        cfg_spec = (
+            str(getattr(pen_cfg, "forbidden_commands", "") or "").strip()
+            if pen_cfg is not None
+            else ""
+        )
+        if link_spec and cfg_spec:
+            return merge_forbidden_commands(link_spec, cfg_spec)
+        return link_spec or merge_forbidden_commands(cfg_spec)
+
+    def _emit_forbidden_blocked(self, removed: list[tuple[int, str, str]]) -> None:
+        """记录并上报被禁用指令黑名单拦截的串口输出（严禁在持有 _lock 时调用）。"""
+        cmds: list[str] = []
+        for _, _, cmd in removed:
+            if cmd not in cmds:
+                cmds.append(cmd)
+        msg = trf("已拦截禁用指令：{v0}（共 {v1} 行）", v0=", ".join(cmds), v1=len(removed))
+        self._log_serial("BLK", msg)
+        self._emit("blocked", msg)
+
+    def _filter_lines_pure(
+        self, lines: Sequence[str], pen_cfg=None
+    ) -> tuple[list[str], list[tuple[int, str, str]]]:
+        """纯函数版黑名单过滤（无事件副作用，可安全在持锁路径调用）。"""
+        raw = [str(ln).strip() for ln in lines if str(ln).strip()]
+        if not raw:
+            return [], []
+        spec = self._effective_forbidden_spec(pen_cfg)
+        if not spec:
+            return raw, []
+        return filter_forbidden_lines(raw, spec)
+
+    def _filter_tagged_pure(
+        self, tagged: Sequence[tuple[str, str]], pen_cfg=None
+    ) -> tuple[list[tuple[str, str]], list[tuple[int, str, str]]]:
+        """纯函数版带标签行黑名单过滤（无事件副作用，可安全在持锁路径调用）。"""
+        if not tagged:
+            return [], []
+        spec = self._effective_forbidden_spec(pen_cfg)
+        if not spec:
+            return list(tagged), []
+        raw_cmds = [cmd for _, cmd in tagged]
+        _, removed = filter_forbidden_lines(raw_cmds, spec)
+        if not removed:
+            return list(tagged), []
+        removed_idx = {idx1 - 1 for idx1, _, _ in removed}
+        kept = [item for i, item in enumerate(tagged) if i not in removed_idx]
+        return kept, removed
+
+    def _filter_lines_for_send(
+        self, lines: Sequence[str], pen_cfg=None
+    ) -> list[str]:
+        """按当前禁用指令黑名单过滤纯文本 G-code 行列表（仅限未持锁调用）。"""
+        kept, removed = self._filter_lines_pure(lines, pen_cfg)
+        if removed:
+            self._emit_forbidden_blocked(removed)
+        return kept
+
+    def _filter_tagged_lines(
+        self, tagged: Sequence[tuple[str, str]], pen_cfg=None
+    ) -> list[tuple[str, str]]:
+        """按当前禁用指令黑名单过滤带来源标签的注入行序列（仅限未持锁调用）。"""
+        kept, removed = self._filter_tagged_pure(tagged, pen_cfg)
+        if removed:
+            self._emit_forbidden_blocked(removed)
+        return kept
+
+    def _map_job_index_to_global(self, local_idx: int) -> int:
+        """将当前队列相对行号精准映射回原始作业全局行号。"""
+        line_map = self._job_line_map
+        if line_map is None:
+            return self._job_base_offset + max(0, int(local_idx))
+        idx = int(local_idx)
+        if idx <= 0:
+            return self._job_base_offset
+        if idx < len(line_map):
+            return line_map[idx]
+        if self._job_full_lines:
+            return len(self._job_full_lines)
+        return self._job_orig_total
+
     def send_line(self, line: str) -> None:
         """立即发送一行（用于查询/设置类命令，不参与流控）。
 
@@ -884,6 +978,8 @@ class GrblLink:
         """
         line = line.strip()
         if not line:
+            return
+        if not self._filter_lines_for_send([line]):
             return
         data = (line + "\n").encode("ascii", "replace")
         with self._lock:
@@ -982,8 +1078,8 @@ class GrblLink:
         source_name: str = "",
         draw_length: float = 0.0,
         pen_hint: Optional[dict[str, Any]] = None,
-    ) -> None:
-        """装载 G-code 作业并开始发送（过滤空行与纯注释行）。
+    ) -> int:
+        """装载 G-code 作业并开始发送（过滤空行与纯注释行），返回实际入队有效行数。
 
         发送前注入清零指令（见 :meth:`zero_offset_lines`），避免固件里
         残留的 G54/G92 偏移让烘焙绝对坐标的作业整体错位。
@@ -994,19 +1090,40 @@ class GrblLink:
             if not s or s.startswith("(") or s.startswith(";"):
                 continue
             cleaned.append(s)
+        cleaned = self._filter_lines_for_send(cleaned)
+        if not cleaned:
+            self._job_lines_cache = []
+            self._job_full_lines = []
+            self._job_line_map = None
+            self._job_base_offset = 0
+            self._job_orig_total = 0
+            self._job_home = None
+            with self._lock:
+                self._injected.clear()
+                self._job_lines = 0
+                self._job_total = 0
+                self._job_acked = 0
+                self._pending.clear()
+                self._finish_announced = True
+                self._paused = False
+            self._set_state(State.IDLE)
+            self._emit("line", tr("作业为空（或全部指令被禁用规则拦截），未发送"))
+            return 0
         self._job_lines_cache = cleaned
         self._job_full_lines = list(cleaned)
+        self._job_line_map = None
         self._job_base_offset = 0
         self._job_orig_total = len(cleaned)
         self._job_source_name = str(source_name or "")
         self._job_draw_length = float(draw_length or 0.0)
         self._job_pen_hint = dict(pen_hint) if pen_hint else None
         self._job_home = _first_positioning(cleaned)
+        init_injected = self._filter_tagged_lines(
+            [(_INJ_OFFSET, ln) for ln in self.zero_offset_lines()]
+        )
         with self._lock:
             self._injected.clear()
-            self._injected.extend(
-                (_INJ_OFFSET, ln) for ln in self.zero_offset_lines()
-            )
+            self._injected.extend(init_injected)
             self._job_lines = len(cleaned)
             self._job_total = 0
             self._job_acked = 0
@@ -1038,6 +1155,7 @@ class GrblLink:
         self._emit("checkpoint_cleared", "")
         self._emit("line", f"已装载作业：{len(cleaned)} 行")
         self._pump()
+        return len(cleaned)
 
     def _pump(self) -> None:
         """在缓冲允许范围内发送队列中的行。
@@ -1193,9 +1311,9 @@ class GrblLink:
         source_name: str = "",
         draw_length: float = 0.0,
         pen_hint: Optional[dict[str, Any]] = None,
-    ) -> None:
-        """装载并缓存作业（推荐入口）。"""
-        self.load_job(
+    ) -> int:
+        """装载并缓存作业（推荐入口），返回实际入队有效行数。"""
+        return self.load_job(
             lines,
             source_name=source_name,
             draw_length=draw_length,
@@ -1269,6 +1387,8 @@ class GrblLink:
         used_hold = False
         need_pump = False
         cp: Optional[JobCheckpoint] = None
+        blocked_removed: list[tuple[int, str, str]] = []
+        lift_blocked_cmds: list[str] = []
         with self._lock:
             if self._serial is None or self._paused:
                 return
@@ -1309,9 +1429,25 @@ class GrblLink:
                     self._pen_cfg = cfg_copy
                     # 若上次恢复已经把笔落回纸上（或笔未抬起），再次注入抬笔
                     if not self._pause_lift_sent and pen_down:
-                        for ln in self._wrap_mm_lines(eff_cfg.pen_up_lines(), snap_units):
-                            self._injected.append((_INJ_PAUSE, ln))
-                    need_pump = True
+                        raw_up = self._wrap_mm_lines(eff_cfg.pen_up_lines(), snap_units)
+                        pause_lines, rem_up = self._filter_lines_pure(
+                            raw_up, eff_cfg or pen_cfg
+                        )
+                        if rem_up:
+                            blocked_removed.extend(rem_up)
+                        if raw_up and not pause_lines:
+                            for _, _, cmd in rem_up:
+                                if cmd not in lift_blocked_cmds:
+                                    lift_blocked_cmds.append(cmd)
+                            if use_hold:
+                                used_hold = True
+                        else:
+                            for ln in pause_lines:
+                                self._injected.append((_INJ_PAUSE, ln))
+                            if pause_lines:
+                                need_pump = True
+                    else:
+                        need_pump = True
                 elif use_hold:
                     used_hold = True
             else:
@@ -1341,9 +1477,25 @@ class GrblLink:
                     self._pen_cfg = cfg_copy
                     # 除非已明确处于抬笔状态（如刚抬笔或在空程 G0 处），一律抬笔确保安全
                     if explicit_pen is not False:
-                        for ln in self._wrap_mm_lines(eff_cfg.pen_up_lines(), snap_units):
-                            self._injected.append((_INJ_PAUSE, ln))
-                    need_pump = True
+                        raw_up = self._wrap_mm_lines(eff_cfg.pen_up_lines(), snap_units)
+                        pause_lines, rem_up = self._filter_lines_pure(
+                            raw_up, eff_cfg or pen_cfg
+                        )
+                        if rem_up:
+                            blocked_removed.extend(rem_up)
+                        if raw_up and not pause_lines:
+                            for _, _, cmd in rem_up:
+                                if cmd not in lift_blocked_cmds:
+                                    lift_blocked_cmds.append(cmd)
+                            if use_hold:
+                                used_hold = True
+                        else:
+                            for ln in pause_lines:
+                                self._injected.append((_INJ_PAUSE, ln))
+                            if pause_lines:
+                                need_pump = True
+                    else:
+                        need_pump = True
                 elif use_hold:
                     used_hold = True
 
@@ -1368,6 +1520,16 @@ class GrblLink:
         elif used_hold:
             self.realtime(grbl.CMD_HOLD)
         self._set_state(State.PAUSED)
+        if blocked_removed:
+            self._emit_forbidden_blocked(blocked_removed)
+        if lift_blocked_cmds:
+            self._emit(
+                "error",
+                trf(
+                    "警告：抬笔/关光指令被禁用规则拦截（{v0}），请检查禁用指令并手动确认笔位或激光状态",
+                    v0=", ".join(lift_blocked_cmds),
+                ),
+            )
         if cp is not None:
             self._emit("checkpoint", cp.source_name, checkpoint=cp)
 
@@ -1386,7 +1548,7 @@ class GrblLink:
         if self._job_total >= self._job_lines and self._job_lines <= 0:
             return None
         full = self._job_full_lines or self._job_lines_cache
-        global_idx = self._job_base_offset + snap.line_index
+        global_idx = self._map_job_index_to_global(snap.line_index)
         total = self._job_orig_total or len(full)
         if not full or global_idx >= total:
             return None
@@ -1416,7 +1578,7 @@ class GrblLink:
                 return self._build_checkpoint_from_snap_locked(self._pause_snap)
             idx = min(self._job_acked, self._job_lines)
             full = self._job_full_lines or self._job_lines_cache
-            global_idx = self._job_base_offset + idx
+            global_idx = self._map_job_index_to_global(idx)
             total = self._job_orig_total or len(full)
             if not full or global_idx >= total:
                 return None
@@ -1459,6 +1621,7 @@ class GrblLink:
         """
         if self._serial is None:
             return
+        blocked_removed: list[tuple[int, str, str]] = []
         with self._lock:
             if not self._paused:
                 # 外部保持（Hold/Door）：软件没主动暂停过，仍允许发 ~ 恢复运行
@@ -1564,6 +1727,11 @@ class GrblLink:
                         (_INJ_RESUME_MODAL, f"F{feed_fmt}")
                     )
 
+            resume_items, rem_resume = self._filter_tagged_pure(
+                resume_items, eff_cfg or raw_cfg
+            )
+            if rem_resume:
+                blocked_removed.extend(rem_resume)
             if resume_items:
                 self._injected.extend(resume_items)
                 self._resume_pending_snap = snap
@@ -1581,27 +1749,42 @@ class GrblLink:
             self._motion_since_status = 0
             self._paused = False
 
+        if blocked_removed:
+            self._emit_forbidden_blocked(blocked_removed)
         self.realtime(grbl.CMD_RESUME)
         self._set_state(State.RUNNING)
         self._pump()
 
-    def resume_from_checkpoint(self, cp: JobCheckpoint, pen_cfg=None) -> None:
-        """从已保存的断点快照恢复作业（即使经历过中止、断电重连或重启软件）。"""
+    def resume_from_checkpoint(self, cp: JobCheckpoint, pen_cfg=None) -> int:
+        """从已保存的断点快照恢复作业（即使经历过中止、断电重连或重启软件）。
+
+        返回实际入队的剩余有效指令行数；无剩余指令或全部被禁用规则拦截时返回 ``0``。
+        """
         if self._serial is None:
             raise ConnectionError(tr("未连接"))
         if not cp.has_remaining:
-            return
+            return 0
         full = list(cp.lines)
         start_idx = int(cp.next_index)
-        rem = full[start_idx:]
-        if not rem:
-            return
-        # 断点续写同样遵守当前机器级禁用指令黑名单（不改动历史行以保证模态重放精确）
-        forbidden_spec = str(getattr(pen_cfg, "forbidden_commands", "") or "").strip() if pen_cfg is not None else ""
+        raw_rem = full[start_idx:]
+        if not raw_rem:
+            return 0
+        # 断点续写同样遵守当前机器级禁用指令黑名单，并保留过滤后行到原始 full 的精确索引映射
+        forbidden_spec = self._effective_forbidden_spec(pen_cfg)
         if forbidden_spec:
-            rem, _removed = filter_forbidden_lines(rem, forbidden_spec)
+            rem, removed = filter_forbidden_lines(raw_rem, forbidden_spec)
+            if removed:
+                self._emit_forbidden_blocked(removed)
             if not rem:
-                return
+                self._emit("line", tr("断点剩余指令已全部被禁用规则拦截，无需续写"))
+                return 0
+            removed_rel = {idx1 - 1 for idx1, _, _ in removed}
+            line_map: Optional[list[int]] = [
+                start_idx + i for i in range(len(raw_rem)) if i not in removed_rel
+            ]
+        else:
+            rem = list(raw_rem)
+            line_map = None
 
         raw_cfg = pen_cfg
         eff_cfg = self._effective_pen_cfg(raw_cfg, cp.pen_hint)
@@ -1663,8 +1846,10 @@ class GrblLink:
         elif need_feed:
             prologue.append((_INJ_RESUME_MODAL, f"F{feed_str}"))
 
+        prologue = self._filter_tagged_lines(prologue, eff_cfg or raw_cfg)
         self._job_lines_cache = rem
         self._job_full_lines = full
+        self._job_line_map = line_map
         self._job_base_offset = start_idx
         self._job_orig_total = cp.total_lines or len(full)
         self._job_source_name = cp.source_name
@@ -1700,6 +1885,7 @@ class GrblLink:
         self._emit("line", f"从断点续写：第 {start_idx}/{self._job_orig_total} 行")
         self._set_state(State.RUNNING)
         self._pump()
+        return len(rem)
 
     def abort(self, pen_cfg=None, return_start: bool = False,
               feed: float = 3000.0) -> None:
@@ -1733,14 +1919,17 @@ class GrblLink:
         self.realtime(grbl.CMD_SOFT_RESET)
         self._set_state(State.IDLE)
         if eff_cfg is not None:
-            for ln in eff_cfg.pen_up_lines():
+            for ln in self._filter_lines_for_send(eff_cfg.pen_up_lines(), eff_cfg):
                 self.send_line(ln)
         if return_start:
             # 软复位已从 EEPROM 还原 G54/G92，回起点（绝对坐标）前须再清一次
-            for ln in self.zero_offset_lines():
-                self.send_line(ln)
             hx, hy = self._job_home or (0.0, 0.0)
-            self.send_line(grbl.return_to_start_command(feed, hx, hy))
+            cmds = self._filter_lines_for_send(
+                [*self.zero_offset_lines(), grbl.return_to_start_command(feed, hx, hy)],
+                eff_cfg or pen_cfg,
+            )
+            for ln in cmds:
+                self.send_line(ln)
         self._job_home = None
         if cp is not None:
             self._emit("checkpoint", cp.source_name, checkpoint=cp)
@@ -1753,16 +1942,20 @@ class GrblLink:
         对应「完成后自动回零」「完成后自动休眠」开关。
         """
         if pen_cfg is not None:
-            for ln in pen_cfg.pen_up_lines():
+            for ln in self._filter_lines_for_send(pen_cfg.pen_up_lines(), pen_cfg):
                 self.send_line(ln)
         if return_start:
-            for ln in self.zero_offset_lines():
-                self.send_line(ln)
             hx, hy = self._job_home or (0.0, 0.0)
-            self.send_line(grbl.return_to_start_command(feed, hx, hy))
+            cmds = self._filter_lines_for_send(
+                [*self.zero_offset_lines(), grbl.return_to_start_command(feed, hx, hy)],
+                pen_cfg,
+            )
+            for ln in cmds:
+                self.send_line(ln)
         if sleep_after:
             # 给回起点动作留出执行时间后再休眠
-            self.send_line(grbl.sleep_command())
+            for ln in self._filter_lines_for_send([grbl.sleep_command()], pen_cfg):
+                self.send_line(ln)
         self._job_home = None
         self._emit("job_done", "")
 
@@ -1781,19 +1974,25 @@ class GrblLink:
             if self._paused and self._pause_snap is not None:
                 self._pause_snap.moved_while_paused = True
 
-    def _send_or_queue_manual(self, lines: list[str]) -> None:
+    def _send_or_queue_manual(
+        self, lines: list[str], pen_cfg=None
+    ) -> list[str]:
         """发送手动操作指令；若暂停排空尚未结束则排入注入队列，禁止插队到抬笔之前。"""
+        filtered = self._filter_lines_for_send(lines, pen_cfg)
+        if not filtered:
+            return []
         need_pump = False
         with self._lock:
             if self._paused and (self._injected or self._pending):
-                for ln in lines:
+                for ln in filtered:
                     self._injected.append((_INJ_MANUAL, ln))
                 need_pump = True
         if need_pump:
             self._pump()
-            return
-        for ln in lines:
+            return filtered
+        for ln in filtered:
             self.send_line(ln)
+        return filtered
 
     def jog(self, dx: float = 0.0, dy: float = 0.0, feed: float = 1000.0) -> None:
         # 版本感知：grbl <1.1 不支持 $J=
@@ -1813,17 +2012,15 @@ class GrblLink:
         self._send_or_queue_manual(cmds)
 
     def pen_down(self, pen_cfg, to_z: Optional[float] = None) -> list[str]:
-        """执行单次落笔测试（排空期自动保序），返回发出的指令行。"""
+        """执行单次落笔测试（排空期自动保序），返回实际发出的指令行。"""
         self._mark_moved_while_paused()
         lines = list(pen_cfg.pen_test_down_lines(to_z=to_z))
-        self._send_or_queue_manual(lines)
-        return lines
+        return self._send_or_queue_manual(lines, pen_cfg=pen_cfg)
 
     def pen_up(self, pen_cfg) -> list[str]:
-        """执行单次抬笔（排空期自动保序），返回发出的指令行。"""
+        """执行单次抬笔（排空期自动保序），返回实际发出的指令行。"""
         lines = list(pen_cfg.pen_test_up_lines())
-        self._send_or_queue_manual(lines)
-        return lines
+        return self._send_or_queue_manual(lines, pen_cfg=pen_cfg)
 
     def home(self) -> None:
         self._mark_moved_while_paused()
@@ -1910,7 +2107,7 @@ class GrblLink:
     def progress(self) -> tuple[int, int]:
         with self._lock:
             total = self._job_orig_total or self._job_lines
-            return (self._job_base_offset + self._job_acked, total)
+            return (self._map_job_index_to_global(self._job_acked), total)
 
     def in_flight_bytes(self) -> int:
         with self._lock:

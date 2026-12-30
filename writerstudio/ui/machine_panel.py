@@ -48,6 +48,7 @@ from ..machine.config import (
     PEN_Z,
     PEN_MODES,
     GCodeConfig,
+    page_to_machine,
 )
 from ..machine.gcode_gen import format_duration
 from ..machine.serial_link import GrblLink, LinkEvent, State, list_ports
@@ -58,6 +59,31 @@ from .style import (FIELD_HEIGHT, MarqueeLabel, block_signals, set_role,
                     spin, unify_inputs)
 
 _BAUD_RATES = [115200, 250000, 57600, 38400, 19200, 9600]
+
+
+def jog_axis_delta(
+    screen_dx: float,
+    screen_dy: float,
+    *,
+    swap_xy: bool = False,
+    invert_x: bool = False,
+    invert_y: bool = False,
+) -> tuple[float, float]:
+    """把画布视觉方向增量（右=+X，上=+Y）按当前轴设置换算为机器坐标增量。
+
+    复用 ``page_to_machine`` 线性部分（原点差分），保证手动点动方向与画布
+    机械原点 X/Y 轴箭头以及实际 G-code 书写方向完全一致。
+    """
+    x0, y0 = page_to_machine((0.0, 0.0), 0.0, swap_xy, invert_x, invert_y)
+    x1, y1 = page_to_machine((screen_dx, screen_dy), 0.0, swap_xy, invert_x, invert_y)
+    return (x1 - x0, y1 - y0)
+
+
+def _format_axis_tag(mdx: float, mdy: float) -> str:
+    """把单位机器方向增量格式化为简短轴标签（如 ``X+`` / ``Y−``）。"""
+    if abs(mdx) >= abs(mdy):
+        return "X+" if mdx >= 0 else "X−"
+    return "Y+" if mdy >= 0 else "Y−"
 
 
 class _AdaptiveStackedWidget(QStackedWidget):
@@ -346,19 +372,21 @@ class MachinePanel(QWidget):
         pad = QGridLayout()
         pad.setContentsMargins(0, 0, 0, 0)
         self._jog_buttons: list[QPushButton] = []
+        self._jog_entries: list[tuple[QPushButton, str, str, float, float]] = []
 
-        def mk(label, dx, dy):
-            b = QPushButton(label)
+        def mk(arrow: str, dir_name: str, sdx: float, sdy: float) -> QPushButton:
+            b = QPushButton(arrow)
             b.setSizePolicy(QSizePolicy.Policy.Expanding,
                             QSizePolicy.Policy.Fixed)
-            b.clicked.connect(lambda: self._jog(dx, dy))
+            b.clicked.connect(lambda _checked=False, x=sdx, y=sdy: self._jog_screen(x, y))
             self._jog_buttons.append(b)
+            self._jog_entries.append((b, arrow, dir_name, sdx, sdy))
             return b
 
-        pad.addWidget(mk("Y+", 0, 1), 0, 1)
-        pad.addWidget(mk("X−", -1, 0), 1, 0)
-        pad.addWidget(mk("X+", 1, 0), 1, 2)
-        pad.addWidget(mk("Y−", 0, -1), 2, 1)
+        pad.addWidget(mk("↑", tr("上方"), 0.0, 1.0), 0, 1)
+        pad.addWidget(mk("←", tr("左侧"), -1.0, 0.0), 1, 0)
+        pad.addWidget(mk("→", tr("右侧"), 1.0, 0.0), 1, 2)
+        pad.addWidget(mk("↓", tr("下方"), 0.0, -1.0), 2, 1)
         for c in range(3):
             pad.setColumnStretch(c, 1)
         jog_pad = QWidget(jog)
@@ -577,6 +605,7 @@ class MachinePanel(QWidget):
         self.forbidden_cmds_edit.setToolTip(
             tr("导出与发送 G-code 时自动剔除命中的指令行（不含注释和参数数字）。\n"
                "适合厂商明确禁止输出 M5 / M3 / G28 等指令的机型。"))
+        self.forbidden_cmds_edit.textChanged.connect(self._sync_forbidden_commands)
         pf.addRow(tr("禁用指令"), self.forbidden_cmds_edit)
 
         # ---- 坐标轴（对调/反转：适配机器原点朝向与导轨方向不同的机型）----
@@ -736,6 +765,7 @@ class MachinePanel(QWidget):
         self._on_pen_mode()
         self._update_marker_button()
         self._update_start_summary()
+        self._update_jog_buttons()
         self._normalize_field_sizes()
         # 窄停靠区（英文文案 / 不同平台字体更宽）里让表单行整体换行，
         # 而不是把内容撑出横向滚动条；300px 正常宽度下不会触发换行。
@@ -825,7 +855,7 @@ class MachinePanel(QWidget):
             (self.send_btn, (self.send_btn.text(),)),
             (self.pause_btn, (tr("暂停"), tr("继续"))),
             (self.abort_btn, (self.abort_btn.text(),)),
-            *((b, (b.text(),)) for b in self._jog_buttons),
+            *((b, ("↑ X+", "↑ X−", "← Y−", "→ Y+")) for b in self._jog_buttons),
         ]
         for btn, labels in compact:
             vertical = (QSizePolicy.Policy.Expanding
@@ -1082,6 +1112,8 @@ class MachinePanel(QWidget):
                     self.link.sleep_now()
                 except Exception:
                     pass
+        elif e.kind == "blocked":
+            self.set_progress(e.text)
         elif e.kind == "line" and "作业" in e.text:
             self.set_progress(e.text)
 
@@ -1147,9 +1179,14 @@ class MachinePanel(QWidget):
         self.ensure_pen_up_if_dwelling()
         self.cancel_pen_test()
         try:
-            self.link.resume_from_checkpoint(cp, pen_cfg=self.current_config())
+            queued = self.link.resume_from_checkpoint(cp, pen_cfg=self.current_config())
         except Exception as exc:
             self.set_progress(trf('命令失败：{v0}', v0=exc))
+            return False
+        if not queued:
+            self._clear_saved_checkpoint()
+            self.set_progress(
+                tr("断点无剩余可执行指令（可能已被禁用规则拦截），已清除断点"))
             return False
         self._checkpoint_bar.setVisible(False)
         acked, total = self.link.progress()
@@ -1190,6 +1227,30 @@ class MachinePanel(QWidget):
         step = self.jog_step.value()
         feed = float(self.jog_feed.value())
         self._guarded(self.link.jog, dx * step, dy * step, feed)
+
+    def _jog_screen(self, sdx: float, sdy: float) -> None:
+        """按画布视觉方向（右=+X、上=+Y）结合当前轴设置换算为机器点动。"""
+        mdx, mdy = jog_axis_delta(
+            sdx,
+            sdy,
+            swap_xy=self.swap_xy_check.isChecked(),
+            invert_x=self.invert_x_check.isChecked(),
+            invert_y=self.invert_y_check.isChecked(),
+        )
+        self._jog(mdx, mdy)
+
+    def _update_jog_buttons(self) -> None:
+        """按当前 X/Y 对调与反转设置更新四个手动移动按键的轴标签与提示。"""
+        if not hasattr(self, "_jog_entries"):
+            return
+        swap = self.swap_xy_check.isChecked()
+        ix = self.invert_x_check.isChecked()
+        iy = self.invert_y_check.isChecked()
+        for btn, arrow, dir_name, sdx, sdy in self._jog_entries:
+            mdx, mdy = jog_axis_delta(sdx, sdy, swap_xy=swap, invert_x=ix, invert_y=iy)
+            tag = _format_axis_tag(mdx, mdy)
+            btn.setText(f"{arrow} {tag}")
+            btn.setToolTip(trf("向画布{v0}移动（发送 {v1}）", v0=dir_name, v1=tag))
 
     # --------------------------------------------------------------- 抬落笔
     def _on_pen_mode(self) -> None:
@@ -1297,6 +1358,12 @@ class MachinePanel(QWidget):
         except Exception as exc:
             self.set_progress(trf('命令失败：{v0}', v0=exc))
             return []
+        if not cmds:
+            if not cfg.pen_test_down_lines(to_z=to_z):
+                self.set_progress(tr("未配置落笔指令，未发送"))
+            else:
+                self.set_progress(tr("落笔指令已被禁用规则拦截，未发送"))
+            return []
         if hold_ms is None:
             if cfg.pen_mode == PEN_LASER:
                 ms = min(int(self.PEN_TEST_HOLD_MS), int(self.PEN_LASER_SAFETY_MS))
@@ -1330,6 +1397,12 @@ class MachinePanel(QWidget):
         except Exception as exc:
             self.set_progress(trf('命令失败：{v0}', v0=exc))
             return []
+        if not cmds:
+            if not cfg.pen_test_up_lines():
+                self.set_progress(tr("未配置抬笔指令，未发送"))
+            else:
+                self.set_progress(tr("抬笔指令已被禁用规则拦截，未发送"))
+            return []
         self.set_progress(tr("已发送抬笔指令"))
         return cmds
 
@@ -1348,8 +1421,12 @@ class MachinePanel(QWidget):
             if st_name in ("hold", "door"):
                 return
         try:
-            self.link.pen_up(cfg or self.current_config())
-            self.set_progress(tr("停留超时，已自动抬笔"))
+            cmds = self.link.pen_up(cfg or self.current_config())
+            if cmds:
+                self.set_progress(tr("停留超时，已自动抬笔"))
+            else:
+                self.set_progress(
+                    tr("停留超时，但抬笔指令未配置或被禁用规则拦截，请手动确认笔位"))
         except Exception as exc:
             self.set_progress(trf('命令失败：{v0}', v0=exc))
 
@@ -1393,6 +1470,7 @@ class MachinePanel(QWidget):
         self.config.swap_xy = self.swap_xy_check.isChecked()
         self.config.invert_x = self.invert_x_check.isChecked()
         self.config.invert_y = self.invert_y_check.isChecked()
+        self._update_jog_buttons()
         self.axisOptionsChanged.emit()
 
     # --------------------------------------------------------------- 起点
@@ -1587,6 +1665,7 @@ class MachinePanel(QWidget):
             self.custom_start_edit.setText(c.custom_start_gcode)
             self.custom_end_edit.setText(c.custom_end_gcode)
             self.forbidden_cmds_edit.setText(str(getattr(c, "forbidden_commands", "") or ""))
+            self._sync_forbidden_commands(self.forbidden_cmds_edit.text())
             self.return_start_check.setChecked(c.return_to_start)
             self.simplify_spin.setValue(float(getattr(c, "simplify_mm", 0.0) or 0.0))
             self.stroke_taper.setValue(float(getattr(c, "stroke_taper_mm", 0.0) or 0.0))
@@ -1604,9 +1683,10 @@ class MachinePanel(QWidget):
                                  (self.invert_x_check, c.invert_x),
                                  (self.invert_y_check, c.invert_y)):
                     chk.setChecked(bool(val))
-            # 刷新起点按钮、状态和坐标输入框。
+            # 刷新起点按钮、状态、坐标输入框与手动移动按键方向标签。
             self._update_marker_button()
             self._update_start_summary()
+            self._update_jog_buttons()
         finally:
             self._applying_config = False
             self._last_pen_mode = c.pen_mode
@@ -1662,6 +1742,12 @@ class MachinePanel(QWidget):
 
     def machine_pos(self) -> Optional[tuple[float, float, float]]:
         return self._machine_pos
+
+    def _sync_forbidden_commands(self, text: str = "") -> None:
+        """将界面禁用指令黑名单实时同步到串口链接守门层。"""
+        fn = getattr(self.link, "set_forbidden_commands", None)
+        if callable(fn):
+            fn(str(text or "").strip())
 
     def set_progress(self, text: str) -> None:
         self.progress_label.setText(text)

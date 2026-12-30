@@ -176,6 +176,51 @@ def _reference_pixmap_size(w: int, h: int) -> tuple[int, int]:
     return max(1, int(w * k)), max(1, int(h * k))
 
 
+def text_frame_rect(obj: DocumentObject) -> Optional[QRectF]:
+    """计算文本对象的文本框本地矩形（mm）；无框宽/框高/接力链或非文本返回 None。"""
+    if obj.source.kind != SOURCE_KIND_TEXT:
+        return None
+    f = text_layout_box(obj)
+    if f is None:
+        return None
+    x0, y_top, x1, y_bottom = f
+    spec = TextSpec.from_data(obj.source.data)
+    fw = spec.frame_width
+    fh = float(getattr(spec, "frame_height", 0.0) or 0.0)
+    fid = str(getattr(spec, "flow_id", "") or "").strip()
+    if fw > 0 or fh > 0 or fid:
+        if fw > 0:
+            return QRectF(0.0, y_bottom, fw, y_top - y_bottom)
+        return QRectF(x0, y_bottom, max(x1 - x0, 5.0), y_top - y_bottom)
+    return None
+
+
+def object_world_top_left(
+    obj: DocumentObject,
+    transform: Optional[AffineTransform] = None,
+) -> Optional[tuple[float, float]]:
+    """统一计算对象视觉左上角页面坐标 ``(min_x, max_y)``。
+
+    文本对象设置框宽/框高/接力链时与画布拖动辅助垂线保持同一口径（墨迹与文本框并集），
+    普通对象与未设框宽文本直接退化为纯墨迹包围盒左上角。
+    """
+    lb = obj.local_bbox()
+    box = QRectF(lb.x0, lb.y0, lb.width, lb.height) if not lb.is_empty else QRectF()
+    fr = text_frame_rect(obj)
+    if fr is not None:
+        box = fr if box.isEmpty() else box.united(fr)
+    if box.isEmpty():
+        return None
+    xf = transform if transform is not None else obj.transform
+    corners = (
+        xf.apply((box.left(), box.top())),
+        xf.apply((box.right(), box.top())),
+        xf.apply((box.left(), box.bottom())),
+        xf.apply((box.right(), box.bottom())),
+    )
+    return (float(min(c[0] for c in corners)), float(max(c[1] for c in corners)))
+
+
 def _snap_coord(targets, value: float, tol: float) -> Optional[float]:
     """在 ``tol`` 内取离 ``value`` 最近的吸附目标；没有则返回 None。"""
     best: Optional[float] = None
@@ -905,12 +950,20 @@ class TransformGraphicsItem(QGraphicsObject):
             trf('{v0}{v1}', v0=tr(verb), v1=tr(self.ACTION_NOUN)))
 
     # ------------------------------------------------------------- 选择反馈
+    def focusOutEvent(self, event) -> None:  # noqa: N802
+        if getattr(self, "_drag_kind", None) is not None:
+            self._notify_drag_guide(None)
+        super().focusOutEvent(event)
+
     def itemChange(self, change, value):
         if change == QGraphicsItem.ItemSelectedHasChanged:
             self.update()
             sc = self.scene()
             if sc is not None:
                 self.controller.notify_selection()
+        elif change == QGraphicsItem.ItemSceneChange and value is None:
+            if getattr(self, "_drag_kind", None) is not None:
+                self._notify_drag_guide(None)
         return super().itemChange(change, value)
 
 
@@ -1592,21 +1645,7 @@ class ObjectGraphicsItem(TransformGraphicsItem):
         设了 ``frame_width``（自动换行宽）时框右缘就是换行边界；
         否则框贴当前排版宽度，供拖动「从无到有」设定宽度。
         """
-        if not self._is_text:
-            return None
-        f = self._layout_box()
-        if f is None:
-            return None
-        x0, y_top, x1, y_bottom = f
-        spec = self._spec()
-        fw = spec.frame_width
-        fh = float(getattr(spec, "frame_height", 0.0) or 0.0)
-        fid = str(getattr(spec, "flow_id", "") or "").strip()
-        if fw > 0 or fh > 0 or fid:
-            if fw > 0:
-                return QRectF(0.0, y_bottom, fw, y_top - y_bottom)
-            return QRectF(x0, y_bottom, max(x1 - x0, 5.0), y_top - y_bottom)
-        return None
+        return text_frame_rect(self.model)
 
     def _frame_rect_or_extent(self) -> QRectF:
         """带宽度的框；未设宽度时框到排版墨迹宽度（仍可拖动手柄）。"""
@@ -2082,10 +2121,18 @@ class ReferenceGraphicsItem(TransformGraphicsItem):
         painter.setBrush(Qt.NoBrush)
         painter.drawRect(box)
         if self._pix is None:
+            # item 本地坐标为 Y 向上，直接 drawText 会导致占位文字上下垂直镜像；
+            # 与 _paint_pix_direct 走同一套本地 Y 轴翻转，确保文字顶部落在视觉上方。
+            painter.save()
+            painter.translate(box.left(), box.top() + box.height())
+            painter.scale(1.0, -1.0)
             painter.setPen(QPen(COLOR_REF_BORDER))
-            painter.drawText(box.adjusted(2, 2, -2, -2),
-                             Qt.AlignCenter | Qt.TextWordWrap,
-                             trf('参考图无法显示\n{v0}', v0=self.model.path or '(无路径)'))
+            painter.drawText(
+                QRectF(0.0, 0.0, box.width(), box.height()).adjusted(2, 2, -2, -2),
+                Qt.AlignCenter | Qt.TextWordWrap,
+                trf('参考图无法显示\n{v0}', v0=self.model.path or '(无路径)'),
+            )
+            painter.restore()
 
     def _paint_pix_direct(self, painter: QPainter, box: QRectF) -> None:
         # item 本地坐标为 Y 向上，而位图是 Y 向下；直接 drawPixmap 会把图

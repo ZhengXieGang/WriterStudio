@@ -21,6 +21,10 @@ dependencies = [
     "matplotlib>=3.7",
     "markdown-it-py>=3.0",
     "svgelements>=1.9",
+    # TTF/OTF 单线笔压转换依赖；必须用 headless 变体避免与 PySide6 Qt 插件冲突
+    "Pillow>=10.0",
+    "scipy>=1.11",
+    "opencv-contrib-python-headless>=4.8",
 ]
 
 [project.optional-dependencies]

@@ -85,6 +85,10 @@ class _DocCommand(QUndoCommand):
     def _notify(self) -> None:
         self._ctrl.notify()
 
+    def can_merge_with(self, other: QUndoCommand) -> bool:
+        """只读判断是否可与后续命令合并（供撤销日志预判与 ``mergeWith`` 复用）。"""
+        return False
+
 
 class TransformCommand(_DocCommand):
     """对象的变换（移动/缩放/旋转/组合）。
@@ -107,12 +111,15 @@ class TransformCommand(_DocCommand):
     def id(self) -> int:
         return self._CMD_ID if self._merge_key else -1
 
-    def mergeWith(self, other: QUndoCommand) -> bool:  # noqa: N802
+    def can_merge_with(self, other: QUndoCommand) -> bool:
         if not isinstance(other, TransformCommand):
             return False
         if not self._merge_key or other._merge_key != self._merge_key:
             return False
-        if other._obj is not self._obj:
+        return other._obj is self._obj
+
+    def mergeWith(self, other: QUndoCommand) -> bool:  # noqa: N802
+        if not self.can_merge_with(other):
             return False
         # 保留最初的 _old，合并为最新的 _new
         self._new = other._new
@@ -206,13 +213,16 @@ class ObjectStateCommand(_DocCommand):
     def id(self) -> int:
         return self._CMD_ID if self._merge_key else -1
 
-    def mergeWith(self, other: QUndoCommand) -> bool:  # noqa: N802
+    def can_merge_with(self, other: QUndoCommand) -> bool:
         if not isinstance(other, ObjectStateCommand):
             return False
         if self._merge_key is None or other._merge_key != self._merge_key:
             return False
-        if [id(o) for o, _, _ in self._entries] != \
-                [id(o) for o, _, _ in other._entries]:
+        return ([id(o) for o, _, _ in self._entries]
+                == [id(o) for o, _, _ in other._entries])
+
+    def mergeWith(self, other: QUndoCommand) -> bool:  # noqa: N802
+        if not self.can_merge_with(other):
             return False
         # 保留最初的 old，采用最新的 new
         self._entries = [(o, old, new2) for (o, old, _), (_, _, new2)
@@ -512,22 +522,13 @@ def _will_merge(top, cmd) -> bool:
     """预判 ``cmd`` 入栈时会不会与栈顶命令合并（QUndoStack 的合并规则）。
 
     Qt 只在 ``cmd.id() != -1 且与栈顶 id 相同 且 mergeWith 返回真`` 时合并；
-    本工程的合并只发生在 :class:`ObjectStateCommand`（同 merge_key、同对象），
-    因此这里的判定与 :meth:`ObjectStateCommand.mergeWith` 逐条对应。合并进
-    栈顶意味着这一条**不需要**记录执行前快照（合并后栈顶原来的快照就是正确
-    的那一份），滑杆拖动这类连续合并的操作用它省掉整份文档的快照开销。
-    万一预判偏保守（判成要合并、实际没合并），后果只是这一步并进上一档，
-    历史仍是真实状态序列，不会损坏。
+    此处直接分派到命令类自身的只读协议 ``can_merge_with``，与 ``mergeWith``
+    共享唯一真相源，避免新增可合并命令时日志预判与栈行为失步。
     """
     if top is None or cmd.id() == -1 or cmd.id() != top.id():
         return False
-    if not isinstance(top, ObjectStateCommand) or \
-            not isinstance(cmd, ObjectStateCommand):
-        return False
-    if top._merge_key != cmd._merge_key:
-        return False
-    return ([id(o) for o, _, _ in top._entries]
-            == [id(o) for o, _, _ in cmd._entries])
+    can_merge = getattr(top, "can_merge_with", None)
+    return bool(can_merge(cmd)) if callable(can_merge) else False
 
 
 class JournalingUndoStack(QUndoStack):

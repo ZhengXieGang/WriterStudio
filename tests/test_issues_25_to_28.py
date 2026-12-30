@@ -368,6 +368,7 @@ def test_send_raw_gcode_and_mcp_forbidden_commands(qapp, tmp_path: Path):
 
             def load_job(self, lines, **_kw):
                 loaded["lines"] = list(lines)
+                return len(loaded["lines"])
 
         orig_link = win.machine_panel.link
         win.machine_panel.link = _FakeLink()
@@ -517,3 +518,369 @@ def test_blast_radius_fixes_system_cmd_project_merge_checkpoint_and_canvas(qapp,
         assert not any(ln.strip() in ("M5", "G28") for ln in fake.out_lines)
     finally:
         link.disconnect()
+
+
+def test_root_cause_fixes_deps_spec_serial_undo_ttf_and_guides(qapp, tmp_path: Path):
+    """根因修复回归：打包依赖隔离、串口全链路禁令与断点映射、撤销合并协议、TTF 线程隔离、坐标同源。"""
+    import threading
+    import tomllib
+
+    from PySide6.QtCore import QEvent
+    from PySide6.QtGui import QFocusEvent
+
+    from writerstudio.core.document import Document
+    from writerstudio.core.geometry import AffineTransform
+    from writerstudio.fonts import ttf_stroke
+    from writerstudio.fonts.model import FontFamily, Glyph
+    from writerstudio.machine.checkpoint import JobCheckpoint
+    from writerstudio.machine.serial_link import FakeSerial, GrblLink
+    from writerstudio.ui.canvas import CanvasView
+    from writerstudio.ui.controller import (
+        JOURNAL_LIMIT,
+        DocumentController,
+        TransformCommand,
+        _will_merge,
+    )
+    from writerstudio.ui.items import ObjectGraphicsItem
+
+    # 1) pyproject.toml 声明 TTF 单线依赖（headless 变体），且 writerstudio.spec 主包/桥隔离正确
+    root = Path(__file__).resolve().parent.parent
+    with (root / "pyproject.toml").open("rb") as fp:
+        pyp = tomllib.load(fp)
+    deps_lower = " ".join(pyp["project"]["dependencies"]).lower()
+    assert "opencv-contrib-python-headless" in deps_lower
+    assert "scipy" in deps_lower
+    assert "pillow" in deps_lower
+    spec_text = (root / "writerstudio.spec").read_text(encoding="utf-8")
+    for mod in (
+        '"cv2"',
+        '"cv2.ximgproc"',
+        '"scipy.ndimage"',
+        '"scipy.ndimage._nd_image"',
+        '"scipy._cyutility"',
+        '"PIL._imagingft"',
+    ):
+        assert mod in spec_text, f"writerstudio.spec 缺少 hiddenimport {mod}"
+    assert '"cv2", "scipy", "PIL"' in spec_text
+
+    # 2) PEN_CUSTOM 留空不回退 M5/M3；断点续写精确映射过滤后行号；串口全链路拦截禁用指令
+    cfg_empty_custom = GCodeConfig(
+        page_size=(210.0, 297.0),
+        pen_mode=PEN_CUSTOM,
+        pen_up_command="",
+        pen_down_command="",
+    )
+    assert cfg_empty_custom.pen_up_lines() == []
+    assert cfg_empty_custom.pen_down_lines() == []
+
+    full_lines = [
+        "G90", "G21", "G0 Z5.0",
+        "M5",               # idx 3 - 禁用
+        "G0 X10 Y10",       # idx 4
+        "G1 Z0.0 F300",     # idx 5
+        "G1 X20 Y10 F1200", # idx 6
+        "M5",               # idx 7 - 禁用
+        "G0 Z5.0",          # idx 8
+        "G0 X30 Y10",       # idx 9
+        "G1 Z0.0 F300",     # idx 10
+    ]
+    cp1 = JobCheckpoint(
+        source_name="t.nc",
+        lines=full_lines,
+        next_index=3,
+        total_lines=len(full_lines),
+        xy=(0.0, 0.0),
+        z=5.0,
+        pen_down=False,
+    )
+    fake = FakeSerial()
+    link = GrblLink()
+    link._serial = fake
+    link._pump = lambda: None
+    cfg_forbid = GCodeConfig(
+        page_size=(210.0, 297.0),
+        pen_mode=PEN_CUSTOM,
+        pen_up_command="",
+        pen_down_command="G1 Z0",
+        forbidden_commands="M5, $SLP, $H",
+    )
+    link.set_forbidden_commands(cfg_forbid.forbidden_commands)
+    link.resume_from_checkpoint(cp1, cfg_forbid)
+    assert not any("M5" in cmd.upper() for _, cmd in link._injected)
+    link._job_acked = 5  # 过滤后前 5 条正文是 full[4,5,6,8,9]，下一条必须是 full[10]
+    cp2 = link.build_checkpoint()
+    assert cp2 is not None
+    assert cp2.next_index == 10
+    assert cp2.xy == (30.0, 10.0)
+    assert link.progress() == (10, len(full_lines))
+
+    # 全控制路径拦截禁用指令
+    fake.out_lines.clear()
+    link.send_line("M5")
+    link.home()
+    link.pen_up(GCodeConfig(pen_mode=PEN_LASER))
+    link.abort(pen_cfg=GCodeConfig(pen_mode=PEN_LASER), return_start=False)
+    link.finish(pen_cfg=GCodeConfig(pen_mode=PEN_LASER), return_start=False, sleep_after=True)
+    for sent in fake.out_lines:
+        norm_up = sent.strip().upper()
+        assert norm_up not in ("M5", "$SLP", "$H"), f"绕过黑名单发出禁令: {sent!r}"
+
+    # MachinePanel 禁用指令变更同步至 link
+    win = _make_window(qapp)
+    try:
+        win.machine_panel.forbidden_cmds_edit.setText("M5, $h")
+        assert win.machine_panel.link._forbidden_spec == "M5, $H"
+
+        # 3) _will_merge 通过协议识别 TransformCommand：满栈不丢日志，未满栈不重复拍快照
+        doc = Document()
+        ctrl = DocumentController(doc)
+        obj = DocumentObject(
+            name="t1",
+            local_strokes=[Stroke(points=[(0.0, 0.0), (10.0, 0.0)])],
+            source=SourceSpec(kind="text", data={"text": "A"}),
+        )
+        doc.add(obj)
+        for i in range(JOURNAL_LIMIT - 1):
+            ctrl.undo_stack.push(TransformCommand(ctrl, obj, AffineTransform(e=float(i + 1), f=0.0)))
+        ctrl.undo_stack.push(
+            TransformCommand(ctrl, obj, AffineTransform(e=60.0, f=0.0), merge_key=f"text-pos:{obj.id}")
+        )
+        for k in range(1, 16):
+            nxt = TransformCommand(
+                ctrl, obj, AffineTransform(e=60.0 + k, f=0.0), merge_key=f"text-pos:{obj.id}"
+            )
+            assert _will_merge(ctrl.undo_stack.command(ctrl.undo_stack.index() - 1), nxt)
+            ctrl.undo_stack.push(nxt)
+        assert len(ctrl.undo_stack._journal) == JOURNAL_LIMIT
+        assert ctrl.undo_stack._dropped == 0
+
+        calls = [0]
+        orig_snap = ctrl.undo_stack._snapshot_fn
+        ctrl.undo_stack._snapshot_fn = lambda pool: (calls.__setitem__(0, calls[0] + 1) or orig_snap(pool))
+        ctrl.undo_stack.clear()
+        ctrl.undo_stack.push(
+            TransformCommand(ctrl, obj, AffineTransform(e=1.0, f=0.0), merge_key=f"text-pos:{obj.id}")
+        )
+        for k in range(2, 22):
+            ctrl.undo_stack.push(
+                TransformCommand(ctrl, obj, AffineTransform(e=float(k), f=0.0), merge_key=f"text-pos:{obj.id}")
+            )
+        assert calls[0] == 1, f"连续合并微调不应重复拍快照: calls={calls[0]}"
+
+        # 4) ttf_stroke 每线程独立 FreeTypeFont；惰性字形映射不触发全量遍历
+        if ttf_stroke.is_available():
+            ttf_candidates = list(Path("/usr/share/fonts").rglob("*.ttf"))
+            if ttf_candidates:
+                sample = str(ttf_candidates[0])
+                f_main = ttf_stroke._load_pil_font(sample, 128)
+                other_box: list = []
+                th = threading.Thread(
+                    target=lambda: other_box.append(ttf_stroke._load_pil_font(sample, 128))
+                )
+                th.start()
+                th.join(timeout=5.0)
+                assert other_box and f_main is not other_box[0]
+
+        class _GuardedLazyGlyphs(dict):
+            is_lazy = True
+
+            def __init__(self):
+                super().__init__()
+                self._hits = 0
+                self._cache = {}
+
+            def __len__(self):
+                return 4
+
+            def __bool__(self):
+                return True
+
+            def __contains__(self, key):
+                return key in ("H", "p", "x", "0")
+
+            def get(self, key, default=None):
+                self._hits += 1
+                if self._hits > 10:
+                    raise AssertionError("惰性字形度量重算触发了过量查询")
+                return Glyph(char=str(key), strokes=[[(0.0, 0.0), (10.0, 20.0)]], advance=12.0)
+
+            def values(self):
+                raise AssertionError("严禁对惰性字形映射调用 values()")
+
+        lazy_fam = FontFamily(name="lazy", kind="truetype", units_per_em=100.0, glyphs=_GuardedLazyGlyphs())
+        assert lazy_fam.ascent > 0 and lazy_fam.default_advance > 0
+
+        # 5) 居中文本框拖动垂线与右侧位置 X/Y 完全同口径，且 sync_scene/失焦清除垂线
+        t_obj = DocumentObject(
+            name="txt",
+            local_strokes=[Stroke(points=[(36.0, 0.0), (44.0, 0.0), (40.0, 8.0), (36.0, 0.0)])],
+            source=SourceSpec(
+                kind="text",
+                data={
+                    "text": "A",
+                    "font_size": 10.0,
+                    "align": "center",
+                    "frame_width": 80.0,
+                    "layout_box": [0.0, 10.0, 80.0, -2.0],
+                },
+            ),
+            transform=AffineTransform.translate(20.0, 30.0),
+        )
+        doc_c = Document()
+        doc_c.add(t_obj)
+        ctrl_c = DocumentController(doc_c)
+        view_c = CanvasView(ctrl_c)
+        item_c = ObjectGraphicsItem(t_obj, ctrl_c)
+        view_c.scene().addItem(item_c)
+        drag_tl = item_c._drag_group_top_left()
+        panel_tl = win._text_object_top_left(t_obj)
+        assert drag_tl is not None
+        assert abs(drag_tl[0] - panel_tl[0]) < 1e-6
+        assert abs(drag_tl[1] - panel_tl[1]) < 1e-6
+
+        view_c.set_drag_guide_point((25.0, 45.0))
+        view_c.sync_scene()
+        assert view_c._drag_guide_pt is None
+
+        view_c.set_drag_guide_point((25.0, 45.0))
+        view_c.focusOutEvent(QFocusEvent(QEvent.Type.FocusOut))
+        assert view_c._drag_guide_pt is None
+    finally:
+        win.close()
+
+
+def test_blast_radius_root_cause_fixes(qapp):
+    """回归覆盖：持锁不发回调、安全抬笔拦截告警、全拦截真实返回值、pen_test 空指令守卫与依赖同步。"""
+    import threading
+    import time
+
+    from writerstudio.machine.checkpoint import JobCheckpoint
+    from writerstudio.machine.config import GCodeConfig, PEN_CUSTOM, PEN_LASER
+    from writerstudio.machine.gcode_gen import GCodeResult
+    from writerstudio.machine.serial_link import FakeSerial, GrblLink, LinkEvent, State
+
+    # 1) pause() / resume() 命中禁用指令时严禁持锁触发 _emit；抬笔全拦回落硬件保持并报 error
+    class _SlowFake(FakeSerial):
+        def __init__(self):
+            super().__init__()
+            self.hold_g1 = False
+
+        def write(self, data: bytes) -> int:
+            if self.hold_g1 and b"G1" in data:
+                self.out_lines.append(data.decode("ascii", "replace").strip())
+                return len(data)
+            return super().write(data)
+
+    link = GrblLink()
+    fake = _SlowFake()
+    link.connect_backend(fake)
+    time.sleep(0.05)
+    fake.hold_g1 = True
+    link.set_forbidden_commands("M5")
+    events: list[tuple[str, str, bool]] = []
+    orig_emit = link._emit
+
+    def _spy_emit(kind: str, text: str = "", **kw):
+        held_box: list[bool] = []
+
+        def _probe():
+            got = link._lock.acquire(blocking=False)
+            if got:
+                link._lock.release()
+            held_box.append(not got)
+
+        th = threading.Thread(target=_probe)
+        th.start()
+        th.join(timeout=2.0)
+        events.append((kind, text, held_box[0]))
+        return orig_emit(kind, text, **kw)
+
+    link._emit = _spy_emit
+    try:
+        laser_cfg = GCodeConfig(pen_mode=PEN_LASER, forbidden_commands="M5")
+        queued = link.load_job_lines(["G21", "G90", "M3 S500", "G1 X10 Y0 F1000", "G1 X20 Y0"])
+        assert queued == 5
+        time.sleep(0.08)
+        link.pause(pen_cfg=laser_cfg, use_hold=True)
+        time.sleep(0.05)
+        blocked_ev = [ev for ev in events if ev[0] == "blocked"]
+        error_ev = [ev for ev in events if ev[0] == "error" and "M5" in ev[1]]
+        assert blocked_ev and all(not ev[2] for ev in blocked_ev), f"持锁触发 blocked 事件: {blocked_ev}"
+        assert error_ev and all(not ev[2] for ev in error_ev), f"缺少抬笔拦截 error 告警或持锁触发: {error_ev}"
+        assert "!" in fake.out_lines or any(ord("!") in b for b in getattr(fake, "raw_bytes", [])) or link._pause_snap.used_hold
+
+        # resume() 同样不持锁触发 _emit
+        events.clear()
+        link.resume(pen_cfg=laser_cfg)
+        blocked_resume = [ev for ev in events if ev[0] == "blocked"]
+        assert all(not ev[2] for ev in blocked_resume)
+
+        # 全被黑名单拦截时 load_job 返回 0，resume_from_checkpoint 返回 0
+        assert link.load_job_lines(["M5", "M05"]) == 0
+        assert link.state is State.IDLE
+        cp_m5 = JobCheckpoint(
+            source_name="only_m5.gcode",
+            lines=["G21", "M5"],
+            next_index=1,
+            total_lines=2,
+            draw_length=10.0,
+        )
+        assert link.resume_from_checkpoint(cp_m5, laser_cfg) == 0
+    finally:
+        link.disconnect()
+
+    # 2) UI 显式消费 blocked 事件；全拦截 _dispatch_job 不扣笔寿命、不显示发送中；断点条清理
+    win = _make_window(qapp)
+    try:
+        mp = win.machine_panel
+        mp._on_event(LinkEvent(kind="blocked", text="已拦截禁用指令：M5（共 1 行）"))
+        assert "M5" in mp.progress_label.text()
+
+        fake2 = FakeSerial()
+        mp.link.connect_backend(fake2)
+        mp.forbidden_cmds_edit.setText("M5")
+        pen_before = getattr(mp, "_pen_draw", 0.0)
+        win._dispatch_job(GCodeResult(lines=["M5"], draw_length=88.8))
+        qapp.processEvents()
+        assert getattr(mp, "_pen_draw", 0.0) == pen_before
+        assert "发送中" not in mp.progress_label.text()
+        assert "未发送" in mp.progress_label.text()
+
+        # 断点剩余仅 M5：resume_saved_checkpoint 返回 False 并清空旧断点
+        mp._saved_checkpoint = JobCheckpoint(
+            source_name="only_m5.gcode",
+            lines=["G21", "M5"],
+            next_index=1,
+            total_lines=2,
+            draw_length=10.0,
+        )
+        mp._refresh_checkpoint_bar()
+        assert mp.resume_saved_checkpoint() is False
+        assert mp._saved_checkpoint is None
+        assert mp._checkpoint_bar.isHidden()
+        assert "已清除断点" in mp.progress_label.text()
+
+        # 3) PEN_CUSTOM 留空及被黑名单拦截时，pen_test() 不进入停留态，pen_up_now() 不谎报已发送
+        mp.forbidden_cmds_edit.setText("")
+        mp.config = GCodeConfig(pen_mode=PEN_CUSTOM, pen_up_command="", pen_down_command="")
+        mp._apply_config_to_ui()
+        assert mp.pen_test() == []
+        assert mp._pen_dwell_active is False
+        assert not mp._pen_test_timer.isActive()
+        assert "未配置落笔指令" in mp.progress_label.text()
+        assert mp.pen_up_now() == []
+        assert "未配置抬笔指令" in mp.progress_label.text()
+
+        mp.config = GCodeConfig(pen_mode=PEN_LASER, forbidden_commands="M5")
+        mp._apply_config_to_ui()
+        assert mp.pen_up_now() == []
+        assert "禁用规则拦截" in mp.progress_label.text()
+        mp.link.disconnect()
+    finally:
+        win.close()
+
+    # 4) requirements.txt 与 pyproject.toml 同步包含 TTF 单线转换依赖
+    req_text = (Path(__file__).resolve().parent.parent / "requirements.txt").read_text(encoding="utf-8")
+    for dep in ("Pillow>=10.0", "scipy>=1.11", "opencv-contrib-python-headless>=4.8"):
+        assert dep in req_text, f"requirements.txt 缺少 {dep}"
+

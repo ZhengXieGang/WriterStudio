@@ -13,6 +13,7 @@ Hershey、gcode 字符库、中文单线字库还是 TrueType。
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import Iterable, Optional
 
@@ -111,6 +112,46 @@ class FontFamily:
 
     # -- 度量 ---------------------------------------------------------------
     def recompute_metrics(self) -> None:
+        # 惰性字形映射（如 TTF/OTF）严禁全量展开 values()，否则会触发数万字骨架化假死
+        if getattr(self.glyphs, "is_lazy", False):
+            need_v = self.ascent <= 0.0 or self.descent >= 0.0
+            need_adv = self.default_advance <= 0.0
+            if not need_v and not need_adv:
+                return
+            sample: list[Glyph] = []
+            seen: set[str] = set()
+            for ch in ("H", "p", "x", "0", "中", "永"):
+                if ch in self.glyphs:
+                    g = self.glyphs.get(ch)
+                    if g is not None:
+                        sample.append(g)
+                        seen.add(ch)
+            # 仅补充已缓存字形（如字形映射带锁则先在锁内拍快照），绝不触发未缓存字符的懒转换
+            cached = getattr(self.glyphs, "_cache", None)
+            if isinstance(cached, dict):
+                lock = getattr(self.glyphs, "_lock", None)
+                with (lock if lock is not None else nullcontext()):
+                    cached_items = list(cached.items())[:32]
+                for ch, g in cached_items:
+                    if ch not in seen and g is not None:
+                        sample.append(g)
+                        seen.add(ch)
+            tops = [g.bbox().y1 for g in sample if not g.bbox().is_empty]
+            bottoms = [g.bbox().y0 for g in sample if not g.bbox().is_empty]
+            advs = [g.advance for g in sample if g.advance]
+            if need_v:
+                asc = _pct(tops, 0.95) if tops else 0.0
+                desc = _pct(bottoms, 0.05) if bottoms else 0.0
+                if self.ascent <= 0.0:
+                    self.ascent = asc if asc > 0 else self.units_per_em * 0.8
+                if self.descent >= 0.0:
+                    self.descent = desc if desc < 0 else -self.units_per_em * 0.2
+            if need_adv:
+                self.default_advance = (sum(advs) / len(advs)) if advs else self.units_per_em * 0.5
+                if self.default_advance <= 0:
+                    self.default_advance = self.units_per_em * 0.5
+            return
+
         # 上伸/下延用百分位而非极值：手写字库常有零星超出字身的字形
         # （如写着了的全角符号），max 统计会把行高撑大一截
         tops: list[float] = []

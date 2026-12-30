@@ -104,16 +104,29 @@ def _self_check(require_native: bool = False) -> int:
             qtpdf_ok = QPdfDocument is not None
         except Exception:
             qtpdf_ok = False
+        try:
+            from .fonts import ttf_stroke
+            ttf_stroke_ok = ttf_stroke.is_available()
+        except Exception:
+            ttf_stroke_ok = False
         from .i18n import current_language
         print(f"self-check: {'ok' if ok else 'window not visible'} "
               f"(language={current_language()}, "
               f"native={'ok' if native_ok else 'off'}, "
-              f"qtpdf={'ok' if qtpdf_ok else 'off'})")
+              f"qtpdf={'ok' if qtpdf_ok else 'off'}, "
+              f"ttf_stroke={'ok' if ttf_stroke_ok else 'off'})")
         if not ok:
             return 1
-        if require_native and (not native_ok or not qtpdf_ok):
-            print("self-check failed: --require-native requires native lib "
-                  "and PySide6.QtPdf", file=sys.stderr)
+        if require_native and (not native_ok or not qtpdf_ok or not ttf_stroke_ok):
+            missing = []
+            if not native_ok:
+                missing.append("native lib")
+            if not qtpdf_ok:
+                missing.append("PySide6.QtPdf")
+            if not ttf_stroke_ok:
+                missing.append("ttf_stroke (opencv-contrib-python-headless/scipy/Pillow)")
+            print("self-check failed: --require-native missing: "
+                  + ", ".join(missing), file=sys.stderr)
             return 1
         return 0
     except Exception:

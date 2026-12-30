@@ -122,6 +122,7 @@ from ..project import (
 )
 from ..settings import PARAM_MODE_FILE, Settings, _MemoryBackend
 from .canvas import CanvasView
+from .items import object_world_top_left
 from .style import (
     ask_save_discard_cancel,
     ask_yes_no,
@@ -2180,10 +2181,10 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------- 文字属性面板
     def _text_object_top_left(self, obj) -> tuple[float, float]:
-        """获取文本对象左上角页面坐标 (min_x, max_y)，空笔画回退变换平移。"""
-        box = obj.world_bbox()
-        if not box.is_empty:
-            return (float(box.x0), float(box.y1))
+        """获取文本对象左上角页面坐标 (min_x, max_y)，与画布拖动垂线同口径；空对象回退平移。"""
+        pt = object_world_top_left(obj)
+        if pt is not None:
+            return pt
         return (float(obj.transform.e), float(obj.transform.f))
 
     def _sync_text_props(self) -> None:
@@ -4453,7 +4454,7 @@ class MainWindow(QMainWindow):
         self.machine_panel.ensure_pen_up_if_dwelling()
         self.machine_panel.cancel_pen_test()
         try:
-            link.load_job(
+            queued = link.load_job(
                 lines,
                 source_name=source_name,
                 draw_length=draw_length,
@@ -4464,14 +4465,19 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(msg, 6000)
             self.machine_panel.set_progress(msg)
             return False
+        if not queued:
+            msg = removed_info or tr("作业为空或全部指令已被禁用规则拦截，未发送")
+            self.statusBar().showMessage(msg, 6000)
+            self.machine_panel.set_progress(msg)
+            return False
         self.machine_panel.add_draw_length(draw_length)
-        prog = trf('发送中：0%（0/{v0} 行）', v0=len(lines))
+        prog = trf('发送中：0%（0/{v0} 行）', v0=queued)
         if removed_info:
             prog = f"{prog} · {removed_info}"
         self.machine_panel.set_progress(prog)
         if source_name:
             self.statusBar().showMessage(
-                trf('已发送 {v0}（{v1} 行）', v0=source_name, v1=len(lines)),
+                trf('已发送 {v0}（{v1} 行）', v0=source_name, v1=queued),
                 4000,
             )
         return True
@@ -4479,7 +4485,7 @@ class MainWindow(QMainWindow):
     def _dispatch_job(self, result, source_name: str = "") -> None:
         name = source_name or (Path(self.project_path).name if self.project_path else "")
         try:
-            self.machine_panel.link.load_job(
+            queued = self.machine_panel.link.load_job(
                 result.lines,
                 source_name=name,
                 draw_length=result.draw_length,
@@ -4489,8 +4495,13 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(msg, 6000)
             self.machine_panel.set_progress(msg)
             return
+        if not queued:
+            msg = tr("作业为空或全部指令已被禁用规则拦截，未发送")
+            self.statusBar().showMessage(msg, 6000)
+            self.machine_panel.set_progress(msg)
+            return
         self.machine_panel.add_draw_length(result.draw_length)  # 笔寿命累计
-        prog = trf('发送中：0%（0/{v0} 行）', v0=len(result.lines))
+        prog = trf('发送中：0%（0/{v0} 行）', v0=queued)
         stripped_n = int(getattr(result, "stripped_forbidden_count", 0) or 0)
         if stripped_n > 0:
             prog += " · " + trf(
