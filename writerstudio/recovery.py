@@ -110,6 +110,30 @@ def pid_alive(pid: int) -> bool:
     return True
 
 
+def proc_is_writerstudio(pid: int) -> bool:
+    """Linux 下判断指定 PID 是否为存活（非僵尸/已销毁）的 WriterStudio 进程。"""
+    if pid <= 0:
+        return False
+    if not sys.platform.startswith("linux"):
+        return pid_alive(pid)
+    try:
+        stat_txt = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+        state = stat_txt.rsplit(") ", 1)[1].split()[0]
+        if state in ("Z", "X", "x"):
+            return False
+    except Exception:
+        return False
+    try:
+        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError:
+        return False
+    if not raw:
+        # 进程刚 fork 出来、cmdline 还没写好：宁可信其活着，别删人家快照
+        return True
+    low = raw.lower()
+    return b"writerstudio" in low or (b"python" in low and b"main.py" in low)
+
+
 def _owner_alive(path: Path) -> bool:
     """快照的属主进程是否还活着（旧单文件快照无从判断，当作已退出）。"""
     m = _PID_RE.match(path.name)
@@ -119,26 +143,27 @@ def _owner_alive(path: Path) -> bool:
     if pid == os.getpid():
         return False
     if sys.platform.startswith("linux"):
-        cmdline = Path(f"/proc/{pid}/cmdline")
-        try:
-            raw = cmdline.read_bytes()
-        except OSError:
-            return False            # 没有该进程（或已换成别的程序）
-        if not raw:
-            # 进程刚 fork 出来、cmdline 还没写好：宁可信其活着，别删人家快照
-            return True
-        return b"writerstudio" in raw.lower()
+        return proc_is_writerstudio(pid)
     return pid_alive(pid)
 
 
-def _first_nonempty() -> Optional[Path]:
+def _candidate_snapshots() -> list[Path]:
+    """返回所有非空且属主已退出的快照（按新 → 旧排序）。"""
+    out: list[Path] = []
     for p in snapshots():
+        if _owner_alive(p):
+            continue
         try:
             if p.stat().st_size > 0:
-                return p
+                out.append(p)
         except OSError:
             continue
-    return None
+    return out
+
+
+def _first_nonempty() -> Optional[Path]:
+    cands = _candidate_snapshots()
+    return cands[0] if cands else None
 
 
 def write(data: ProjectData) -> bool:
@@ -157,16 +182,39 @@ def exists() -> bool:
 
 
 def newest() -> Optional[Path]:
-    """最新一份非空快照的路径（没有则为 None；界面提示里给用户看）。"""
+    """最新一份非空且属主已退出的快照路径（没有则为 None；界面提示里给用户看）。"""
     return _first_nonempty()
 
 
-def load() -> ProjectData:
-    """载入最新的快照（多实例/多次崩溃时取最近写的那份）。"""
-    path = _first_nonempty()
-    if path is None:
+def load_with_path(*, unlink_corrupt: bool = False) -> tuple[Path, ProjectData]:
+    """载入最新一份完好快照（跳过损坏文件，尝试次新快照），返回 ``(路径, 项目数据)``。
+
+    ``unlink_corrupt=True`` 时顺手删除确认损坏的文件，避免磁盘上残留更新时间戳的坏快照。
+    """
+    cands = _candidate_snapshots()
+    if not cands:
         raise FileNotFoundError("没有可用的恢复快照")
-    return load_project(str(path))
+    first_err: Optional[Exception] = None
+    for p in cands:
+        try:
+            return p, load_project(str(p))
+        except Exception as exc:
+            if first_err is None:
+                first_err = exc
+            if unlink_corrupt:
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
+            continue
+    assert first_err is not None
+    raise first_err
+
+
+def load() -> ProjectData:
+    """载入最新的完好快照（多实例/多次崩溃时取最近写的那份）。"""
+    _, data = load_with_path()
+    return data
 
 
 def clear() -> None:

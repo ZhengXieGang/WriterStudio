@@ -43,10 +43,14 @@ class UndoPanel(QDockWidget):
 
     def _refresh(self, *_args) -> None:
         stack = self.controller.undo_stack
-        with block_signals(self.list):
-            self.list.clear()
+        try:
             idx = stack.index()
             total = stack.count()
+        except RuntimeError:
+            # 窗口关闭销毁阶段底层 Qt 对象可能已被回收
+            return
+        with block_signals(self.list):
+            self.list.clear()
 
             # 初始状态（可点击回到起点）
             init = QListWidgetItem(tr("初始状态"))

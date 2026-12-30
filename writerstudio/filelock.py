@@ -17,10 +17,11 @@ import json
 import os
 import sys
 import time
+import uuid
 from pathlib import Path
 from typing import Optional
 
-from .recovery import home_dir, pid_alive
+from .recovery import home_dir, pid_alive, proc_is_writerstudio
 
 
 def _dir() -> Path:
@@ -28,7 +29,7 @@ def _dir() -> Path:
 
 
 def _key(path: str | Path) -> str:
-    real = os.path.realpath(str(path))
+    real = os.path.normcase(os.path.realpath(str(path)))
     return hashlib.sha1(real.encode("utf-8", "replace")).hexdigest()[:16]
 
 
@@ -44,7 +45,7 @@ def _proc_start(pid: int) -> Optional[float]:
 
 
 def _alive(info: dict) -> bool:
-    """登记的属主进程是否还活着（且确实是本程序，排除 PID 复用）。"""
+    """登记的属主进程是否还活着（且确实是本程序，排除 PID 复用与僵尸态）。"""
     try:
         pid = int(info.get("pid") or 0)
     except (TypeError, ValueError):
@@ -52,13 +53,7 @@ def _alive(info: dict) -> bool:
     if pid <= 0 or pid == os.getpid():
         return False
     if sys.platform.startswith("linux"):
-        try:
-            cmdline = Path(f"/proc/{pid}/cmdline").read_bytes()
-        except OSError:
-            return False
-        if not cmdline:
-            return True             # 刚启动、cmdline 未就绪：别误判成已退出
-        if b"writerstudio" not in cmdline.lower():
+        if not proc_is_writerstudio(pid):
             return False
         start = _proc_start(pid)
         stored = info.get("start")
@@ -67,45 +62,91 @@ def _alive(info: dict) -> bool:
     return pid_alive(pid)
 
 
+def _read_owners(f: Path) -> list[dict]:
+    """读取锁文件里的属主列表（向下兼容旧单对象格式）。"""
+    try:
+        raw = json.loads(f.read_text(encoding="utf-8"))
+    except Exception:
+        return []
+    if isinstance(raw, dict):
+        owners = raw.get("owners")
+        if isinstance(owners, list):
+            return [x for x in owners if isinstance(x, dict)]
+        if "pid" in raw:
+            return [raw]
+    return []
+
+
+def _write_owners(f: Path, owners: list[dict]) -> None:
+    """原子写回属主列表，避免并发读写留半截 JSON。"""
+    tmp = f.parent / f".{f.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.part"
+    try:
+        payload = json.dumps({"owners": owners}, ensure_ascii=False)
+        with tmp.open("w", encoding="utf-8") as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, f)
+    except Exception:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
 def _sweep() -> None:
-    """顺手清掉属主已退出的陈旧登记（崩溃残留），目录不会无限长大。"""
+    """顺手清掉所有属主已退出的陈旧登记（崩溃残留），目录不会无限长大。"""
     try:
         files = list(_dir().glob("*.json"))
     except OSError:
         return
     for f in files:
-        try:
-            info = json.loads(f.read_text(encoding="utf-8"))
-        except Exception:
+        owners = _read_owners(f)
+        if not owners:
             continue
-        if isinstance(info, dict) and not _alive(info):
-            try:
-                f.unlink()
-            except OSError:
-                pass
+        my_pid = os.getpid()
+        if any(int(o.get("pid") or 0) == my_pid or _alive(o) for o in owners):
+            continue
+        try:
+            f.unlink()
+        except OSError:
+            pass
 
 
 def claim(path: str | Path) -> None:
-    """登记本实例打开了 ``path``（覆盖陈旧登记）。"""
+    """登记本实例打开了 ``path``（保留其他活属主，清理已退出属主）。"""
     try:
         _dir().mkdir(parents=True, exist_ok=True)
         _sweep()
-        (_dir() / f"{_key(path)}.json").write_text(json.dumps({
+        f = _dir() / f"{_key(path)}.json"
+        existing = _read_owners(f)
+        kept = [o for o in existing if _alive(o)]
+        kept.append({
             "pid": os.getpid(),
             "start": _proc_start(os.getpid()),
             "path": os.path.realpath(str(path)),
             "time": time.time(),
-        }, ensure_ascii=False), encoding="utf-8")
+        })
+        _write_owners(f, kept)
     except OSError:
         pass                      # 登记失败不影响正常读写
 
 
 def release(path: str | Path) -> None:
-    """撤销本实例的登记（只删自己写的那份）。"""
+    """撤销本实例的登记（保留其他活属主；仅在无人持有时删除文件）。"""
     f = _dir() / f"{_key(path)}.json"
+    if not f.exists():
+        return
     try:
-        info = json.loads(f.read_text(encoding="utf-8"))
-        if int(info.get("pid") or 0) == os.getpid():
+        owners = _read_owners(f)
+        kept = [
+            o for o in owners
+            if int(o.get("pid") or 0) != os.getpid() and _alive(o)
+        ]
+        if kept:
+            _write_owners(f, kept)
+        elif any(int(o.get("pid") or 0) == os.getpid() for o in owners):
             f.unlink()
     except Exception:
         pass
@@ -113,8 +154,5 @@ def release(path: str | Path) -> None:
 
 def others(path: str | Path) -> list[dict]:
     """其它活着的实例对该文件的登记（本进程的与陈旧的都不算）。"""
-    try:
-        info = json.loads((_dir() / f"{_key(path)}.json").read_text(encoding="utf-8"))
-    except Exception:
-        return []
-    return [info] if isinstance(info, dict) and _alive(info) else []
+    owners = _read_owners(_dir() / f"{_key(path)}.json")
+    return [o for o in owners if _alive(o)]

@@ -126,10 +126,12 @@ class TransformCommand(_DocCommand):
         return True
 
     def redo(self) -> None:
+        self._ensure_page()
         self._obj.transform = self._new
         self._notify()
 
     def undo(self) -> None:
+        self._ensure_page()
         self._obj.transform = self._old
         self._notify()
 
@@ -180,11 +182,13 @@ class ReferenceEditCommand(_DocCommand):
         self._old = {k: getattr(ref, k) for k in self._changes}
 
     def redo(self) -> None:
+        self._ensure_page()
         for k, v in self._changes.items():
             setattr(self._ref, k, v)
         self._notify()
 
     def undo(self) -> None:
+        self._ensure_page()
         for k, v in self._old.items():
             setattr(self._ref, k, v)
         self._notify()
@@ -230,11 +234,13 @@ class ObjectStateCommand(_DocCommand):
         return True
 
     def redo(self) -> None:
+        self._ensure_page()
         for obj, _, new in self._entries:
             restore_object(obj, new)
         self._notify()
 
     def undo(self) -> None:
+        self._ensure_page()
         for obj, old, _ in self._entries:
             restore_object(obj, old)
         self._notify()
@@ -251,11 +257,13 @@ class ObjectFlagCommand(_DocCommand):
         self._old = {k: getattr(obj, k) for k in self._changes}
 
     def redo(self) -> None:
+        self._ensure_page()
         for k, v in self._changes.items():
             setattr(self._obj, k, v)
         self._notify()
 
     def undo(self) -> None:
+        self._ensure_page()
         for k, v in self._old.items():
             setattr(self._obj, k, v)
         self._notify()
@@ -551,6 +559,9 @@ class JournalingUndoStack(QUndoStack):
         self._journal: list[dict] = []
         self._suspended = False      # 历史重建（重放）期间不再记日志
         self._dropped = 0            # 日志头部被裁掉的条数（对齐栈下标用）
+        self._macro_depth = 0        # beginMacro/endMacro 嵌套深度
+        self._macro_start_index = 0
+        self._macro_recorded = False
 
     @property
     def pool(self) -> SnapshotPool:
@@ -560,25 +571,60 @@ class JournalingUndoStack(QUndoStack):
         """接手一份已有对象池（打开项目后继续记日志用）。"""
         self._pool = pool
 
-    def push(self, cmd) -> None:  # noqa: N802
-        top = self.command(self.index() - 1) if self.index() > 0 else None
-        if not self._suspended and self._snapshot_fn is not None \
-                and not _will_merge(top, cmd):
-            try:
-                entry = self._snapshot_fn(self._pool)
-                entry["text"] = cmd.text()
-                self._journal.append(entry)
-            except Exception:
-                pass                  # 日志失败不影响正常撤销
-            while len(self._journal) > JOURNAL_LIMIT:
-                self._journal.pop(0)
-                self._dropped += 1
-            self.release_unused()
-        super().push(cmd)
-        # 撤销后重新 push：栈会截掉 redo 分支，日志按对齐偏移同步截断
+    def _record_snapshot(self, text: str) -> bool:
+        if self._suspended or self._snapshot_fn is None:
+            return False
+        try:
+            entry = self._snapshot_fn(self._pool)
+            entry["text"] = text
+            self._journal.append(entry)
+        except Exception:
+            return False              # 日志失败不影响正常撤销
+        while len(self._journal) > JOURNAL_LIMIT:
+            self._journal.pop(0)
+            self._dropped += 1
+        return True
+
+    def _truncate_redo_journal(self) -> bool:
         keep = self.index() - self._dropped
         if 0 <= keep < len(self._journal):
             del self._journal[keep:]
+            return True
+        return False
+
+    def beginMacro(self, text: str) -> None:  # noqa: N802
+        if self._macro_depth == 0:
+            self._truncate_redo_journal()
+            self._macro_start_index = self.index()
+            self._macro_recorded = self._record_snapshot(text)
+        self._macro_depth += 1
+        super().beginMacro(text)
+
+    def endMacro(self) -> None:  # noqa: N802
+        super().endMacro()
+        if self._macro_depth > 0:
+            self._macro_depth -= 1
+        if self._macro_depth == 0:
+            if self._macro_recorded and self.index() == self._macro_start_index:
+                # 空宏未在栈中增加条目，回弹刚才预记的那条快照以保持 1:1 对齐
+                if self._journal:
+                    self._journal.pop()
+            self._macro_recorded = False
+            if not self._suspended:
+                self.release_unused()
+
+    def push(self, cmd) -> None:  # noqa: N802
+        if self._macro_depth > 0:
+            # 整个宏在栈里只算 1 条复合命令，宏内子 push 不再单独记日志
+            super().push(cmd)
+            return
+        top = self.command(self.index() - 1) if self.index() > 0 else None
+        if not self._suspended and not _will_merge(top, cmd):
+            self._record_snapshot(cmd.text())
+            self.release_unused()
+        super().push(cmd)
+        # 撤销后重新 push：栈会截掉 redo 分支，日志按对齐偏移同步截断
+        if self._truncate_redo_journal():
             self.release_unused()
 
     def live_entries(self) -> list[dict]:
@@ -604,6 +650,9 @@ class JournalingUndoStack(QUndoStack):
         self._journal.clear()
         self._pool = SnapshotPool()
         self._dropped = 0
+        self._macro_depth = 0
+        self._macro_start_index = 0
+        self._macro_recorded = False
         super().clear()
 
     def journal_upto(self, index: int) -> list[dict]:
@@ -820,12 +869,12 @@ class DocumentController(QObject):
     def duplicate_page(self, index: Optional[int] = None) -> PageData:
         idx = self._doc.current_page_index if index is None else int(index)
         src = self._doc.pages[idx]
-        objs = [copy.deepcopy(o) for o in src.objects]
+        objs = [o.clone(with_id=False) for o in src.objects]
         if objs:
             from ..fonts.flow import detach_flow_clone
-            for o in objs:
-                detach_flow_clone(o)
-        refs = [copy.deepcopy(r) for r in src.references]
+            for orig_o, cloned_o in zip(src.objects, objs):
+                detach_flow_clone(cloned_o, source_obj=orig_o)
+        refs = [r.clone(with_id=False) for r in src.references]
         base = src.name.strip() or self._doc.page_label(idx)
         pg = PageData(
             page=src.page.clone(),

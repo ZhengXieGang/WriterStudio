@@ -50,6 +50,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional, Sequence
@@ -113,6 +114,10 @@ def stroke_to_data(s: Stroke) -> dict:
         "pts": [[_round(x), _round(y)] for x, y in s.points],
         "closed": bool(s.closed),
     }
+    if s.role and s.role != "glyph":
+        data["role"] = str(s.role)
+    if s.group is not None:
+        data["group"] = int(s.group)
     if s.widths is not None and len(s.widths) == len(s.points):
         # 仅在存在逐点笔宽时写出可选字段，保持旧项目文件零冗余
         data["widths"] = [_round(w) for w in s.widths]
@@ -131,7 +136,13 @@ def stroke_from_data(d: dict) -> Stroke:
             widths = [float(w) for w in raw_ws]
         except (TypeError, ValueError):
             widths = None
-    return Stroke.from_fast(pts, bool(d.get("closed", False)), widths=widths)
+    role = str(d.get("role", "glyph") or "glyph")
+    raw_group = d.get("group")
+    try:
+        group = int(raw_group) if raw_group is not None else None
+    except (TypeError, ValueError):
+        group = None
+    return Stroke.from_fast(pts, bool(d.get("closed", False)), role=role, group=group, widths=widths)
 
 
 def object_to_data(obj: DocumentObject) -> dict:
@@ -768,11 +779,14 @@ def save_project(path: str | Path, project: ProjectData,
     data = project_to_data(project)
     text = json.dumps(data, ensure_ascii=False, indent=indent,
                       separators=(",", ":") if indent is None else None)
-    # 先写同目录临时文件再替换：写到一半被杀（断电/崩溃）也不会留下
-    # 半份 JSON 把原文件毁掉
-    tmp = path.with_name(path.name + ".part")
+    # 先写同目录唯一临时文件并 flush + fsync 再原子替换：
+    # 避免并发保存碰撞，以及断电/崩溃留下半份 JSON 把原文件毁掉
+    tmp = path.parent / f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.part"
     try:
-        tmp.write_text(text, encoding="utf-8")
+        with tmp.open("w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
         os.replace(tmp, path)
     except Exception:
         try:
@@ -832,7 +846,7 @@ def regenerate_all(project: ProjectData, font_manager,
     """
     from .content.builder import regenerate_content_object
     from .fonts.builder import regenerate_text_object
-    from .fonts.flow import collect_all_flow_ids, reflow_flow_chain
+    from .fonts.flow import collect_all_flow_ids, reflow_flow_chain, sync_flow_metadata
 
     count = 0
     for _, obj in project.document.iter_all_objects():
@@ -872,6 +886,12 @@ def regenerate_all(project: ProjectData, font_manager,
         for fid in collect_all_flow_ids(project.document):
             try:
                 reflow_flow_chain(project.document, fid, font_manager)
+            except Exception:
+                continue
+    else:
+        for fid in collect_all_flow_ids(project.document):
+            try:
+                sync_flow_metadata(project.document, fid, font_manager)
             except Exception:
                 continue
     return count

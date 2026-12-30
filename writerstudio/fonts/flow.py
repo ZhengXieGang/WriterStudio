@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import copy
 from typing import Any, Iterable, Optional
 
 from .builder import (
@@ -156,6 +157,8 @@ _STYLE_SYNC_FIELDS: tuple[str, ...] = (
     "char_spacing",
     "line_spacing",
     "fixed_line_height",
+    "word_space",
+    "word_space_random",
     "align",
     "direction",
     "random_fonts",
@@ -213,12 +216,104 @@ def sync_flow_style(
         data = obj.source.data
         for key in keys:
             if key in src_data:
-                val = src_data[key]
-                data[key] = (
-                    list(val) if isinstance(val, list)
-                    else (dict(val) if isinstance(val, dict) else val)
-                )
+                data[key] = copy.deepcopy(src_data[key])
     return chain
+
+
+def prepare_flow_head_removal(
+    doc_or_objects: Any,
+    removed_objs: Any,
+) -> list[DocumentObject]:
+    """在删除串联链对象前，若原链首将被删除则把剩余全文过继给新链首并归一化索引。
+
+    返回所有受影响且仍然存活的串联对象列表（供调用方在撤销宏内记录状态快照并随后重流）。
+    """
+    if isinstance(removed_objs, DocumentObject):
+        removed_list = [removed_objs]
+    else:
+        removed_list = list(removed_objs or ())
+    if not removed_list:
+        return []
+    removed_ids = {id(o) for o in removed_list}
+    flow_ids: list[str] = []
+    for o in removed_list:
+        if o.source.kind != SOURCE_KIND_TEXT:
+            continue
+        fid = str(o.source.data.get("flow_id", "") or "").strip()
+        if fid and fid not in flow_ids:
+            flow_ids.append(fid)
+    if not flow_ids:
+        return []
+
+    affected_surviving: list[DocumentObject] = []
+    for fid in flow_ids:
+        chain = collect_flow_chain(doc_or_objects, fid)
+        surviving = [o for o in chain if id(o) not in removed_ids]
+        if not surviving:
+            continue
+        head = chain[0]
+        if id(head) in removed_ids:
+            full_norm = str(head.source.data.get("text", "") or "").replace("\r\n", "\n").replace("\r", "\n")
+            new_head = surviving[0]
+            sl = new_head.meta.get("flow_slice")
+            if isinstance(sl, (tuple, list)) and len(sl) == 2:
+                start = max(0, min(int(sl[0]), len(full_norm)))
+            else:
+                # 兜底：若新链首缺失 flow_slice，尝试用其已有切片在全文中定位或按前面被删节点估算
+                start = 0
+                cur_slice_text = str(new_head.source.data.get("text", "") or "").replace("\r\n", "\n").replace("\r", "\n")
+                if cur_slice_text:
+                    pos = full_norm.find(cur_slice_text)
+                    if pos >= 0:
+                        start = pos
+                if start == 0:
+                    acc = 0
+                    for prev in chain:
+                        if prev is new_head:
+                            break
+                        psl = prev.meta.get("flow_slice")
+                        if isinstance(psl, (tuple, list)) and len(psl) == 2:
+                            acc = max(acc, int(psl[1]))
+                    start = max(0, min(acc, len(full_norm)))
+            new_head.source.data["text"] = full_norm[start:]
+            new_head.meta["flow_role"] = "head"
+        for idx, o in enumerate(surviving):
+            o.source.data["flow_index"] = idx
+            affected_surviving.append(o)
+    return affected_surviving
+
+
+def sync_flow_metadata(doc_or_objects: Any, flow_id: str, manager: FontManager) -> bool:
+    """仅推算并恢复串联链节点的 ``flow_slice`` / ``flow_role`` / ``has_overflow``（不改动已有笔画）。"""
+    chain = collect_flow_chain(doc_or_objects, flow_id)
+    if not chain:
+        return False
+    head = chain[0]
+    norm_full = str(head.source.data.get("text", "") or "").replace("\r\n", "\n").replace("\r", "\n")
+    rem = norm_full
+    offset = 0
+    n = len(chain)
+    for i, obj in enumerate(chain):
+        spec = TextSpec.from_data(obj.source.data)
+        fonts = resolve_fonts(spec, manager)
+        if not fonts:
+            obj.meta["flow_slice"] = (offset, offset + len(rem))
+            obj.meta["flow_role"] = "head" if i == 0 else "tail"
+            obj.meta["has_overflow"] = False
+            offset += len(rem)
+            rem = ""
+            continue
+        style = spec.to_style()
+        lay = layout_text(rem, fonts, style, origin=(0.0, 0.0),
+                          seed=spec.font_seed, with_strokes=False)
+        consumed = lay.overflow_index if lay.overflow_index is not None else len(rem)
+        next_rem = lay.overflow_text if lay.overflow_index is not None else ""
+        obj.meta["flow_slice"] = (offset, offset + consumed)
+        obj.meta["flow_role"] = "head" if i == 0 else "tail"
+        obj.meta["has_overflow"] = bool(next_rem) if i == n - 1 else False
+        offset += consumed
+        rem = next_rem
+    return True
 
 
 def find_empty_tail_flow_pages(doc: Any, flow_id: str) -> list[int]:
@@ -268,13 +363,23 @@ def apply_flow_text_edit(doc_or_objects: Any, edited_obj: DocumentObject,
     head = chain[0]
     full_norm = str(head.source.data.get("text", "") or "").replace("\r\n", "\n").replace("\r", "\n")
     sl = edited_obj.meta.get("flow_slice")
+    if not (isinstance(sl, (tuple, list)) and len(sl) == 2):
+        # 缺失 flow_slice 时先重建整链偏移，严禁把新文本盲目拼到文末造成内容翻倍
+        reflow_flow_chain(doc_or_objects, fid, manager)
+        full_norm = str(head.source.data.get("text", "") or "").replace("\r\n", "\n").replace("\r", "\n")
+        sl = edited_obj.meta.get("flow_slice")
     if isinstance(sl, (tuple, list)) and len(sl) == 2:
         start, end = int(sl[0]), int(sl[1])
         start = max(0, min(start, len(full_norm)))
         end = max(start, min(end, len(full_norm)))
         merged = full_norm[:start] + new_text + full_norm[end:]
     else:
-        merged = full_norm + ("\n" if full_norm and new_text else "") + new_text
+        cur_slice = str(edited_obj.source.data.get("text", "") or "").replace("\r\n", "\n").replace("\r", "\n")
+        pos = full_norm.find(cur_slice) if cur_slice else -1
+        if pos >= 0:
+            merged = full_norm[:pos] + new_text + full_norm[pos + len(cur_slice):]
+        else:
+            merged = new_text
     return reflow_flow_chain(doc_or_objects, fid, manager, master_text=merged)
 
 

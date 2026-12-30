@@ -425,8 +425,13 @@ def measure_text_width(text: str,
             break                       # 只度量第一行
         font = _pick_font(fonts, ch, style, rng)
         if font is None:
-            total += (fonts[0].default_advance * fonts[0].scale_for_size(style.size)
-                      + style.char_spacing)
+            sym = _symbol_fallback(ch, style.size)
+            if sym is not None:
+                sadv, _ = sym
+                total += sadv + style.char_spacing
+            else:
+                total += (fonts[0].default_advance * fonts[0].scale_for_size(style.size)
+                          + style.char_spacing)
             continue
         if ch == "\t":
             total += 4.0 * font.default_advance * font.scale_for_size(style.size)
@@ -781,7 +786,24 @@ def frame_box(lay: TextLayout,
     if fw > 0:
         return (0.0, y_top, fw, y_bottom)
     if direction != DIR_H:
-        return (0.0, y_top, max(x1, size * 0.5), y_bottom)
+        # 竖排（含 DIR_V_RL 向负 X 推进与列内向下延伸）：按字符实际位置包络计算边框
+        vx0, vx1 = 1e9, -1e9
+        vy_top, vy_bot = -1e9, 1e9
+        half_w = size * 0.5
+        for ln in lay.lines:
+            vx0 = min(vx0, ln.x_start - half_w)
+            vx1 = max(vx1, ln.x_start + max(ln.width, half_w))
+            for ch in ln.chars:
+                cx, cy = ch.origin
+                vx0 = min(vx0, cx)
+                vx1 = max(vx1, cx + max(ch.advance, size * 0.5))
+                vy_top = max(vy_top, cy + size * 0.8)
+                vy_bot = min(vy_bot, cy - size * 0.25)
+        if vx0 > vx1:
+            return (0.0, y_top, max(x1, size * 0.5), y_bottom)
+        if fh > 0:
+            vy_bot = min(vy_bot, vy_top - fh)
+        return (vx0, max(y_top, vy_top), vx1, min(y_bottom, vy_bot))
     min_w = size * 0.5
     if not has_content:
         if align == ALIGN_CENTER:

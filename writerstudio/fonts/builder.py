@@ -384,8 +384,16 @@ def update_text_object(obj: DocumentObject, spec: TextSpec,
         and (old_align != spec.align or (old_fw > 0.0) != (spec.frame_width > 0.0))
     )
     old_x0 = _text_box_x0(obj) if should_compensate else None
-    keep_edits = (old_data.get(_EDITS_KEY)
-                  if old_data.get("text", "") == spec.text else None)
+    # 仅在字形拓扑未变化（同文本、同字体链、同随机种子/权重/单字覆盖）时保留笔画级手工编辑
+    _topo_same = (
+        old_data.get("text", "") == spec.text
+        and list(old_data.get("font_names", ()) or ()) == list(spec.font_names)
+        and old_data.get("font_seed", 0) == spec.font_seed
+        and bool(old_data.get("random_fonts", False)) == bool(spec.random_fonts)
+        and dict(old_data.get("font_weights", {}) or {}) == dict(spec.font_weights)
+        and dict(old_data.get("char_overrides", {}) or {}) == dict(spec.char_overrides)
+    )
+    keep_edits = old_data.get(_EDITS_KEY) if _topo_same else None
     if name is not None:
         custom_name = sanitize_display_name(name) if isinstance(name, str) else ""
     else:
