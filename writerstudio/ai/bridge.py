@@ -109,20 +109,63 @@ WriterStudio 写字机排版服务：通过工具直接在用户打开的 Writer
 
 
 def _config_service() -> tuple[Optional[int], Optional[bool]]:
-    """读软件配置里的 AI 服务设置（端口 / 是否开启）。
+    """跨平台读取软件配置里的 AI 服务设置（端口 / 是否开启）。"""
+    if sys.platform == "win32":
+        try:
+            import winreg
+            with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER,
+                r"Software\WriterStudio\WriterStudio\ai",
+            ) as key:
+                try:
+                    raw_port, _ = winreg.QueryValueEx(key, "mcp_port")
+                    port = int(raw_port)
+                except (OSError, TypeError, ValueError):
+                    port = None
+                try:
+                    raw_en, _ = winreg.QueryValueEx(key, "mcp_enabled")
+                    if isinstance(raw_en, str):
+                        enabled: Optional[bool] = raw_en.strip().lower() in ("true", "1", "yes")
+                    else:
+                        enabled = bool(raw_en)
+                except OSError:
+                    enabled = None
+                return port, enabled
+        except Exception:
+            return None, None
 
-    软件用 ``QSettings`` 保存（Linux/macOS 是 ``~/.config/WriterStudio/
-    WriterStudio.conf`` 的 ``[ai]`` 段）。桥据此把「MCP 配置的端口」与
-    「软件实际配置」对上：不一致时自动改试软件端口，并在错误里说清楚，
-    而不是干等超时。Windows 的 QSettings 默认写注册表，这里读不到就
-    返回 (None, None)，不影响主流程。
-    """
+    if sys.platform == "darwin":
+        import plistlib
+        plist_candidates = (
+            Path.home() / "Library" / "Preferences" / "com.writerstudio.WriterStudio.plist",
+            Path.home() / "Library" / "Preferences" / "WriterStudio.plist",
+        )
+        for plist_path in plist_candidates:
+            if not plist_path.exists():
+                continue
+            try:
+                data = plistlib.loads(plist_path.read_bytes())
+                if isinstance(data, dict):
+                    raw_port = data.get("ai.mcp_port")
+                    raw_en = data.get("ai.mcp_enabled")
+                    port = int(raw_port) if raw_port is not None else None
+                    if isinstance(raw_en, str):
+                        enabled = raw_en.strip().lower() in ("true", "1", "yes")
+                    elif raw_en is None:
+                        enabled = None
+                    else:
+                        enabled = bool(raw_en)
+                    if port is not None or enabled is not None:
+                        return port, enabled
+            except Exception:
+                continue
+
     base = os.environ.get("XDG_CONFIG_HOME") or os.path.join(
         os.path.expanduser("~"), ".config")
     path = Path(base) / "WriterStudio" / "WriterStudio.conf"
     if not path.exists():
         return None, None
-    cp = configparser.ConfigParser()
+    cp = configparser.RawConfigParser(strict=False, interpolation=None)
     try:
         cp.read(path, encoding="utf-8")
         if not cp.has_section("ai"):
@@ -134,7 +177,11 @@ def _config_service() -> tuple[Optional[int], Optional[bool]]:
         return None, None
 
 
-def _call(port: int, name: str, arguments: dict, timeout: float) -> dict:
+_MAX_RPC_FRAME = 64 * 1024 * 1024
+
+
+def _call(port: int, name: str, arguments: dict, timeout: float,
+          *, is_probe: bool = False) -> dict:
     """一次协议往返。失败按「没监听 / 不是本服务 / 没回话」分类。"""
     payload = json.dumps(
         {"v": 1, "id": 1, "name": name, "arguments": arguments},
@@ -151,18 +198,22 @@ def _call(port: int, name: str, arguments: dict, timeout: float) -> dict:
     with sock:
         sock.settimeout(timeout)
         sock.sendall(struct.pack(">I", len(payload)) + payload)
-        buf = b""
+        buf = bytearray()
         while True:
             if len(buf) >= 4:
                 (need,) = struct.unpack_from(">I", buf, 0)
+                if need <= 0 or need > _MAX_RPC_FRAME:
+                    raise PortNotOurs(
+                        "返回的数据不是本软件的协议帧——端口被别的程序占用"
+                    )
                 if len(buf) >= 4 + need:
                     break
             try:
                 chunk = sock.recv(65536)
             except socket.timeout as exc:
-                if buf:
+                if buf or not is_probe:
                     raise ServiceBusy(
-                        f"回话不完整（{timeout:.0f}s 内只收到 {len(buf)} 字节）"
+                        f"等待回包超时（{timeout:.0f}s，已收 {len(buf)} 字节）"
                     ) from exc
                 raise PortNotOurs(
                     f"连得上但在 {timeout:.0f}s 内没有任何回话"
@@ -171,15 +222,15 @@ def _call(port: int, name: str, arguments: dict, timeout: float) -> dict:
                 raise ServiceDown(f"连接中断：{exc}") from exc
             if not chunk:
                 break
-            buf += chunk
+            buf.extend(chunk)
 
     if len(buf) < 4:
         raise PortNotOurs("连接后没有返回任何数据——不是 WriterStudio 服务")
     (frame_len,) = struct.unpack_from(">I", buf, 0)
-    if frame_len <= 0 or frame_len > 64 * 1024 * 1024 or len(buf) < 4 + frame_len:
+    if frame_len <= 0 or frame_len > _MAX_RPC_FRAME or len(buf) < 4 + frame_len:
         raise PortNotOurs("返回的数据不是本软件的协议帧——端口被别的程序占用")
     try:
-        resp = json.loads(buf[4:4 + frame_len].decode("utf-8"))
+        resp = json.loads(bytes(buf[4:4 + frame_len]).decode("utf-8"))
     except (UnicodeDecodeError, ValueError) as exc:
         raise PortNotOurs(
             f"返回的数据不是本软件的协议帧——端口被别的程序占用（{exc}）"
@@ -226,13 +277,15 @@ def _rpc(port: int, name: str, arguments: dict) -> dict:
         candidates.append(cfg_port)
 
     reachable: Optional[int] = None
+    used_cache = False
     problems: list[str] = []
     for cand in candidates:
         if cand in _verified:
             reachable = cand
+            used_cache = True
             break
         try:
-            _call(cand, "__ping", {}, PROBE_TIMEOUT)
+            _call(cand, "__ping", {}, PROBE_TIMEOUT, is_probe=True)
             _verified.add(cand)
             reachable = cand
             break
@@ -242,7 +295,23 @@ def _rpc(port: int, name: str, arguments: dict) -> dict:
         raise BridgeError(_troubleshoot(problems, port, cfg_port, cfg_enabled))
 
     try:
-        return _call(reachable, name, arguments, RPC_TIMEOUT)
+        return _call(reachable, name, arguments, RPC_TIMEOUT, is_probe=False)
+    except (ServiceDown, PortNotOurs) as exc:
+        # 缓存端口已失效或服务换了端口：剔除缓存并回退重新探测一次
+        if used_cache:
+            _verified.discard(reachable)
+            problems.append(f"127.0.0.1:{reachable}：{exc}")
+            for cand in candidates:
+                if cand == reachable:
+                    continue
+                try:
+                    _call(cand, "__ping", {}, PROBE_TIMEOUT, is_probe=True)
+                    _verified.add(cand)
+                    return _call(cand, name, arguments, RPC_TIMEOUT, is_probe=False)
+                except BridgeError as exc2:
+                    problems.append(f"127.0.0.1:{cand}：{exc2}")
+            raise BridgeError(_troubleshoot(problems, port, cfg_port, cfg_enabled)) from exc
+        raise
     except ServiceBusy as exc:
         raise BridgeError(
             f"127.0.0.1:{reachable}：{exc}。注意：这次调用**可能已经在软件里"
@@ -583,25 +652,31 @@ def _build_server(port: int):
                     flow_index: Optional[int] = None,
                     sync_flow_style: bool = False,
                     perturb: Optional[dict] = None,
+                    seed: Optional[int] = None,
                     name: Optional[str] = None) -> str:
         """修改文本对象内容/字体/字号/固定行距/框高/串联/对象名等（只给要改的字段），重新排版。
         sync_flow_style=true 时把新字体/字号/字距/行距同步给同一串联链的所有接力框。
         name 传空字符串 "" 可清除自定义名称并恢复按正文自动生成。
         返回新的 bbox、缺字列表及溢出/串联状态。"""
-        payload = {
-            "object_id": object_id, "text": text, "font_names": font_names,
-            "size": size, "line_spacing": line_spacing,
-            "char_spacing": char_spacing, "align": align,
-            "frame_width": frame_width,
-            "fixed_line_height": fixed_line_height,
-            "frame_height": frame_height,
-            "flow_id": flow_id,
-            "flow_index": flow_index,
-            "sync_flow_style": sync_flow_style,
-            "perturb": perturb,
-        }
-        if name is not None:
-            payload["name"] = name
+        payload: dict = {"object_id": object_id, "sync_flow_style": sync_flow_style}
+        for key, val in (
+            ("text", text),
+            ("font_names", font_names),
+            ("size", size),
+            ("line_spacing", line_spacing),
+            ("char_spacing", char_spacing),
+            ("align", align),
+            ("frame_width", frame_width),
+            ("fixed_line_height", fixed_line_height),
+            ("frame_height", frame_height),
+            ("flow_id", flow_id),
+            ("flow_index", flow_index),
+            ("perturb", perturb),
+            ("seed", seed),
+            ("name", name),
+        ):
+            if val is not None:
+                payload[key] = val
         return json.dumps(rpc("update_text", payload), ensure_ascii=False)
 
     @mcp.tool()
@@ -963,18 +1038,37 @@ def _self_check(port: int) -> int:
         return 1
 
 
+def _parse_env_port() -> int:
+    raw = os.environ.get("WRITERSTUDIO_MCP_PORT")
+    if raw is None or not raw.strip():
+        return DEFAULT_PORT
+    try:
+        p = int(raw.strip())
+    except ValueError:
+        print(f"警告：WRITERSTUDIO_MCP_PORT={raw!r} 不是合法整数，回退默认端口 {DEFAULT_PORT}",
+              file=sys.stderr)
+        return DEFAULT_PORT
+    if not (1 <= p <= 65535):
+        print(f"警告：WRITERSTUDIO_MCP_PORT={p} 超出范围 1..65535，回退默认端口 {DEFAULT_PORT}",
+              file=sys.stderr)
+        return DEFAULT_PORT
+    return p
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         prog="writerstudio-mcp",
         description="WriterStudio 写字机排版 MCP 服务（stdio 桥）")
     parser.add_argument("--port", type=int,
-                        default=int(os.environ.get("WRITERSTUDIO_MCP_PORT",
-                                                   DEFAULT_PORT)),
+                        default=_parse_env_port(),
                         help=f"WriterStudio GUI 服务端口（默认 {DEFAULT_PORT}，"
                              "也可用环境变量 WRITERSTUDIO_MCP_PORT）")
     parser.add_argument("--self-check", action="store_true",
                         help="离线自检 MCP 依赖与工具注册后退出（打包冒烟用）")
     args = parser.parse_args(argv)
+    if not (1 <= args.port <= 65535):
+        print(f"错误：--port 必须在 1..65535 之间，收到 {args.port}", file=sys.stderr)
+        return 2
     if args.self_check:
         return _self_check(args.port)
     try:

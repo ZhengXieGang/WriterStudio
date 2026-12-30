@@ -142,6 +142,8 @@ class AiTools:
 
     # ------------------------------------------------------------ 分发
     def call(self, name: str, arguments: Optional[dict]) -> dict:
+        if arguments is not None and not isinstance(arguments, dict):
+            raise ToolError("arguments 必须是 JSON 对象")
         args = dict(arguments or {})
         handler = getattr(self, "tool_" + name, None)
         if handler is None or not name:
@@ -282,23 +284,40 @@ class AiTools:
         size_args = {k: v for k, v in args.items()
                      if k in ("width_mm", "height_mm") and v is not None}
         pos = self._common_pos(args)
+        if size_args or pos is not None:
+            # 先在临时副本/旧值基础上计算目标尺寸和变换，再统一经 edit_reference 入撤销栈
+            old_w, old_h = ref.width_mm, ref.height_mm
+            old_t = ref.transform
+            box_before = ref.world_bbox()
+            try:
+                self._apply_reference_size(ref, args)
+                if pos is not None:
+                    self._place_reference(ref, pos, self._common_anchor(args))
+                elif size_args:
+                    # 只改尺寸：保持左上角不动（缩放手柄的直觉）
+                    b = ref.world_bbox()
+                    self._translate_reference(
+                        ref, box_before.x0 - b.x0, box_before.y1 - b.y1)
+                new_w, new_h, new_t = ref.width_mm, ref.height_mm, ref.transform
+            finally:
+                ref.width_mm, ref.height_mm, ref.transform = old_w, old_h, old_t
+            changed["width_mm"] = new_w
+            changed["height_mm"] = new_h
+            changed["transform"] = new_t
+            self.win.controller.edit_reference(ref, "AI：修改参考图", changed)
+            self._refresh_references(ref)
+            out_changed = dict(changed)
+            out_changed.pop("transform", None)
+            out_changed.update({
+                "width_mm": round(ref.width_mm, 3),
+                "height_mm": round(ref.height_mm, 3),
+                "was": [round(old_w, 3), round(old_h, 3)],
+            })
+            return {"ok": True, "id": ref.id, "changed": out_changed,
+                    "bbox": _bbox_to_ai(self._page, ref.world_bbox())}
         if changed:
             self.win.controller.edit_reference(ref, "AI：修改参考图", changed)
-        if size_args or pos is not None:
-            old_w, old_h = ref.width_mm, ref.height_mm
-            box_before = ref.world_bbox()
-            self._apply_reference_size(ref, args)
-            if pos is not None:
-                self._place_reference(ref, pos, self._common_anchor(args))
-            elif size_args:
-                # 只改尺寸：保持左上角不动（缩放手柄的直觉）
-                b = ref.world_bbox()
-                self._translate_reference(
-                    ref, box_before.x0 - b.x0, box_before.y1 - b.y1)
             self._refresh_references(ref)
-            changed.update({"width_mm": round(ref.width_mm, 3),
-                            "height_mm": round(ref.height_mm, 3),
-                            "was": [round(old_w, 3), round(old_h, 3)]})
         return {"ok": True, "id": ref.id, "changed": changed,
                 "bbox": _bbox_to_ai(self._page, ref.world_bbox())}
 
@@ -334,13 +353,16 @@ class AiTools:
             self.win.statusBar().showMessage(f"AI：参考图 {ref.name}", 4000)
 
     def _apply_reference_size(self, ref, args: dict) -> None:
-        """按 args 里的 width_mm/height_mm 改显示尺寸（只给一个按原比例）。"""
+        """按 args 里的 width_mm/height_mm 改显示尺寸（同时给出则两维都生效，只给一个按原比例）。"""
         w = args.get("width_mm")
         h = args.get("height_mm")
         if w is None and h is None:
             return
         ratio = (ref.height_mm / ref.width_mm) if ref.width_mm > 1e-9 else 1.0
-        if w is not None:
+        if w is not None and h is not None:
+            ref.width_mm = _num(w, "width_mm", lo=1.0, hi=5000.0)
+            ref.height_mm = _num(h, "height_mm", lo=1.0, hi=5000.0)
+        elif w is not None:
             ref.width_mm = _num(w, "width_mm", lo=1.0, hi=5000.0)
             ref.height_mm = ref.width_mm * ratio
         else:
@@ -564,11 +586,22 @@ class AiTools:
                 if fid and fid not in fids:
                     fids.append(fid)
         if fids:
+            from ..fonts.flow import prepare_flow_head_removal, reflow_flow_chain
+            from ..ui.controller import snapshot_object
+            removed_objs = list(doc.pages[idx].objects)
+            removed_ids = {id(o) for o in removed_objs}
+            surviving = [o for o in self.win._chain_objs_for(*fids) if id(o) not in removed_ids]
+            pre = {id(o): snapshot_object(o) for o in surviving}
             stack = self.win.controller.undo_stack
             stack.beginMacro("AI：删除页面")
             try:
+                prepare_flow_head_removal(doc, removed_objs)
                 self.win.controller.remove_page(idx)
-                self.win._reflow_affected_flows_in_macro(fids)
+                for fid in fids:
+                    reflow_flow_chain(doc, fid, self.win.font_manager)
+                entries = [(o, pre[id(o)], snapshot_object(o)) for o in surviving]
+                if entries:
+                    self.win.controller.replace_objects(entries, "串联重排")
             finally:
                 stack.endMacro()
             self.win.canvas.sync_scene()
@@ -603,9 +636,15 @@ class AiTools:
                 raise ToolError(f"duplex_rotate_mode 只能是 {sorted(VALID_DUPLEX_MODES)} 之一，收到：{duplex_arg!r}")
         else:
             duplex_str = None
-        new = PageSpec(w, h, margin, "", guide=guide)
+        size_same = (abs(w - p.width) < 1e-9 and abs(h - p.height) < 1e-9)
+        new_preset = p.preset_name if size_same else ""
+        new = PageSpec(w, h, margin, new_preset, guide=guide)
         page_changed = (old != new)
         duplex_changed = (duplex_str is not None and duplex_str != self._doc.duplex_rotate_mode)
+        marker_q_old = None
+        if page_changed and self.win.machine_panel.start_point.pen_marker is not None:
+            marker_q_old = self.win._machine_to_page(
+                self.win.machine_panel.start_point.pen_marker)
         if page_changed and duplex_changed:
             stack = self.win.controller.undo_stack
             stack.beginMacro("AI：页面设置")
@@ -616,8 +655,11 @@ class AiTools:
                 stack.endMacro()
         elif duplex_changed:
             self.win.controller.set_duplex_rotate_mode(duplex_str)
-        elif page_changed or (args.get("width") is not None and args.get("height") is not None):
+        elif page_changed:
             self.win.controller.set_page(old, new, "AI：页面设置")
+        if marker_q_old is not None:
+            self.win.machine_panel.start_point.pen_marker = \
+                self.win._page_to_machine(marker_q_old)
         self.win._refresh_page_bar()
         return {
             "ok": True,
@@ -747,10 +789,22 @@ class AiTools:
         """按当前字库重排文档中全部可重生成对象，可撤销。"""
         from ..content.builder import regenerate_content_object
         from ..fonts.builder import regenerate_text_object
+        from ..fonts.flow import collect_all_flow_ids, reflow_flow_chain
         from ..ui.controller import restore_object, snapshot_object
 
         pairs = []
+        flow_ids = collect_all_flow_ids(self._doc)
+        flow_id_set = set(flow_ids)
+        flow_objs = []
+        for _, obj in self._doc.iter_all_objects():
+            if obj.source.kind == "text" and str(obj.source.data.get("flow_id", "") or "").strip() in flow_id_set:
+                flow_objs.append(obj)
+        flow_pre = {id(o): snapshot_object(o) for o in flow_objs}
+        flow_obj_ids = {id(o) for o in flow_objs}
+
         for obj in self._doc.objects:
+            if id(obj) in flow_obj_ids:
+                continue
             kind = obj.source.kind
             if kind not in ("text", "markdown", "equation", "latex", "svg", "tikz", "pdf", "dxf"):
                 continue
@@ -768,6 +822,18 @@ class AiTools:
                 continue
             new_snap = snapshot_object(obj)
             pairs.append((obj, old_snap, new_snap))
+
+        for fid in flow_ids:
+            try:
+                reflow_flow_chain(self._doc, fid, self.win.font_manager)
+            except Exception:
+                continue
+        for obj in flow_objs:
+            if obj.local_strokes:
+                pairs.append((obj, flow_pre[id(obj)], snapshot_object(obj)))
+            else:
+                restore_object(obj, flow_pre[id(obj)])
+
         if pairs:
             self.win.controller.replace_objects(pairs, "AI：热重载字库并重排")
             self.win.canvas.sync_scene()
@@ -888,12 +954,26 @@ class AiTools:
             raise ToolError(
                 f"所选字体无法绘制该文本的任何字符（文本含 {len(spec.text)} 字符）。"
                 f"可用字体：{[e.name for e in fonts]}")
-        self._place_and_add(obj, self._common_pos(args), "添加文本",
-                              anchor=self._common_anchor(args))
         if spec.flow_id:
             from ..fonts.flow import reflow_flow_chain
-            reflow_flow_chain(self._doc, spec.flow_id, self.win.font_manager)
+            from ..ui.controller import snapshot_object
+            stack = self.win.controller.undo_stack
+            stack.beginMacro("AI：添加文本")
+            try:
+                existing = [o for o in self.win._chain_objs_for(spec.flow_id) if o is not obj]
+                pre = {id(o): snapshot_object(o) for o in existing}
+                self._place_and_add(obj, self._common_pos(args), "添加文本",
+                                    anchor=self._common_anchor(args))
+                reflow_flow_chain(self._doc, spec.flow_id, self.win.font_manager)
+                entries = [(o, pre[id(o)], snapshot_object(o)) for o in existing]
+                if entries:
+                    self.win.controller.replace_objects(entries, "串联重排")
+            finally:
+                stack.endMacro()
             self.win.canvas.sync_scene()
+        else:
+            self._place_and_add(obj, self._common_pos(args), "添加文本",
+                                anchor=self._common_anchor(args))
         out = self._added_result(obj, missing=self._missing_of(obj))
         out["has_overflow"] = bool(obj.meta.get("has_overflow"))
         out["overflow_count"] = len(str(obj.meta.get("overflow_text") or ""))
@@ -976,17 +1056,19 @@ class AiTools:
         else:
             duplex_mode = doc.duplex_rotate_mode
 
+        existing = {
+            str(o.source.data.get("flow_id", "") or "").strip()
+            for _, o in doc.iter_all_objects()
+            if o.source.kind == "text"
+        }
         fid = str(args.get("flow_id") or "").strip()
         if not fid:
-            existing = {
-                str(o.source.data.get("flow_id", "") or "").strip()
-                for _, o in doc.iter_all_objects()
-                if o.source.kind == "text"
-            }
             n = 1
             while f"flow{n}" in existing:
                 n += 1
             fid = f"flow{n}"
+        elif mode == "append" and fid in existing:
+            raise ToolError(f"追加模式下 flow_id '{fid}' 已存在，请更换名称或省略由系统自动生成")
 
         base_spec = TextSpec(
             text="",
@@ -1077,6 +1159,9 @@ class AiTools:
         return self._added_result(obj, missing=self._missing_of(obj))
 
     def tool_add_tikz(self, args: dict) -> dict:
+        from ..machine.serial_link import State as LinkState
+        if self.win.machine_panel.link.state in (LinkState.RUNNING, LinkState.PAUSED):
+            raise ToolError("作业进行中或已暂停，禁止执行耗时的 TikZ 编译以免阻塞串口流控")
         code = args.get("code") or args.get("tikz")
         if not isinstance(code, str) or not code.strip():
             raise ToolError("code 必须是非空 TikZ 代码字符串（tikzpicture "
@@ -1159,9 +1244,11 @@ class AiTools:
         width_mm = args.get("width_mm")
         if width_mm is not None:
             width_mm = _num(width_mm, "width_mm", lo=1.0, hi=2000.0)
-        wobble_amp = _num(args.get("wobble_amplitude", 0.0) or 0.0,
+        raw_wa = args.get("wobble_amplitude")
+        wobble_amp = _num(0.0 if raw_wa is None else raw_wa,
                           "wobble_amplitude", lo=0.0, hi=10.0)
-        wobble_wl = _num(args.get("wobble_wavelength", 20.0) or 20.0,
+        raw_wl = args.get("wobble_wavelength")
+        wobble_wl = _num(20.0 if raw_wl is None else raw_wl,
                          "wobble_wavelength", lo=1.0, hi=500.0)
         text_mode = str(args.get("text_mode") or "auto")
         if text_mode not in ("auto", "font", "outline", "none"):
@@ -1169,7 +1256,8 @@ class AiTools:
         font_names = self._fonts_by_names(args.get("font_names"))
         eff_fonts = (font_names if font_names is not None
                      else self.win._default_font_chain())
-        text_scale = _num(args.get("text_scale", 1.0) or 1.0,
+        raw_ts = args.get("text_scale")
+        text_scale = _num(1.0 if raw_ts is None else raw_ts,
                           "text_scale", lo=0.2, hi=5.0)
         optimize = bool(args.get("optimize", True))
         name = args.get("name")
@@ -1238,9 +1326,11 @@ class AiTools:
         if layers is not None:
             if not isinstance(layers, list) or not all(isinstance(x, str) for x in layers):
                 raise ToolError("layers 必须是图层名字符串列表")
-        wobble_amp = _num(args.get("wobble_amplitude", 0.0) or 0.0,
+        raw_wa = args.get("wobble_amplitude")
+        wobble_amp = _num(0.0 if raw_wa is None else raw_wa,
                           "wobble_amplitude", lo=0.0, hi=10.0)
-        wobble_wl = _num(args.get("wobble_wavelength", 20.0) or 20.0,
+        raw_wl = args.get("wobble_wavelength")
+        wobble_wl = _num(20.0 if raw_wl is None else raw_wl,
                          "wobble_wavelength", lo=1.0, hi=500.0)
         name = args.get("name")
         if name is not None and not isinstance(name, str):
@@ -1281,65 +1371,89 @@ class AiTools:
 
     def tool_update_text(self, args: dict) -> dict:
         obj = self._find(args.get("object_id"))
+        if obj.locked:
+            raise ToolError(f"对象 {obj.id} 已锁定，请先解锁")
         if obj.source.kind != "text":
             raise ToolError(
                 f"对象 {obj.id} 不是文本对象（kind={obj.source.kind}）；"
                 "请删除后用对应的 add_* 工具重建")
         spec = TextSpec.from_data(obj.source.data)
-        if "text" in args:
-            if not isinstance(args["text"], str) or not args["text"].strip():
+        text_arg = args.get("text")
+        if text_arg is not None:
+            if not isinstance(text_arg, str) or not text_arg.strip():
                 raise ToolError("text 必须是非空字符串")
-            spec.text = args["text"]
-        if "font_names" in args:
+        if args.get("font_names") is not None:
             names = self._fonts_by_names(args["font_names"])
             if names:
                 spec.font_names = names
-        if "size" in args:
+        if args.get("size") is not None:
             spec.size = _num(args["size"], "size", lo=1.0, hi=100.0)
-        if "line_spacing" in args:
+        if args.get("line_spacing") is not None:
             spec.line_spacing = _num(args["line_spacing"], "line_spacing",
                                      lo=0.5, hi=5.0)
-        if "char_spacing" in args:
+        if args.get("char_spacing") is not None:
             spec.char_spacing = _num(args["char_spacing"], "char_spacing",
                                      lo=-10.0, hi=50.0)
-        if "align" in args:
+        if args.get("align") is not None:
             spec.align = self._parse_align(args["align"])
-        if "frame_width" in args:
+        if args.get("frame_width") is not None:
             spec.frame_width = _num(args["frame_width"], "frame_width",
                                     lo=0.0, hi=2000.0)
-        if "fixed_line_height" in args and args["fixed_line_height"] is not None:
+        if args.get("fixed_line_height") is not None:
             spec.fixed_line_height = _num(args["fixed_line_height"],
                                           "fixed_line_height", lo=0.0, hi=200.0)
-        if "frame_height" in args and args["frame_height"] is not None:
+        if args.get("frame_height") is not None:
             spec.frame_height = _num(args["frame_height"], "frame_height",
                                      lo=0.0, hi=2000.0)
         old_fid = str(spec.flow_id or "").strip()
-        if "flow_id" in args and args["flow_id"] is not None:
+        if args.get("flow_id") is not None:
             spec.flow_id = str(args["flow_id"]).strip()
-        if "flow_index" in args and args["flow_index"] is not None:
+        if args.get("flow_index") is not None:
             spec.flow_index = int(_num(args["flow_index"], "flow_index", lo=0, hi=9999))
-        if "perturb" in args or "seed" in args:
-            spec.perturb = self._parse_perturb(
-                args.get("perturb", spec.perturb.to_data()), args.get("seed"))
-        custom_name = args.get("name") if "name" in args else None
+        if args.get("perturb") is not None or args.get("seed") is not None:
+            base_p = args.get("perturb")
+            if base_p is None:
+                base_p = spec.perturb.to_data()
+            spec.perturb = self._parse_perturb(base_p, args.get("seed"))
+        custom_name = args.get("name")
         if custom_name is not None and not isinstance(custom_name, str):
             raise ToolError("name 必须是字符串")
-        from ..ui.controller import snapshot_object
+        from ..fonts.flow import (
+            apply_flow_text_edit,
+            collect_flow_chain,
+            reflow_flow_chain,
+            sync_flow_style,
+        )
+        from ..ui.controller import restore_object, snapshot_object
         new_fid = str(spec.flow_id or "").strip()
+        is_tail_text_edit = False
+        if text_arg is not None and new_fid and new_fid == old_fid:
+            chain_now = collect_flow_chain(self._doc, new_fid)
+            if chain_now and obj is not chain_now[0]:
+                is_tail_text_edit = True
+        if text_arg is not None and not is_tail_text_edit:
+            spec.text = text_arg
         rel = self.win._chain_objs_for(old_fid, new_fid)
         if obj not in rel:
             rel.append(obj)
         pre = {id(o): snapshot_object(o) for o in rel}
-        update_text_object(obj, spec, self.win.font_manager, name=custom_name, preserve_position=True)
         sync_style = bool(args.get("sync_flow_style", False))
-        if new_fid:
-            from ..fonts.flow import reflow_flow_chain, sync_flow_style
-            if sync_style:
-                sync_flow_style(self._doc, new_fid, spec)
-            reflow_flow_chain(self._doc, new_fid, self.win.font_manager)
-        if old_fid and old_fid != new_fid:
-            from ..fonts.flow import reflow_flow_chain
-            reflow_flow_chain(self._doc, old_fid, self.win.font_manager)
+        try:
+            update_text_object(obj, spec, self.win.font_manager, name=custom_name, preserve_position=True)
+            if is_tail_text_edit:
+                if sync_style:
+                    sync_flow_style(self._doc, new_fid, spec)
+                apply_flow_text_edit(self._doc, obj, text_arg, self.win.font_manager)
+            elif new_fid:
+                if sync_style:
+                    sync_flow_style(self._doc, new_fid, spec)
+                reflow_flow_chain(self._doc, new_fid, self.win.font_manager)
+            if old_fid and old_fid != new_fid:
+                reflow_flow_chain(self._doc, old_fid, self.win.font_manager)
+        except Exception:
+            for o in rel:
+                restore_object(o, pre[id(o)])
+            raise
         entries = [(o, pre[id(o)], snapshot_object(o)) for o in rel]
         self.win.controller.replace_objects(
             entries, f"AI：修改文本（{obj.name}）")
@@ -1374,9 +1488,15 @@ class AiTools:
             if box.is_empty:
                 raise ToolError(f"对象 {obj.id} 没有可见内容，无法定位")
             tx, ty = _page_top_left(self._page, pos)
-            fx, fy = _ANCHOR_FRACTIONS.get(self._common_anchor(args), (0.0, 0.0))
-            ax = box.x0 + fx * box.width
-            ay = box.y1 - fy * box.height if fy >= 0.0 else box.y0
+            anchor = self._common_anchor(args)
+            lbox = obj.local_bbox()
+            if anchor == "baseline-left" and not lbox.is_empty:
+                lx, ly = self._anchor_local(obj, lbox, anchor)
+                ax, ay = obj.transform.apply(lx, ly)
+            else:
+                fx, fy = _ANCHOR_FRACTIONS.get(anchor, (0.0, 0.0))
+                ax = box.x0 + fx * box.width
+                ay = box.y1 - fy * box.height if fy >= 0.0 else box.y0
             dx_int, dy_int = tx - ax, ty - ay
         self.win.controller.set_transform(
             obj, self._moved_transform(obj, dx_int, dy_int),
@@ -1411,11 +1531,19 @@ class AiTools:
         obj = self._find(args.get("object_id"))
         fid = str(obj.source.data.get("flow_id", "") or "").strip() if obj.source.kind == "text" else ""
         if fid:
+            from ..fonts.flow import prepare_flow_head_removal, reflow_flow_chain
+            from ..ui.controller import snapshot_object
+            surviving = [o for o in self.win._chain_objs_for(fid) if o is not obj]
+            pre = {id(o): snapshot_object(o) for o in surviving}
             stack = self.win.controller.undo_stack
             stack.beginMacro("AI：删除对象")
             try:
+                prepare_flow_head_removal(self._doc, [obj])
                 self.win.controller.remove_object(obj)
-                self.win._reflow_affected_flows_in_macro([fid])
+                reflow_flow_chain(self._doc, fid, self.win.font_manager)
+                entries = [(o, pre[id(o)], snapshot_object(o)) for o in surviving]
+                if entries:
+                    self.win.controller.replace_objects(entries, "串联重排")
             finally:
                 stack.endMacro()
             self.win.canvas.sync_scene()
@@ -1434,11 +1562,21 @@ class AiTools:
                 if fid and fid not in fids:
                     fids.append(fid)
         if fids:
+            from ..fonts.flow import prepare_flow_head_removal, reflow_flow_chain
+            from ..ui.controller import snapshot_object
+            removed_ids = {id(o) for o in objs}
+            surviving = [o for o in self.win._chain_objs_for(*fids) if id(o) not in removed_ids]
+            pre = {id(o): snapshot_object(o) for o in surviving}
             stack = self.win.controller.undo_stack
             stack.beginMacro("AI：清空页面")
             try:
+                prepare_flow_head_removal(self._doc, objs)
                 self.win.controller.remove_objects(objs)
-                self.win._reflow_affected_flows_in_macro(fids)
+                for fid in fids:
+                    reflow_flow_chain(self._doc, fid, self.win.font_manager)
+                entries = [(o, pre[id(o)], snapshot_object(o)) for o in surviving]
+                if entries:
+                    self.win.controller.replace_objects(entries, "串联重排")
             finally:
                 stack.endMacro()
             self.win.canvas.sync_scene()
@@ -1448,13 +1586,22 @@ class AiTools:
 
     # ============================================================ 文件
     def tool_open_project(self, args: dict) -> dict:
+        from .. import recovery
+        from ..machine.serial_link import State as LinkState
+        if self.win.machine_panel.link.state in (LinkState.RUNNING, LinkState.PAUSED):
+            raise ToolError("作业进行中或已暂停，禁止打开其他项目")
         path = str(args.get("path") or "")
         if not path:
             raise ToolError("path 不能为空（.wsproj 文件绝对路径）")
         p = Path(path).expanduser()
         if not p.exists():
             raise ToolError(f"文件不存在：{p}")
-        if not self.win._load_project_path(str(p.resolve())):
+        if getattr(self.win, "_dirty", False):
+            try:
+                recovery.write(self.win._collect_project(include_history=False))
+            except Exception:
+                pass
+        if not self.win._load_project_path(str(p.resolve()), interactive=False):
             raise ToolError(f"打开失败：{p}（详见软件状态栏/日志）")
         return {"ok": True, "path": str(p),
                 "object_count": len(self._doc.objects)}
@@ -1470,7 +1617,7 @@ class AiTools:
         # 与手动保存同一套保护：文件在别处被改过就拒绝——AI 不能替用户
         # 决定要不要覆盖别人写进去的内容，让用户在界面里选
         expect = None
-        if self.win.project_path and Path(self.win.project_path) == p:
+        if self.win.project_path and Path(self.win.project_path).resolve() == p:
             expect = self.win._file_stamp
         try:
             save_project(str(p), self.win._collect_project(), expect=expect)
@@ -1480,6 +1627,10 @@ class AiTools:
                 "请在 WriterStudio 里保存并选择「覆盖保存 / 另存为 / 重新载入」。") from None
         self.win._set_current_path(str(p))    # 登记 + 刷新磁盘指纹
         self.win._mark_clean()
+        try:
+            self.win.controller.undo_stack.setClean()
+        except Exception:
+            pass
         return {"ok": True, "path": str(p),
                 "object_count": len(self._doc.objects)}
 
@@ -1525,6 +1676,8 @@ class AiTools:
             rotate_180=rotate_180, page_index=page_index,
         )
         p = Path(path).expanduser().resolve()
+        if p.suffix.lower() not in (".gcode", ".nc", ".ngc"):
+            raise ToolError("G-code 导出路径后缀必须是 .gcode / .nc / .ngc")
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(result.text(), encoding="utf-8")
         return {
@@ -1556,7 +1709,11 @@ class AiTools:
         else:
             raise ToolError("pages 必须是非空的 0 起始页下标列表")
 
-        prefix = str(args.get("prefix") or "page").strip() or "page"
+        import re as _re
+        raw_prefix = str(args.get("prefix") or "page").strip() or "page"
+        prefix = _re.sub(r'[\\/:*?"<>|\x00-\x1f]+', "_", raw_prefix).replace("..", "_").strip("._ ")
+        if not prefix:
+            prefix = "page"
         optimize = bool(args.get("optimize", True))
         duplex_mode = str(args.get("duplex_mode") or "follow")
         d = Path(out_dir).expanduser().resolve()
@@ -1581,7 +1738,9 @@ class AiTools:
                 doc, cfg, optimize=optimize, start_point=start, start_offset=offset,
                 rotate_180=rot, page_index=p_idx,
             )
-            fp = d / f"{prefix}_{p_idx + 1:03d}.gcode"
+            fp = (d / f"{prefix}_{p_idx + 1:03d}.gcode").resolve()
+            if fp.parent != d:
+                raise ToolError(f"非法输出文件名：{raw_prefix!r}")
             fp.write_text(res.text(), encoding="utf-8")
             page_stripped_n = int(getattr(res, "stripped_forbidden_count", 0) or 0)
             page_stripped_cmds = list(getattr(res, "stripped_forbidden_commands", []) or [])
@@ -1684,7 +1843,7 @@ class AiTools:
         hold_ms: tap 模式的下压保持时长(100~10000 ms，默认 1500)。
         apply_z: 为 true 且给出 z 时，把该深度同步写入面板「落笔 Z」参数。
         """
-        from ..machine.config import PEN_Z
+        from ..machine.config import PEN_LASER, PEN_Z
         from ..machine.serial_link import State as LinkState
 
         action = str(args.get("action") or "tap").strip().lower()
@@ -1703,11 +1862,17 @@ class AiTools:
         z_raw = args.get("z")
         to_z = _num(z_raw, "z", lo=-10.0, hi=50.0) if z_raw is not None else None
         hold_ms = int(_num(args.get("hold_ms", 1500),
-                           "hold_ms", lo=100, hi=60000))
+                           "hold_ms", lo=100, hi=5000))
         apply_z = bool(args.get("apply_z", False))
 
         cfg = mp.current_config()
+        if cfg.pen_mode == PEN_LASER and action == "down":
+            raise ToolError("激光模式下禁止执行持续下压/常亮（action='down'）")
         if apply_z and to_z is not None and cfg.pen_mode == PEN_Z:
+            if abs(to_z - cfg.pen_up_z) < 1e-9:
+                raise ToolError(
+                    f"落笔深度 to_z ({to_z}) 不能等于抬笔高度 pen_up_z ({cfg.pen_up_z})"
+                )
             mp.pen_down_z.setValue(to_z)
             mp.config.pen_down_z = to_z
             cfg = mp.current_config()
@@ -1742,6 +1907,10 @@ class AiTools:
         page_x / page_y: 可选页面坐标(mm，左上原点 y 向下)；mode=register 时
               同时将红色参考标记放到该页面点并校准（省略则复用已有标记）。
         """
+        from ..machine.serial_link import State as LinkState
+        mp = self.win.machine_panel
+        if mp.link.state in (LinkState.RUNNING, LinkState.PAUSED):
+            raise ToolError("作业进行中或已暂停，禁止修改或清除写字起点")
         if bool(args.get("clear", False)):
             self.win._on_remove_start_marker()
             return {"ok": True, "cleared": True, "mode": "none"}
@@ -1750,7 +1919,6 @@ class AiTools:
         if mode not in ("canvas", "register"):
             raise ToolError(f"mode 只能是 canvas 或 register，收到：{mode!r}")
 
-        mp = self.win.machine_panel
         if not mp.link.connected:
             raise ToolError("未连接机器：请先在软件「机器控制」面板连接串口")
         pos = self.win._read_machine_pos()
@@ -1969,11 +2137,25 @@ class AiTools:
                 raise ToolError(f"order_mode 只能是 reading 或 shortest，收到：{om!r}")
             cfg.order_mode = om
             updated.append("order_mode")
-        for key in ("custom_start_gcode", "custom_end_gcode", "forbidden_commands"):
+        from ..machine.config import merge_forbidden_commands
+        if "forbidden_commands" in args and args["forbidden_commands"] is not None:
+            if not isinstance(args["forbidden_commands"], str):
+                raise ToolError("forbidden_commands 必须是字符串")
+            # 与本机已有禁用指令取并集：允许 AI 追加新禁令，禁止削弱或清空用户禁令
+            cfg.forbidden_commands = merge_forbidden_commands(
+                cfg.forbidden_commands, args["forbidden_commands"]
+            )
+            updated.append("forbidden_commands")
+        for key in ("custom_start_gcode", "custom_end_gcode"):
             if key in args and args[key] is not None:
                 if not isinstance(args[key], str):
                     raise ToolError(f"{key} 必须是字符串")
-                setattr(cfg, key, args[key].strip())
+                raw_lines = [
+                    ln.strip()
+                    for ln in args[key].replace("\r\n", "\n").replace("\r", "\n").split("\n")
+                    if ln.strip()
+                ]
+                setattr(cfg, key, "\n".join(raw_lines))
                 updated.append(key)
 
         # 6) Z 轴逻辑一致性：正负方向皆合法，仅禁止抬笔与落笔 Z 完全相等
@@ -2150,11 +2332,17 @@ class AiTools:
         from PySide6.QtCore import QRectF, Qt
         from PySide6.QtGui import QColor, QImage, QPainter, QPen, QPainterPath
 
+        _MAX_PREVIEW_PIXELS = 16_000_000
         page = self._page
         width_px = int(_num(args.get("width_px", 1024), "width_px",
                             lo=200, hi=4000))
         scale = width_px / page.width
         height_px = max(1, int(round(page.height * scale)))
+        if width_px * height_px > _MAX_PREVIEW_PIXELS:
+            ratio = (_MAX_PREVIEW_PIXELS / float(width_px * height_px)) ** 0.5
+            width_px = max(1, int(width_px * ratio))
+            height_px = max(1, int(height_px * ratio))
+            scale = width_px / page.width
         img = QImage(width_px, height_px, QImage.Format_RGB32)
         img.fill(QColor("#ffffff"))
         painter = QPainter(img)
@@ -2209,6 +2397,17 @@ class AiTools:
             QTransform,
         )
 
+        _MAX_REF_PIXELS = 16_000_000
+
+        def _cap_size(w: int, h: int) -> tuple[int, int]:
+            w = max(1, int(w))
+            h = max(1, int(h))
+            if w * h > _MAX_REF_PIXELS:
+                ratio = (_MAX_REF_PIXELS / float(w * h)) ** 0.5
+                w = max(1, int(w * ratio))
+                h = max(1, int(h * ratio))
+            return w, h
+
         for ref in self._doc.references:
             if not ref.visible or not ref.path:
                 continue
@@ -2218,8 +2417,7 @@ class AiTools:
                     from PySide6.QtSvg import QSvgRenderer
                     r = QSvgRenderer(ref.path)
                     if r.isValid():
-                        w = max(1, int(ref.width_mm * scale))
-                        h = max(1, int(ref.height_mm * scale))
+                        w, h = _cap_size(ref.width_mm * scale, ref.height_mm * scale)
                         img = QImage(w, h, QImage.Format_ARGB32_Premultiplied)
                         img.fill(0)
                         p = QPainter(img)
@@ -2233,8 +2431,7 @@ class AiTools:
                         if pdoc.load(ref.path) == QPdfDocument.Error.None_:
                             pidx = max(0, int(getattr(ref, "page_index", 0) or 0))
                             if pidx < pdoc.pageCount():
-                                w = max(1, int(ref.width_mm * scale))
-                                h = max(1, int(ref.height_mm * scale))
+                                w, h = _cap_size(ref.width_mm * scale, ref.height_mm * scale)
                                 img = pdoc.render(pidx, QSize(w, h))
                     finally:
                         try:
@@ -2242,8 +2439,13 @@ class AiTools:
                         except Exception:
                             pass
                 else:
+                    from PySide6.QtCore import QSize
                     reader = QImageReader(ref.path)
                     reader.setAutoTransform(True)
+                    sz = reader.size()
+                    if sz.isValid() and sz.width() * sz.height() > _MAX_REF_PIXELS:
+                        w, h = _cap_size(sz.width(), sz.height())
+                        reader.setScaledSize(QSize(w, h))
                     img = reader.read()
             except Exception:
                 img = None
@@ -2299,7 +2501,13 @@ class AiTools:
 
     def _parse_perturb(self, raw, seed) -> PerturbParams:
         if raw is None:
-            return PerturbParams()
+            p = PerturbParams()
+            if seed is not None:
+                try:
+                    p.seed = int(seed)
+                except (TypeError, ValueError):
+                    raise ToolError("seed 必须是整数")
+            return p
         if not isinstance(raw, dict):
             raise ToolError("perturb 必须是参数字典，如 "
                             '{"enabled": true, "size_sigma": 0.03, '

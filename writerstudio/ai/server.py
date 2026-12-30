@@ -33,12 +33,15 @@ from PySide6.QtNetwork import (
     QTcpServer,
     QTcpSocket,
 )
+from PySide6.QtWidgets import QApplication
 
 from .tools import AiTools, ToolError
 
 PROTOCOL_VERSION = 1
 #: 单帧上限：整页预览 PNG base64 也就 ~2MB，64MB 已是宽裕的防护值
 _MAX_FRAME = 64 * 1024 * 1024
+#: 最大并发连接数（防畸形客户端耗尽套接字与内存）
+_MAX_CONNECTIONS = 32
 
 
 class AiTcpServer(QObject):
@@ -50,9 +53,10 @@ class AiTcpServer(QObject):
         self._tools = tools
         self._server = QTcpServer(self)
         self._server.newConnection.connect(self._on_new_connection)
-        self._buffers: dict[QTcpSocket, bytes] = {}
+        self._buffers: dict[QTcpSocket, bytearray] = {}
         self._wanted_port = int(port)
         self._bound_port: Optional[int] = None
+        self._handling: bool = False
 
     # ------------------------------------------------------------ 生命周期
     def start(self) -> bool:
@@ -63,7 +67,10 @@ class AiTcpServer(QObject):
 
     def stop(self) -> None:
         for sock in list(self._buffers):
-            sock.abort()
+            try:
+                sock.abort()
+            except RuntimeError:
+                pass
         self._buffers.clear()
         if self._server.isListening():
             self._server.close()
@@ -83,9 +90,20 @@ class AiTcpServer(QObject):
         while self._server.hasPendingConnections():
             sock = self._server.nextPendingConnection()
             sock.setParent(self)
+            if len(self._buffers) >= _MAX_CONNECTIONS:
+                self._send(sock, {
+                    "v": PROTOCOL_VERSION, "id": None, "ok": False,
+                    "error": f"并发连接数已达上限（{_MAX_CONNECTIONS}）",
+                })
+                try:
+                    sock.disconnectFromHost()
+                    sock.deleteLater()
+                except RuntimeError:
+                    pass
+                continue
             sock.readyRead.connect(lambda s=sock: self._on_ready_read(s))
             sock.disconnected.connect(lambda s=sock: self._on_disconnected(s))
-            self._buffers[sock] = b""
+            self._buffers[sock] = bytearray()
 
     def _on_disconnected(self, sock: QTcpSocket) -> None:
         self._buffers.pop(sock, None)
@@ -98,8 +116,14 @@ class AiTcpServer(QObject):
         buf = self._buffers.get(sock)
         if buf is None:
             return
-        buf += bytes(sock.readAll())
-        while True:
+        try:
+            chunk = bytes(sock.readAll())
+        except RuntimeError:
+            self._buffers.pop(sock, None)
+            return
+        if chunk:
+            buf.extend(chunk)
+        while sock in self._buffers:
             if len(buf) < 4:
                 break
             (frame_len,) = struct.unpack_from(">I", buf, 0)
@@ -107,17 +131,21 @@ class AiTcpServer(QObject):
                 # 畸形/恶意帧：回错误后断开，防止无限缓冲。
                 # disconnectFromHost（而非 abort）会把待发数据写完再关，
                 # 否则错误响应还没出门连接就被掐断，客户端只看到 EOF。
+                self._buffers.pop(sock, None)
                 self._send(sock, {"v": PROTOCOL_VERSION, "id": None,
                                   "ok": False,
                                   "error": f"帧过大（>{_MAX_FRAME} 字节）"})
-                sock.disconnectFromHost()
+                try:
+                    sock.disconnectFromHost()
+                except RuntimeError:
+                    pass
                 return
             if len(buf) < 4 + frame_len:
                 break                       # 半包：等下一次 readyRead
-            payload = buf[4:4 + frame_len]
-            buf = buf[4 + frame_len:]
+            # 先消费当前帧再进入 _handle，避免重入或断开时重新写回已销毁 socket
+            payload = bytes(buf[4:4 + frame_len])
+            del buf[:4 + frame_len]
             self._handle(sock, payload)
-        self._buffers[sock] = buf
 
     # ------------------------------------------------------------ 处理
     def _handle(self, sock: QTcpSocket, payload: bytes) -> None:
@@ -144,6 +172,13 @@ class AiTcpServer(QObject):
                     },
                 }})
             return
+        if self._handling or QApplication.activeModalWidget() is not None:
+            self._send(sock, {
+                "v": PROTOCOL_VERSION, "id": rid, "ok": False,
+                "error": "应用当前正处于对话框或上一条命令处理中，请稍后重试",
+            })
+            return
+        self._handling = True
         try:
             result = self._tools.call(str(name or ""), req.get("arguments"))
             self._send(sock, {"v": PROTOCOL_VERSION, "id": rid,
@@ -151,12 +186,23 @@ class AiTcpServer(QObject):
         except ToolError as exc:
             self._send(sock, {"v": PROTOCOL_VERSION, "id": rid,
                               "ok": False, "error": str(exc)})
+        except Exception as exc:
+            self._send(sock, {"v": PROTOCOL_VERSION, "id": rid,
+                              "ok": False, "error": f"{type(exc).__name__}: {exc}"})
+        finally:
+            self._handling = False
 
     def _send(self, sock: QTcpSocket, obj: dict) -> None:
-        if sock.state() != QAbstractSocket.SocketState.ConnectedState:
-            return
-        data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
         try:
+            if sock.state() != QAbstractSocket.SocketState.ConnectedState:
+                return
+            data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            if len(data) > _MAX_FRAME:
+                err = {
+                    "v": PROTOCOL_VERSION, "id": obj.get("id"), "ok": False,
+                    "error": f"响应过大（{len(data)} > {_MAX_FRAME} 字节）",
+                }
+                data = json.dumps(err, ensure_ascii=False).encode("utf-8")
             sock.write(struct.pack(">I", len(data)) + data)
         except RuntimeError:
             # socket 已被 deleteLater（对端刚断开）——忽略即可
