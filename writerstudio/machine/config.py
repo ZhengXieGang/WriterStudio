@@ -399,8 +399,7 @@ class GCodeConfig:
         elif self.pen_mode == PEN_M7M9:
             lines.append("M9")
         else:
-            cmd = str(self.pen_up_command or "").strip()
-            if cmd:
+            for cmd in self.split_custom(str(self.pen_up_command or "")):
                 lines.append(cmd)
         if self.pen_off_delay > 0:
             lines.append(f"G4 P{self._f(self.pen_off_delay)}")
@@ -426,8 +425,7 @@ class GCodeConfig:
         elif self.pen_mode == PEN_M7M9:
             lines.append("M7")
         else:
-            cmd = str(self.pen_down_command or "").strip()
-            if cmd:
+            for cmd in self.split_custom(str(self.pen_down_command or "")):
                 lines.append(cmd)
         if self.pen_on_delay > 0:
             lines.append(f"G4 P{self._f(self.pen_on_delay)}")
@@ -456,8 +454,8 @@ class GCodeConfig:
         return self.pen_up_lines()
 
     def split_custom(self, text: str) -> list[str]:
-        """把 ``;`` 分隔的自定义 G-code 拆成行。"""
-        return [s.strip() for s in text.split(";") if s.strip()]
+        """把 ``;`` 或换行分隔的自定义 G-code 拆成单行。"""
+        return [s.strip() for s in _CUSTOM_SPLIT_RE.split(str(text or "")) if s.strip()]
 
     def start_lines(self) -> list[str]:
         return self.split_custom(self.custom_start_gcode)
@@ -474,7 +472,9 @@ class GCodeConfig:
 
     def _f(self, v: float) -> str:
         s = f"{v:.{self.decimals}f}"
-        return s.rstrip("0").rstrip(".") if "." in s else s
+        if "." in s:
+            s = s.rstrip("0").rstrip(".")
+        return "0" if s in ("", "-0") else s
 
     def _ff(self, v: float) -> str:
         # 注意：仅在有小数点时才能去尾零，否则 1500 会被截成 15
@@ -561,10 +561,34 @@ class GCodeConfig:
         return f"X{self._f(x)} Y{self._f(y)}"
 
 
-_GCODE_WORD_RE = re.compile(r"([A-Za-z])\s*(-?\d+(?:\.\d+)?)")
-_GCODE_SYS_CMD_RE = re.compile(r"\$[A-Za-z0-9]+")
-_GCODE_PAREN_COMMENT_RE = re.compile(r"\([^)]*\)")
+_GCODE_WORD_RE = re.compile(r"([A-Za-z])([+-]?\d+(?:\.\d+)?)")
+_GCODE_SYS_CMD_RE = re.compile(r"\$(?:\$|#|[A-Za-z0-9]+)")
+_GCODE_PAREN_COMMENT_RE = re.compile(r"\([^)\r\n]*\)")
 _FORBIDDEN_SPLIT_RE = re.compile(r"[,，;；\s]+")
+_CUSTOM_SPLIT_RE = re.compile(r"[;\r\n]+")
+
+
+def is_effective_pen_lift_line(line: str) -> bool:
+    """判断单行指令是否属于实际执行抬笔/关光的有效指令（排除 G4 延时与 G20/G21 单位切换）。"""
+    code = _GCODE_PAREN_COMMENT_RE.sub("", str(line or ""))
+    semi = code.find(";")
+    if semi >= 0:
+        code = code[:semi]
+    compact = "".join(code.split()).upper()
+    if not compact:
+        return False
+    words = [(m.group(1).upper(), m.group(2)) for m in _GCODE_WORD_RE.finditer(compact)]
+    if not words:
+        return compact.startswith("$")
+    # 仅含 G4/G20/G21（及其 P 参数）时视作辅助/模态行，不代表真正的抬笔/关光动作
+    for letter, num in words:
+        norm = normalize_gcode_command(f"{letter}{num}")
+        if norm in ("G4", "G20", "G21"):
+            continue
+        if letter == "P":
+            continue
+        return True
+    return False
 
 
 def normalize_gcode_command(token: str) -> str:
@@ -631,30 +655,41 @@ def filter_forbidden_lines(
     kept: list[str] = []
     removed: list[tuple[int, str, str]] = []
     for idx, line in enumerate(lines, start=1):
-        code = _GCODE_PAREN_COMMENT_RE.sub(" ", str(line))
-        semi = code.find(";")
-        if semi >= 0:
-            code = code[:semi]
+        raw_line = str(line)
         hit = ""
-        # 先匹配 GRBL 系统指令（如 $H、$X、$SLP）
-        for m in _GCODE_SYS_CMD_RE.finditer(code):
-            cand = normalize_gcode_command(m.group(0))
-            if cand in blocked:
-                hit = cand
+        # 逐子行校验：封死跨行注释 (note\nM5) 与分号后换行 G21 ;ok\nM5 绕过
+        for sub in raw_line.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+            code = _GCODE_PAREN_COMMENT_RE.sub(" ", sub)
+            semi = code.find(";")
+            if semi >= 0:
+                code = code[:semi]
+            # 对齐 GRBL 固件解析：先剔除全部空白，防止 `$ H` / `M 0 5` 绕过
+            compact = "".join(code.split())
+            if not compact:
+                continue
+            for m in _GCODE_SYS_CMD_RE.finditer(compact):
+                cand = normalize_gcode_command(m.group(0))
+                if cand in blocked:
+                    hit = cand
+                    break
+            if hit:
                 break
-        if not hit:
-            for m in _GCODE_WORD_RE.finditer(code):
+            for m in _GCODE_WORD_RE.finditer(compact):
                 letter = m.group(1).upper()
                 num = m.group(2)
-                # 仅把无负号的字母+数字指令词纳入匹配（如 M5/G28），跳过负坐标等参数
+                # 跳过负号坐标等参数；正号指令词（如 M+5 / G+28）去除正号后纳入匹配
                 if num.startswith("-"):
                     continue
+                if num.startswith("+"):
+                    num = num[1:]
                 cand = normalize_gcode_command(f"{letter}{num}")
                 if cand in blocked:
                     hit = cand
                     break
+            if hit:
+                break
         if hit:
-            removed.append((idx, str(line), hit))
+            removed.append((idx, raw_line, hit))
         else:
-            kept.append(str(line))
+            kept.append(raw_line)
     return kept, removed

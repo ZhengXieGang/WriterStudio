@@ -141,8 +141,10 @@ class MachinePanel(QWidget):
     def __init__(self, link: Optional[GrblLink] = None,
                  parent: Optional[QWidget] = None,
                  checkpoint_path: Optional[Path] = None,
-                 persist_checkpoint: bool = True) -> None:
+                 persist_checkpoint: bool = True,
+                 settings=None) -> None:
         super().__init__(parent)
+        self._settings = settings
         self.linkEventReceived.connect(self._on_event)
         self.link = link or GrblLink(on_event=self._on_link_event_bg)
         self.config = GCodeConfig()
@@ -961,6 +963,12 @@ class MachinePanel(QWidget):
             self.fw_label.setText(tr("—"))
         elif st is State.CONNECTING:
             self.fw_label.setText(tr("读取中…"))
+        # 运行中禁止手动点动/回零/解锁，避免 send_line 插队冲垮流控；暂停态保留可微调
+        manual_motion_ok = (st is not State.RUNNING)
+        self.home_btn.setEnabled(manual_motion_ok)
+        self.unlock_btn.setEnabled(manual_motion_ok)
+        for btn in self._jog_buttons:
+            btn.setEnabled(manual_motion_ok)
         self._refresh_checkpoint_bar()
 
     # ------------------------------------------------- 进度与笔寿命
@@ -1022,32 +1030,60 @@ class MachinePanel(QWidget):
     _PEN_KEY = "machine/pen_draw_mm"
     _PEN_LIMIT_KEY = "machine/pen_limit_mm"
 
-    def _pen_settings(self) -> QSettings:
+    def _pen_settings(self):
+        if self._settings is not None:
+            return self._settings
         return QSettings("writerstudio", "machine")
 
-    def _load_penlife(self) -> None:
+    def _pen_get(self, key: str, default: float = 0.0) -> float:
         s = self._pen_settings()
-        self._pen_draw = float(s.value(self._PEN_KEY, 0.0) or 0.0)
+        if hasattr(s, "get_float"):
+            return float(s.get_float(key, default))
         try:
-            self.pen_limit.setValue(float(s.value(self._PEN_LIMIT_KEY, 0.0) or 0.0))
+            return float(s.value(key, default) or default)
         except (TypeError, ValueError):
-            self.pen_limit.setValue(0.0)
+            return default
+
+    def _pen_set(self, key: str, value: float) -> None:
+        s = self._pen_settings()
+        if hasattr(s, "set"):
+            s.set(key, float(value))
+        else:
+            s.setValue(key, float(value))
+
+    def _load_penlife(self) -> None:
+        # 优先读注入的 Settings；若首次为空且存在旧独立 QSettings 则单向迁移
+        if self._settings is not None and self._settings.get(self._PEN_KEY, None) is None:
+            legacy = QSettings("writerstudio", "machine")
+            old_draw = legacy.value(self._PEN_KEY, None)
+            old_lim = legacy.value(self._PEN_LIMIT_KEY, None)
+            if old_draw is not None:
+                try:
+                    self._settings.set(self._PEN_KEY, float(old_draw))
+                except (TypeError, ValueError):
+                    pass
+            if old_lim is not None and self._settings.get(self._PEN_LIMIT_KEY, None) is None:
+                try:
+                    self._settings.set(self._PEN_LIMIT_KEY, float(old_lim))
+                except (TypeError, ValueError):
+                    pass
+        self._pen_draw = self._pen_get(self._PEN_KEY, 0.0)
+        self.pen_limit.setValue(self._pen_get(self._PEN_LIMIT_KEY, 0.0))
         self._update_penlife_label()
 
     def add_draw_length(self, mm: float) -> None:
         """累加一次作业的落笔书写长度（发送作业时由主窗口调用）。"""
         self._pen_draw = getattr(self, "_pen_draw", 0.0) + max(0.0, mm)
-        s = self._pen_settings()
-        s.setValue(self._PEN_KEY, self._pen_draw)
+        self._pen_set(self._PEN_KEY, self._pen_draw)
         self._update_penlife_label()
 
     def _save_penlife(self) -> None:
-        self._pen_settings().setValue(self._PEN_LIMIT_KEY, self.pen_limit.value())
+        self._pen_set(self._PEN_LIMIT_KEY, self.pen_limit.value())
         self._update_penlife_label()
 
     def _reset_penlife(self) -> None:
         self._pen_draw = 0.0
-        self._pen_settings().setValue(self._PEN_KEY, 0.0)
+        self._pen_set(self._PEN_KEY, 0.0)
         self._update_penlife_label()
 
     def _update_penlife_label(self) -> None:
@@ -1199,6 +1235,9 @@ class MachinePanel(QWidget):
         """未连接时点命令按钮给界面提示，而不是抛未捕获的 ConnectionError。"""
         if not self.link.connected:
             self.state_label.setText(tr("未连接"))
+            return
+        if self.link.state is State.RUNNING:
+            self.set_progress(tr("作业运行中，禁止手动移动或解锁（请先暂停）"))
             return
         try:
             fn(*args)

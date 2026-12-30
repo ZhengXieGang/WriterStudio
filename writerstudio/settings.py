@@ -361,21 +361,24 @@ class Settings:
     def apply_p40_write_defaults(self, config) -> bool:
         """把 P40 实测推荐的书写参数一次性写入（只做一次，之后用户全权）。
 
-        依据：连接实机探测 XY 加速度 3000、
-        Z 速率上限 15000；对真实作业量化出「Z 抬落每笔固定 240ms 是最大
-        开销」「进给 10100 受加速度限制根本跑不满」「末端满压停留 0.2~0.4s
-        造成墨点」。据此迁移：
-
-        * ``pen_z_feed`` 3000 → **12000**（固件上限内，Z 开销省 5 倍）；
-        * ``draw_feed`` → **4400**（中位笔画可达峰速，再高是空转）；
-        * 收笔斜抬 **1.5mm** / 入笔斜落 **0.5mm** 默认开启（去墨点）。
-
-        与 v2 同策略：命中即整组改写一次并落标记，之后用户任何修改不再
-        被覆盖。对没有 Z 轴的机器，斜抬参数会被生成端自动忽略，无损。
+        仅当当前参数仍处于旧版出厂默认值组合（未手工改写为自定义慢速等）
+        时才触发迁移，避免覆盖非 P40 老用户自行标定的安全速度与斜坡设置。
+        返回是否改写了配置。
         """
         if self.get_bool(K_PEN_DEFAULTS_V4, False):
             return False
         self.set(K_PEN_DEFAULTS_V4, True)
+        is_legacy_feed = (
+            abs(float(config.pen_z_feed) - 3000.0) < 1e-6
+            and (
+                abs(float(config.draw_feed) - 1500.0) < 1e-6
+                or abs(float(config.draw_feed) - 10100.0) < 1e-6
+            )
+            and abs(float(config.stroke_taper_mm)) < 1e-6
+            and abs(float(config.entry_taper_mm)) < 1e-6
+        )
+        if not is_legacy_feed:
+            return False
         config.pen_z_feed = 12000.0
         config.draw_feed = 4400.0
         config.stroke_taper_mm = 1.5

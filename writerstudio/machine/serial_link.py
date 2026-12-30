@@ -36,6 +36,7 @@ from .config import (
     PEN_SERVO_ANGLE,
     PEN_Z,
     filter_forbidden_lines,
+    is_effective_pen_lift_line,
     merge_forbidden_commands,
 )
 from .profile import MachineProfile
@@ -95,6 +96,31 @@ def _strip_gcode_comments(line: str) -> str:
     if ";" in s:
         s = s.split(";", 1)[0]
     return " ".join(s.strip().upper().split())
+
+
+def _sanitize_job_line(line: str) -> str:
+    """剥除作业行尾注释并清洗非 ASCII 字符，防止行尾 !/~/? 实时字符干扰 GRBL。"""
+    s = _GCODE_COMMENT_RE.sub("", str(line or ""))
+    semi = s.find(";")
+    if semi >= 0:
+        s = s[:semi]
+    s = s.strip()
+    if not s:
+        return ""
+    # 若仍存在非 ASCII 字符，去掉以免 encode("ascii", "replace") 转成 '?' 查询洪峰
+    if not s.isascii():
+        s = "".join(ch for ch in s if ord(ch) < 128).strip()
+    return s
+
+
+def _compact_gcode_line(line: str) -> str:
+    """压缩单行 G-code 中的冗余空白，供超长行尝试缩减至 RX 缓冲上限内。"""
+    s = _sanitize_job_line(line)
+    if not s:
+        return ""
+    if s.startswith("$"):
+        return s
+    return "".join(s.split())
 
 
 def _line_has_word(line: str, letter: str) -> bool:
@@ -284,6 +310,7 @@ class _PauseSnapshot:
     used_hold: bool
     motion: str = ""
     units_mm: bool = True
+    spindle_s: Optional[float] = None
     moved_while_paused: bool = False
 
 
@@ -373,6 +400,7 @@ class GrblLink:
         self._thread: Optional[threading.Thread] = None
         self._stop = threading.Event()
         self._lock = threading.RLock()      # 保护队列与流控状态
+        self._write_lock = threading.Lock()  # 独立串口写锁，防 Windows 并发 write 与 AB-BA 死锁
 
         self._line_buffer = bytearray()     # 未完成的行
         self._tag_buffer = bytearray()      # 未完成的状态串
@@ -501,9 +529,10 @@ class GrblLink:
     def job_active(self) -> bool:
         """当前是否存在尚未完成的已装载作业（运行中或暂停中均为 True）。"""
         with self._lock:
-            return (self._job_lines > 0
-                    and not self._finish_announced
-                    and self.state is not State.ALARM)
+            return (self._serial is not None
+                    and self.state not in (State.DISCONNECTED, State.ALARM)
+                    and self._job_lines > 0
+                    and not self._finish_announced)
 
     @property
     def is_draining_pause(self) -> bool:
@@ -575,6 +604,15 @@ class GrblLink:
                 close_thread.join(timeout=SERIAL_CLOSE_TIMEOUT)
             except Exception:
                 pass
+        with self._lock:
+            self._paused = False
+            self._pending.clear()
+            self._injected.clear()
+            self._finish_announced = True
+            self._pause_snap = None
+            self._resume_pending_snap = None
+            self._pause_lift_sent = False
+            self._resume_move_needed = False
         self._set_state(State.DISCONNECTED)
         self._log_serial("EVT", "disconnect")
 
@@ -876,7 +914,8 @@ class GrblLink:
         ser = self._serial
         if ser is None:
             raise ConnectionError(tr("未连接"))
-        ser.write(data)
+        with self._write_lock:
+            ser.write(data)
         self._log_serial("TX", _format_serial_bytes(data))
 
     def set_forbidden_commands(self, spec: str) -> None:
@@ -969,22 +1008,27 @@ class GrblLink:
             return len(self._job_full_lines)
         return self._job_orig_total
 
-    def send_line(self, line: str) -> None:
+    def send_line(self, line: str) -> bool:
         """立即发送一行（用于查询/设置类命令，不参与流控）。
 
-        持锁写出，避免与 _pump 的「记账后写出」交错导致顺序颠倒；
-        实时字节（:meth:`realtime`）刻意不加锁——GRBL 实时字符可在
-        任意字节间隙插入，且报警/保持不能被普通写阻塞。
+        仅使用轻量 ``_write_lock`` 串行化底层 ``ser.write``，避免持 ``_lock``
+        阻塞流控或与读线程产生 AB-BA 死锁。若传入含内嵌换行的字符串，按子行
+        拆分并逐行执行禁令过滤。返回是否实际发出。
         """
-        line = line.strip()
-        if not line:
-            return
-        if not self._filter_lines_for_send([line]):
-            return
-        data = (line + "\n").encode("ascii", "replace")
-        with self._lock:
+        raw = str(line or "")
+        subs = [s.strip() for s in raw.replace("\r\n", "\n").replace("\r", "\n").split("\n") if s.strip()]
+        if not subs:
+            return False
+        kept = self._filter_lines_for_send(subs)
+        if not kept:
+            return False
+        sent_any = False
+        for s in kept:
+            data = (s + "\n").encode("ascii", "replace")
             self._write_raw(data)
-        self._emit("sent", line)
+            self._emit("sent", s)
+            sent_any = True
+        return sent_any
 
     def realtime(self, cmd: bytes) -> None:
         self._write_raw(cmd)
@@ -1078,18 +1122,22 @@ class GrblLink:
         source_name: str = "",
         draw_length: float = 0.0,
         pen_hint: Optional[dict[str, Any]] = None,
+        pre_lines: Sequence[str] = (),
     ) -> int:
         """装载 G-code 作业并开始发送（过滤空行与纯注释行），返回实际入队有效行数。
 
         发送前注入清零指令（见 :meth:`zero_offset_lines`），避免固件里
-        残留的 G54/G92 偏移让烘焙绝对坐标的作业整体错位。
+        残留的 G54/G92 偏移让烘焙绝对坐标的作业整体错位。``pre_lines`` 为
+        可选前置指令（如抬笔与回机械原点），同样进入 ``_injected`` 受流控管辖，
+        避免 ``send_line`` 迟到的 ``ok`` 串台弹出作业的 ``_pending``。
         """
         cleaned = []
         for ln in lines:
-            s = ln.strip()
-            if not s or s.startswith("(") or s.startswith(";"):
-                continue
-            cleaned.append(s)
+            for sub in str(ln).replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+                s = _sanitize_job_line(sub)
+                if not s:
+                    continue
+                cleaned.append(s)
         cleaned = self._filter_lines_for_send(cleaned)
         if not cleaned:
             self._job_lines_cache = []
@@ -1118,9 +1166,13 @@ class GrblLink:
         self._job_draw_length = float(draw_length or 0.0)
         self._job_pen_hint = dict(pen_hint) if pen_hint else None
         self._job_home = _first_positioning(cleaned)
-        init_injected = self._filter_tagged_lines(
-            [(_INJ_OFFSET, ln) for ln in self.zero_offset_lines()]
-        )
+        raw_init = [(_INJ_OFFSET, ln) for ln in self.zero_offset_lines()]
+        for pl in pre_lines:
+            for sub in str(pl).replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+                sp = _sanitize_job_line(sub)
+                if sp:
+                    raw_init.append((_INJ_OFFSET, sp))
+        init_injected = self._filter_tagged_lines(raw_init)
         with self._lock:
             self._injected.clear()
             self._injected.extend(init_injected)
@@ -1163,9 +1215,9 @@ class GrblLink:
         暂停时**注入行**（抬笔、手动保序指令等）仍会按流控继续发送：
         暂停 = 停止补充作业行 + 把抬笔指令排在在途缓冲之后执行。
 
-        「选行 → 记账 → 写串口」整体持锁：读线程与界面线程都会调用 _pump，
-        不持锁的话两边可能交错「记账」与「写出」，导致机器收到的时间序与
-        _pending 记录的顺序不一致，流控映射错乱。
+        「选行 → 记账」在 ``_lock`` 内完成，实际 ``_write_raw`` 经独立
+        ``_write_lock`` 执行，所有 ``_emit`` / ``_set_state`` / ``disconnect``
+        一律移出 ``_lock``，彻底杜绝 AB-BA 死锁与持锁回调。
         """
         if self._serial is None:
             return
@@ -1174,6 +1226,10 @@ class GrblLink:
         while True:
             line: Optional[str] = None
             ask_status = False
+            emit_done = False
+            emit_error_msg = ""
+            set_running = False
+            set_idle = False
             with self._lock:
                 # 注入行优先（不受暂停限制，且按顺序排队，禁止手动测试插队到暂停抬笔前）
                 if self._injected:
@@ -1181,20 +1237,30 @@ class GrblLink:
                         return
                     kind, line = self._injected[0]
                     need = len(line) + 1
-                    if self._in_flight() + need > RX_BUFFER_SIZE:
-                        return
-                    self._injected.popleft()
-                    self._pending.append((need, True))
-                    if kind == _INJ_PAUSE:
-                        self._pause_lift_sent = True
-                    elif kind == _INJ_RESUME_DOWN:
-                        self._pause_lift_sent = False
-                    elif kind == _INJ_RESUME_MOVE:
-                        if not any(k == _INJ_RESUME_MOVE
-                                   for k, _ in self._injected):
-                            self._resume_move_needed = False
+                    if need > RX_BUFFER_SIZE:
+                        comp = _compact_gcode_line(line)
+                        if comp and len(comp) + 1 <= RX_BUFFER_SIZE:
+                            line = comp
+                            need = len(line) + 1
+                        else:
+                            self._injected.popleft()
+                            emit_error_msg = trf("已跳过超过 {v0} 字节的非法指令：{v1}", v0=RX_BUFFER_SIZE, v1=line[:40])
+                            line = None
+                    if line is not None:
+                        if self._in_flight() + need > RX_BUFFER_SIZE:
+                            return
+                        self._injected.popleft()
+                        self._pending.append((need, True))
+                        if kind == _INJ_PAUSE:
+                            self._pause_lift_sent = True
+                        elif kind == _INJ_RESUME_DOWN:
+                            self._pause_lift_sent = False
+                        elif kind == _INJ_RESUME_MOVE:
+                            if not any(k == _INJ_RESUME_MOVE
+                                       for k, _ in self._injected):
+                                self._resume_move_needed = False
                 else:
-                    if self._paused:
+                    if self._paused or self.state is State.PAUSED:
                         return
                     if self._job_total >= self._job_lines:
                         if (not self._finish_announced
@@ -1203,12 +1269,15 @@ class GrblLink:
                                 and not self._pending
                                 and self.state is not State.ALARM):
                             # ack 完 ≠ 机械停了：GRBL 收到行就回 ok，最后几笔
-                            # 可能还在走。等状态离开 Run/Hold 再宣布完成，
-                            # 否则「完成后自动休眠」会打断收尾动作；最多等 30s。
-                            # 状态未知（尚未收到首个状态串）也先等。
+                            # 可能还在走。等状态离开 Run/Hold/Door/Jog/Home 再宣布完成；
+                            # 必须剥离 GRBL 1.1 子状态码（如 Hold:0 / Door:1）。
                             st = self.status
+                            st_base = (
+                                (st.state or "").strip().lower().split(":")[0]
+                                if st is not None else ""
+                            )
                             if (st is None
-                                    or st.state in ("Run", "Hold", "Jog")):
+                                    or st_base in ("run", "hold", "door", "jog", "home")):
                                 now = time.monotonic()
                                 if not self._all_acked_at:
                                     self._all_acked_at = now
@@ -1226,65 +1295,74 @@ class GrblLink:
                             self._pause_lift_sent = False
                             self._resume_move_needed = False
                             self._last_checkpoint = None
-                            self._set_state(State.IDLE)
-                            self._emit("checkpoint_cleared", "")
-                            self._emit("line", "作业发送完成")
-                            self._emit("job_done", "")
-                        return
-                    # 单步模式：在途行全部确认后才发下一行
-                    if self.single_step and self._pending:
-                        return
-                    line = self._get_job_line(self._job_total)
-                    if line is None:
-                        return
-                    is_motion, dt = self._estimate_line_duration(line)
-                    now = time.monotonic()
-                    if is_motion:
-                        queued_sec = max(0.0, self._motion_queue_end_at - now)
-                        if self._planner_capacity > 0:
-                            # 路径 A（固件上报 Bf）：
-                            # 1) 若作业开始前控制器内已存在外部未知占槽且达低水位，保守等待排空；
-                            # 2) 已知作业运动流仅按前瞻时间窗限流——短碎线段总耗时极小，
-                            #    直接交给 GRBL 原生 128B 字符计数背压保持全速零饥饿；
-                            #    中长线段达到 lookahead_seconds 立刻刹住压低暂停延迟。
-                            if ((self._initial_unknown_slots > 0
-                                 and self._est_planner_used >= self.max_planner_queued)
-                                    or (self.lookahead_seconds > 0
-                                        and queued_sec >= self.lookahead_seconds)):
-                                if self._claim_status_poll_locked(
-                                        now, ACTIVE_STATUS_POLL_INTERVAL):
-                                    ask_status = True
-                                line = None
-                        elif self.lookahead_seconds > 0:
-                            # 路径 B（无 Bf）：统一使用时间窗限流（2ms 精度自动推进），
-                            # 彻底消除 Idle 态按 max_planner_queued 锁死 200ms 的 20 行/秒死锁。
-                            if queued_sec >= self.lookahead_seconds:
-                                return
-                    if line is None:
-                        pass
-                    else:
-                        need = len(line) + 1
-                        if self._in_flight() + need > RX_BUFFER_SIZE:
+                            set_idle = True
+                            emit_done = True
+                        else:
                             return
+                    else:
+                        # 单步模式：在途行全部确认后才发下一行
+                        if self.single_step and self._pending:
+                            return
+                        line = self._get_job_line(self._job_total)
+                        if line is None:
+                            return
+                        is_motion, dt = self._estimate_line_duration(line)
+                        now = time.monotonic()
                         if is_motion:
-                            self._est_planner_used += 1
-                            self._motion_since_status += 1
-                            self._motion_queue_end_at = max(now, self._motion_queue_end_at) + dt
-                            self._recent_motion_dts.append(dt)
-                        self._pending.append((need, False))
-                        self._job_total += 1
-                        self._tracker.feed(line)
-                        self._pause_lift_sent = False
-                        self._resume_move_needed = False
-                        self._resume_pending_snap = None
-                        self._set_state(State.RUNNING)
-                if line is not None:
-                    try:
-                        self._write_raw((line + "\n").encode("ascii", "replace"))
-                    except Exception as exc:
-                        self._emit("line", f"发送失败：{exc}")
-                        self.disconnect()
-                        return
+                            queued_sec = max(0.0, self._motion_queue_end_at - now)
+                            if self._planner_capacity > 0:
+                                if ((self._initial_unknown_slots > 0
+                                     and self._est_planner_used >= self.max_planner_queued)
+                                        or (self.lookahead_seconds > 0
+                                            and queued_sec >= self.lookahead_seconds)):
+                                    if self._claim_status_poll_locked(
+                                            now, ACTIVE_STATUS_POLL_INTERVAL):
+                                        ask_status = True
+                                    line = None
+                            elif self.lookahead_seconds > 0:
+                                if queued_sec >= self.lookahead_seconds:
+                                    return
+                        if line is not None:
+                            need = len(line) + 1
+                            if need > RX_BUFFER_SIZE:
+                                comp = _compact_gcode_line(line)
+                                if comp and len(comp) + 1 <= RX_BUFFER_SIZE:
+                                    line = comp
+                                    need = len(line) + 1
+                                else:
+                                    # 超长行无法放入 128B GRBL 缓冲：告警并跳过以免永久死锁
+                                    self._job_total += 1
+                                    self._job_acked += 1
+                                    emit_error_msg = trf(
+                                        "已跳过超过 {v0} 字节的非法指令：{v1}",
+                                        v0=RX_BUFFER_SIZE, v1=line[:40],
+                                    )
+                                    line = None
+                        if line is not None:
+                            if self._in_flight() + need > RX_BUFFER_SIZE:
+                                return
+                            if is_motion:
+                                self._est_planner_used += 1
+                                self._motion_since_status += 1
+                                self._motion_queue_end_at = max(now, self._motion_queue_end_at) + dt
+                                self._recent_motion_dts.append(dt)
+                            self._pending.append((need, False))
+                            self._job_total += 1
+                            self._tracker.feed(line)
+                            self._pause_lift_sent = False
+                            self._resume_move_needed = False
+                            self._resume_pending_snap = None
+                            set_running = True
+            if emit_done:
+                if set_idle:
+                    self._set_state(State.IDLE)
+                self._emit("checkpoint_cleared", "")
+                self._emit("line", "作业发送完成")
+                self._emit("job_done", "")
+                return
+            if emit_error_msg:
+                self._emit("error", emit_error_msg)
+                continue
             if ask_status:
                 try:
                     self.realtime(grbl.CMD_STATUS)
@@ -1292,6 +1370,14 @@ class GrblLink:
                     pass
                 return
             if line is None:
+                return
+            if set_running:
+                self._set_state(State.RUNNING)
+            try:
+                self._write_raw((line + "\n").encode("ascii", "replace"))
+            except Exception as exc:
+                self._emit("line", f"发送失败：{exc}")
+                self.disconnect()
                 return
             self._emit("sent", line)
 
@@ -1364,7 +1450,10 @@ class GrblLink:
             if pen_hint.get("pen_up_s") is not None:
                 cfg.pen_up_s = int(round(float(pen_hint["pen_up_s"])))
             if pen_hint.get("pen_down_s") is not None:
-                cfg.pen_down_s = int(round(float(pen_hint["pen_down_s"])))
+                val_s = int(round(float(pen_hint["pen_down_s"])))
+                cfg.pen_down_s = val_s
+                # 舵机模式 pen_down_lines 读取 pen_down_angle，必须同步赋值
+                cfg.pen_down_angle = val_s
         return cfg
 
     @staticmethod
@@ -1423,6 +1512,7 @@ class GrblLink:
                 snap_units = prev_snap.units_mm
                 snap_motion = prev_snap.motion
                 snap_feed = prev_snap.feed
+                snap_spindle_s = prev_snap.spindle_s
                 pen_down = prev_snap.pen_down
                 moved_flag = bool(self._resume_move_needed)
                 if eff_cfg is not None:
@@ -1435,12 +1525,15 @@ class GrblLink:
                         )
                         if rem_up:
                             blocked_removed.extend(rem_up)
-                        if raw_up and not pause_lines:
+                        # 检查有效抬笔/关光指令（排除 G4/G20/G21）是否被拦截，防只剩 G4 误判安全
+                        raw_eff_up = [ln for ln in raw_up if is_effective_pen_lift_line(ln)]
+                        kept_eff_up = [ln for ln in pause_lines if is_effective_pen_lift_line(ln)]
+                        if raw_eff_up and not kept_eff_up:
                             for _, _, cmd in rem_up:
                                 if cmd not in lift_blocked_cmds:
                                     lift_blocked_cmds.append(cmd)
-                            if use_hold:
-                                used_hold = True
+                            # 抬笔被拦截时无论 use_hold 为何值都必须兜底发实时进给保持 '!'
+                            used_hold = True
                         else:
                             for ln in pause_lines:
                                 self._injected.append((_INJ_PAUSE, ln))
@@ -1458,6 +1551,7 @@ class GrblLink:
                 snap_units = self._tracker.units_mm
                 snap_motion = self._tracker.motion
                 snap_feed = self._tracker.draw_feed or self._tracker.last_feed
+                snap_spindle_s = self._tracker.spindle_s
                 explicit_pen = (
                     self._tracker.pen_state(
                         pen_cfg, sent_lines, pen_hint=self._job_pen_hint)
@@ -1483,12 +1577,14 @@ class GrblLink:
                         )
                         if rem_up:
                             blocked_removed.extend(rem_up)
-                        if raw_up and not pause_lines:
+                        raw_eff_up = [ln for ln in raw_up if is_effective_pen_lift_line(ln)]
+                        kept_eff_up = [ln for ln in pause_lines if is_effective_pen_lift_line(ln)]
+                        if raw_eff_up and not kept_eff_up:
                             for _, _, cmd in rem_up:
                                 if cmd not in lift_blocked_cmds:
                                     lift_blocked_cmds.append(cmd)
-                            if use_hold:
-                                used_hold = True
+                            # 抬笔被拦截时无论 use_hold 为何值都必须兜底发实时进给保持 '!'
+                            used_hold = True
                         else:
                             for ln in pause_lines:
                                 self._injected.append((_INJ_PAUSE, ln))
@@ -1510,6 +1606,7 @@ class GrblLink:
                 used_hold=used_hold,
                 motion=snap_motion,
                 units_mm=snap_units,
+                spindle_s=snap_spindle_s,
                 moved_while_paused=moved_flag,
             )
             cp = self._build_checkpoint_from_snap_locked(self._pause_snap)
@@ -1566,6 +1663,13 @@ class GrblLink:
             feed=snap.feed,
             draw_length=self._job_draw_length,
             pen_hint=dict(self._job_pen_hint) if self._job_pen_hint else None,
+            orig_pen_down_z=(
+                float(snap.pen_cfg.pen_down_z)
+                if (snap.pen_cfg is not None
+                    and getattr(snap.pen_cfg, "pen_mode", None) == PEN_Z)
+                else None
+            ),
+            spindle_s=snap.spindle_s,
             saved_at=time.time(),
         )
 
@@ -1607,6 +1711,13 @@ class GrblLink:
                 feed=tr_replay.draw_feed or tr_replay.last_feed,
                 draw_length=self._job_draw_length,
                 pen_hint=dict(self._job_pen_hint) if self._job_pen_hint else None,
+                orig_pen_down_z=(
+                    float(cfg.pen_down_z)
+                    if (cfg is not None
+                        and getattr(cfg, "pen_mode", None) == PEN_Z)
+                    else None
+                ),
+                spindle_s=tr_replay.spindle_s,
                 saved_at=time.time(),
             )
 
@@ -1685,8 +1796,19 @@ class GrblLink:
                                 and getattr(old_cfg, "pen_mode", None) == PEN_Z
                                 and abs(snap_z_mm - float(old_cfg.pen_down_z)) > 1e-3):
                             to_z = snap_z_mm
+                    # 激光/主轴外部 G-code 恢复时保留原 S 功率，避免误用默认满功率灼烧
+                    down_cfg = eff_cfg
+                    if (getattr(eff_cfg, "pen_mode", None) in (PEN_M3M5, PEN_LASER)
+                            and snap.spindle_s is not None
+                            and snap.spindle_s > 0
+                            and self._job_pen_hint is not None):
+                        down_cfg = eff_cfg.clone()
+                        if down_cfg.pen_mode == PEN_LASER:
+                            down_cfg.laser_power = int(round(snap.spindle_s))
+                        else:
+                            down_cfg.pen_down_s = int(round(snap.spindle_s))
                     for ln in self._wrap_mm_lines(
-                            eff_cfg.pen_down_lines(to_z=to_z), snap.units_mm):
+                            down_cfg.pen_down_lines(to_z=to_z), snap.units_mm):
                         resume_items.append((_INJ_RESUME_DOWN, ln))
 
                 # 3) 恢复坐标模式（若原作业是 G91 且回位用了 G90）
@@ -1801,7 +1923,17 @@ class GrblLink:
         for ln in self.zero_offset_lines():
             prologue.append((_INJ_OFFSET, ln))
         if eff_cfg is not None:
-            for ln in eff_cfg.pen_up_lines():
+            raw_up = list(eff_cfg.pen_up_lines())
+            kept_up = self._filter_lines_for_send(raw_up, eff_cfg)
+            raw_eff_up = [ln for ln in raw_up if is_effective_pen_lift_line(ln)]
+            kept_eff_up = [ln for ln in kept_up if is_effective_pen_lift_line(ln)]
+            if raw_eff_up and not kept_eff_up:
+                self._emit(
+                    "error",
+                    tr("警告：续写前抬笔指令被禁用规则拦截，已取消续写定位移动以免拖笔划纸"),
+                )
+                return 0
+            for ln in kept_up:
                 prologue.append((_INJ_RESUME_MOVE, ln))
         if not cp.units_mm:
             prologue.append((_INJ_RESUME_MOVE, "G20"))
@@ -1814,12 +1946,24 @@ class GrblLink:
         if cp.pen_down and eff_cfg is not None:
             to_z: Optional[float] = None
             if (getattr(eff_cfg, "pen_mode", None) == PEN_Z
-                    and cp.z is not None):
+                    and cp.z is not None
+                    and cp.orig_pen_down_z is not None):
                 cp_z_mm = cp.z if cp.units_mm else cp.z * 25.4
-                if abs(cp_z_mm - float(eff_cfg.pen_down_z)) > 1e-3:
+                # 仅当断点确实停在斜坡过渡深度（非满压）时保留原 Z；否则采用当前面板标定的 pen_down_z
+                if abs(cp_z_mm - float(cp.orig_pen_down_z)) > 1e-3:
                     to_z = cp_z_mm
+            down_cfg = eff_cfg
+            if (getattr(eff_cfg, "pen_mode", None) in (PEN_M3M5, PEN_LASER)
+                    and cp.spindle_s is not None
+                    and cp.spindle_s > 0
+                    and cp.pen_hint is not None):
+                down_cfg = eff_cfg.clone()
+                if down_cfg.pen_mode == PEN_LASER:
+                    down_cfg.laser_power = int(round(cp.spindle_s))
+                else:
+                    down_cfg.pen_down_s = int(round(cp.spindle_s))
             for ln in self._wrap_mm_lines(
-                    eff_cfg.pen_down_lines(to_z=to_z), cp.units_mm):
+                    down_cfg.pen_down_lines(to_z=to_z), cp.units_mm):
                 prologue.append((_INJ_RESUME_DOWN, ln))
         if not cp.abs_mode:
             prologue.append((_INJ_RESUME_MODAL, "G91"))
@@ -1918,10 +2062,22 @@ class GrblLink:
             self._pen_cfg = None
         self.realtime(grbl.CMD_SOFT_RESET)
         self._set_state(State.IDLE)
+        lift_blocked = False
         if eff_cfg is not None:
-            for ln in self._filter_lines_for_send(eff_cfg.pen_up_lines(), eff_cfg):
-                self.send_line(ln)
-        if return_start:
+            raw_up = list(eff_cfg.pen_up_lines())
+            kept_up = self._filter_lines_for_send(raw_up, eff_cfg)
+            raw_eff_up = [ln for ln in raw_up if is_effective_pen_lift_line(ln)]
+            kept_eff_up = [ln for ln in kept_up if is_effective_pen_lift_line(ln)]
+            if raw_eff_up and not kept_eff_up:
+                lift_blocked = True
+                self._emit(
+                    "error",
+                    tr("警告：中止后抬笔指令被禁用规则拦截，已取消回起点移动以免拖笔划纸"),
+                )
+            else:
+                for ln in kept_up:
+                    self.send_line(ln)
+        if return_start and not lift_blocked:
             # 软复位已从 EEPROM 还原 G54/G92，回起点（绝对坐标）前须再清一次
             hx, hy = self._job_home or (0.0, 0.0)
             cmds = self._filter_lines_for_send(
@@ -2027,7 +2183,8 @@ class GrblLink:
         self.send_line(grbl.home_command())
 
     def unlock(self) -> None:
-        self.send_line(grbl.unlock_command())
+        if not self.send_line(grbl.unlock_command()):
+            return
         if self.state is State.ALARM:
             with self._lock:
                 if self._job_total >= self._job_lines:

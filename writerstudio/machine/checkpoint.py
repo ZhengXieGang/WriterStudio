@@ -38,6 +38,8 @@ class JobCheckpoint:
     feed: Optional[float] = None
     draw_length: float = 0.0
     pen_hint: Optional[dict[str, Any]] = None
+    orig_pen_down_z: Optional[float] = None
+    spindle_s: Optional[float] = None
     saved_at: float = 0.0
 
     @property
@@ -70,6 +72,14 @@ class JobCheckpoint:
             "feed": float(self.feed) if self.feed is not None else None,
             "draw_length": float(self.draw_length),
             "pen_hint": dict(self.pen_hint) if self.pen_hint is not None else None,
+            "orig_pen_down_z": (
+                float(self.orig_pen_down_z)
+                if self.orig_pen_down_z is not None else None
+            ),
+            "spindle_s": (
+                float(self.spindle_s)
+                if self.spindle_s is not None else None
+            ),
             "saved_at": float(self.saved_at or time.time()),
         }
 
@@ -112,6 +122,20 @@ class JobCheckpoint:
             draw_len = float(data.get("draw_length", 0.0) or 0.0)
         except (TypeError, ValueError):
             draw_len = 0.0
+        orig_z_raw = data.get("orig_pen_down_z")
+        orig_z_val: Optional[float] = None
+        if orig_z_raw is not None:
+            try:
+                orig_z_val = float(orig_z_raw)
+            except (TypeError, ValueError):
+                orig_z_val = None
+        s_raw = data.get("spindle_s")
+        s_val: Optional[float] = None
+        if s_raw is not None:
+            try:
+                s_val = float(s_raw)
+            except (TypeError, ValueError):
+                s_val = None
         try:
             saved_at = float(data.get("saved_at", 0.0) or 0.0)
         except (TypeError, ValueError):
@@ -131,6 +155,8 @@ class JobCheckpoint:
             feed=feed_val,
             draw_length=draw_len,
             pen_hint=hint,
+            orig_pen_down_z=orig_z_val,
+            spindle_s=s_val,
             saved_at=saved_at,
         )
         return cp if cp.has_remaining else None
