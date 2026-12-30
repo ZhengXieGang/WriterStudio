@@ -200,7 +200,8 @@ def _append_text_on_line(strokes: list[Stroke], text: str,
             pl.origin = (pl.origin[0], pl.origin[1] + dy)
         shifted = [
             Stroke([(px, py + dy) for px, py in st.points],
-                   st.closed, st.role, st.group)
+                   st.closed, st.role, st.group,
+                   list(st.widths) if st.widths is not None else None)
             for st in pl.strokes
         ]
         pl.strokes = shifted
@@ -345,7 +346,8 @@ def _append_math_on_line(strokes: list[Stroke], eq, x: float, baseline_y: float,
             dy = (ay + (by - ay) * t) - seg_nominal_y
     for st in eq:
         ns = Stroke([(px + x, py + baseline_y + dy) for px, py in st.points],
-                    st.closed, st.role, st.group)
+                    st.closed, st.role, st.group,
+                    list(st.widths) if st.widths is not None else None)
         strokes.append(ns)
         if segments is not None:
             _push_segment_stroke(segments, ns)
@@ -531,7 +533,9 @@ class _Renderer:
                 # 公式基线对齐到当前文字基线（保留笔画 role/group 标记）
                 for s in eq:
                     pts = [(px + x, py + baseline) for px, py in s.points]
-                    self._emit_stroke(Stroke(pts, s.closed, s.role, s.group))
+                    self._emit_stroke(Stroke(
+                        pts, s.closed, s.role, s.group,
+                        list(s.widths) if s.widths is not None else None))
                 box = BBox.from_points(p for s in eq for p in s.points)
                 x += box.width + size * 0.2
             else:
@@ -551,19 +555,15 @@ class _Renderer:
         for i, item in enumerate(items):
             marker = f"{start + i}." if ordered else "•"
             baseline = self.y - size
-            marker_w = _measure(marker, self.fonts, ls)
             _append_text(self.strokes, marker, self.fonts, ls, 0.0, baseline,
                          self.missing, self.segments)
-            self._append_wrapped(item, ls, size, ind, baseline)
-            self.max_x = max(self.max_x, ind
-                             + _measure(item, self.fonts, ls) + marker_w * 0)
-            self.y = baseline - (self._line_height(size) - size)
+            self.y = self._append_wrapped(item, ls, size, ind, baseline) - (self._line_height(size) - size)
         self.y -= size * 0.4
         self.blocks.append("ul" if not ordered else "ol")
 
     def _append_wrapped(self, text: str, ls: TextStyle, size: float,
-                        indent: float, baseline: float) -> None:
-        """在给定基线处按宽度换行追加文本（续行与 indent 对齐）。"""
+                        indent: float, baseline: float) -> float:
+        """在给定基线处按宽度换行追加文本（续行与 indent 对齐），返回末行基线。"""
         avail = self.style.wrap_width - indent
         lines = _wrap(_strip_inline(text), self.fonts, ls, avail)
         y = baseline
@@ -574,6 +574,7 @@ class _Renderer:
                              + _measure(line, self.fonts, ls))
             if k < len(lines) - 1:
                 y -= self._line_height(size)
+        return y
 
     def quote(self, text: str) -> None:
         size = self.style.size

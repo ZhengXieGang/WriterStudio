@@ -140,9 +140,38 @@ def generate_gcode(strokes: Sequence[Stroke], config: Optional[GCodeConfig] = No
     cfg = (config or GCodeConfig()).clone()
 
     idx = [i for i, s in enumerate(strokes) if len(s.points) >= 2]
-    use: list[Stroke] = [strokes[i] for i in idx]
-    grp: Optional[list[int]] = (
-        [int(groups[i]) for i in idx] if groups is not None else None)
+    use: list[Stroke] = []
+    grp_list: list[int] = []
+    for i in idx:
+        s = strokes[i]
+        # 过滤非有限坐标点，杜绝输出 Xnan/Yinf 污染控制器
+        if s.widths is not None and len(s.widths) == len(s.points):
+            clean_pts = []
+            clean_ws = []
+            for p, w in zip(s.points, s.widths):
+                px, py = float(p[0]), float(p[1])
+                if math.isfinite(px) and math.isfinite(py):
+                    clean_pts.append((px, py))
+                    clean_ws.append(float(w) if math.isfinite(w) else 0.0)
+            ws_out: Optional[list[float]] = clean_ws if len(clean_pts) >= 2 else None
+        else:
+            clean_pts = [
+                (float(p[0]), float(p[1]))
+                for p in s.points
+                if math.isfinite(p[0]) and math.isfinite(p[1])
+            ]
+            ws_out = None
+        if len(clean_pts) < 2:
+            continue
+        # 闭合笔画在进入 Python/Rust 生成前显式补齐首点，保证与导出/预览一致封闭
+        if s.closed and clean_pts[-1] != clean_pts[0]:
+            clean_pts.append(clean_pts[0])
+            if ws_out is not None:
+                ws_out.append(ws_out[0])
+        use.append(Stroke.from_fast(clean_pts, s.closed, s.role, s.group, ws_out))
+        if groups is not None:
+            grp_list.append(int(groups[i]))
+    grp: Optional[list[int]] = grp_list if groups is not None else None
     if not use:
         raw_lines = (list(cfg.header) + list(cfg.start_lines())
                      + list(cfg.end_lines()) + cfg.effective_footer_lines())

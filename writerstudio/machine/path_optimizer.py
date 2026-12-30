@@ -191,20 +191,26 @@ def optimize_order(strokes: Sequence[Stroke],
                 ordered.append(s)
             return ordered
 
+    def _end_pt(s: Stroke) -> tuple[float, float]:
+        return s.points[0] if s.closed else s.points[-1]
+
     # 2) 贪心最近邻排序（网格加速，语义与逐对扫描一致）
-    pts_all = [pt for s in merged for pt in (s.points[0], s.points[-1])]
+    pts_all = [pt for s in merged for pt in (s.points[0], _end_pt(s))]
     grid = _EndpointGrid.for_points(pts_all)
     alive: dict[int, Stroke] = {}
     for idx, s in enumerate(merged):
         alive[idx] = s
         grid.add(s.points[0], (s.points[0][0], s.points[0][1], idx, 0))
-        if allow_reverse:
-            grid.add(s.points[-1], (s.points[-1][0], s.points[-1][1], idx, 1))
+        if allow_reverse and not s.closed:
+            ep = s.points[-1]
+            grid.add(ep, (ep[0], ep[1], idx, 1))
 
     def _drop(idx: int, s: Stroke) -> None:
         alive.pop(idx, None)
         grid.remove(s.points[0], (s.points[0][0], s.points[0][1], idx, 0))
-        grid.remove(s.points[-1], (s.points[-1][0], s.points[-1][1], idx, 1))
+        if allow_reverse and not s.closed:
+            ep = s.points[-1]
+            grid.remove(ep, (ep[0], ep[1], idx, 1))
 
     cur = start if start is not None else merged[0].points[0]
     ordered: list[Stroke] = []
@@ -218,7 +224,7 @@ def optimize_order(strokes: Sequence[Stroke],
         if rev:
             s = s.reversed()
         ordered.append(s)
-        cur = s.points[-1]
+        cur = _end_pt(s)
     return ordered
 
 
@@ -373,7 +379,7 @@ def total_travel(strokes: Sequence[Stroke],
     travel = 0.0
     for s in strokes:
         travel += math.hypot(cur[0] - s.points[0][0], cur[1] - s.points[0][1])
-        cur = s.points[-1]
+        cur = s.points[0] if s.closed else s.points[-1]
     return travel
 
 

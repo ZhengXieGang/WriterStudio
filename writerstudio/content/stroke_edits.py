@@ -30,12 +30,15 @@ KEY = "stroke_edits"
 
 
 def stroke_to_edit_data(s: Stroke) -> dict[str, Any]:
-    return {
+    out: dict[str, Any] = {
         "pts": [[float(x), float(y)] for x, y in s.points],
         "closed": bool(s.closed),
         "role": str(s.role or ""),
         "group": int(s.group),
     }
+    if s.widths is not None and len(s.widths) == len(s.points):
+        out["widths"] = [float(w) for w in s.widths]
+    return out
 
 
 def _as_int(v: Any) -> Optional[int]:
@@ -68,9 +71,22 @@ def _normalized(data: dict[str, Any]) -> dict[str, Any]:
             continue
         if len(pts) >= 2:
             g = _as_int(v.get("group", -1))
-            modified[i] = {"pts": pts, "closed": bool(v.get("closed", False)),
-                           "role": str(v.get("role", "") or ""),
-                           "group": -1 if g is None else g}
+            widths: Optional[list[float]] = None
+            raw_ws = v.get("widths")
+            if isinstance(raw_ws, list) and len(raw_ws) == len(pts):
+                try:
+                    widths = [float(w) for w in raw_ws]
+                except (TypeError, ValueError):
+                    widths = None
+            item_d: dict[str, Any] = {
+                "pts": pts,
+                "closed": bool(v.get("closed", False)),
+                "role": str(v.get("role", "") or ""),
+                "group": -1 if g is None else g,
+            }
+            if widths is not None:
+                item_d["widths"] = widths
+            modified[i] = item_d
     return {"deleted": sorted(deleted), "modified": modified}
 
 
@@ -153,7 +169,8 @@ def apply_edits(strokes: Sequence[Stroke], data: dict[str, Any]
             continue
         m = modified.get(i)
         if m is not None:
-            out.append(Stroke(m["pts"], m["closed"], m["role"], m["group"]))
+            ws = list(m["widths"]) if "widths" in m else None
+            out.append(Stroke(m["pts"], m["closed"], m["role"], m["group"], ws))
         else:
             out.append(s)
     return out

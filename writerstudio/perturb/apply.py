@@ -40,6 +40,10 @@ def _strokes_to_data(strokes: list[Stroke]) -> list[dict[str, Any]]:
             "pts": [[float(x), float(y)] for x, y in s.points],
             "closed": bool(s.closed),
         }
+        if s.role and s.role != "glyph":
+            d["role"] = str(s.role)
+        if s.group is not None:
+            d["group"] = int(s.group)
         if s.widths is not None and len(s.widths) == len(s.points):
             d["widths"] = [float(w) for w in s.widths]
         out.append(d)
@@ -62,7 +66,13 @@ def _strokes_from_data(data: list) -> list[Stroke]:
                 ws = [float(w) for w in raw_ws]
             except (TypeError, ValueError):
                 ws = None
-        out.append(Stroke(pts, bool(d.get("closed", False)), widths=ws))
+        role = str(d.get("role", "glyph") or "glyph")
+        raw_group = d.get("group")
+        try:
+            group = int(raw_group) if raw_group is not None else None
+        except (TypeError, ValueError):
+            group = None
+        out.append(Stroke(pts, bool(d.get("closed", False)), role=role, group=group, widths=ws))
     return out
 
 

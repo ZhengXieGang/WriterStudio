@@ -136,15 +136,26 @@ pub fn generate_gcode_body(
         return Err("笔画为空");
     }
 
-    // 1) 先全部映射到机器坐标
+    // 1) 先全部映射到机器坐标（拒绝空笔画与非有限坐标）
     let mut mapped: Vec<Vec<[f64; 2]>> = Vec::with_capacity(stroke_lens_in.len());
     let mut cursor = 0usize;
     for &len_u32 in stroke_lens_in {
         let len = len_u32 as usize;
+        if len == 0 {
+            return Err("包含空笔画");
+        }
         let mut s = Vec::with_capacity(len);
         for k in 0..len {
             let base = (cursor + k) * 2;
-            let (mx, my) = map_pt(pts_xy[base], pts_xy[base + 1], params);
+            let px = pts_xy[base];
+            let py = pts_xy[base + 1];
+            if !px.is_finite() || !py.is_finite() {
+                return Err("笔画包含非有限坐标");
+            }
+            let (mx, my) = map_pt(px, py, params);
+            if !mx.is_finite() || !my.is_finite() {
+                return Err("坐标映射结果非有限");
+            }
             s.push([mx, my]);
         }
         mapped.push(s);

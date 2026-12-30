@@ -99,6 +99,12 @@ pub fn optimize_order_grid(
         return Ok(());
     }
 
+    if !start_pt[0].is_finite() || !start_pt[1].is_finite() {
+        return Err("起始点坐标非有限");
+    }
+    if starts.iter().any(|v| !v.is_finite()) || ends.iter().any(|v| !v.is_finite()) {
+        return Err("端点数组包含非有限坐标");
+    }
     let cell = choose_cell_size(starts, ends, allow_reverse);
     let inv_cell = 1.0 / cell;
 
@@ -155,10 +161,10 @@ pub fn optimize_order_grid(
 
     while out_pos < n && count > 0 {
         let (cx, cy) = key_for(cur[0], cur[1], inv_cell);
-        let k_lim = (cx - kmin.0)
-            .max(kmax.0 - cx)
-            .max(cy - kmin.1)
-            .max(kmax.1 - cy);
+        let k_lim = (cx.saturating_sub(kmin.0))
+            .max(kmax.0.saturating_sub(cx))
+            .max(cy.saturating_sub(kmin.1))
+            .max(kmax.1.saturating_sub(cy));
         let mut best_item: Option<GridItem> = None;
         let mut best_d2 = f64::INFINITY;
         let mut k: i64 = 0;
@@ -266,11 +272,14 @@ pub fn merge_touching_grid(
         return Err("starts/ends 长度非法");
     }
     let n = starts.len() / 2;
-    if n == 0 {
+    if n == 0 || !tolerance.is_finite() || tolerance <= 0.0
+        || starts.iter().any(|v| !v.is_finite())
+        || ends.iter().any(|v| !v.is_finite())
+    {
         return Ok(MergeTouchingOut {
-            chain_offsets: vec![0],
-            member_indices: Vec::new(),
-            member_reversed: Vec::new(),
+            chain_offsets: (0..=n).map(|i| i as u32).collect(),
+            member_indices: (0..n).map(|i| i as u32).collect(),
+            member_reversed: vec![0u8; n],
         });
     }
 

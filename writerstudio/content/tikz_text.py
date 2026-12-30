@@ -75,8 +75,11 @@ def extract_words(pdf_path: str | Path) -> list[TextWord]:
     if not exe:
         return []
     try:
-        proc = subprocess.run([exe, "-bbox", str(pdf_path), "-"],
-                              capture_output=True, text=True, timeout=60)
+        proc = subprocess.run(
+            [exe, "-bbox", str(pdf_path), "-"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), timeout=60,
+        )
     except Exception:
         return []
     if proc.returncode != 0:
@@ -159,7 +162,8 @@ def place_words(words: Sequence[TextWord], box: BBox, scale: float,
         ty = cy - ink_cy * k
         for s in strokes:
             pts = [(x * k + tx, y * k + ty) for x, y in s.points]
-            # 保留 role="glyph"：否则这些笔画会被扰动引擎当成图形线条，
+            ws = [w * k for w in s.widths] if s.widths is not None else None
+            # 保留 role="glyph" 与笔宽：否则这些笔画会被扰动引擎当成图形线条，
             # 「线条起伏/弯折」会把节点文字扭歪（文字形态应由字体决定）。
-            out.append(Stroke(pts, s.closed, s.role, s.group))
+            out.append(Stroke(pts, s.closed, s.role, s.group, ws))
     return out

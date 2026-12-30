@@ -607,7 +607,7 @@ fn eval_bspline(
         .windows(2)
         .map(|w| (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]))
         .sum();
-    let samples = ((poly_len / tolerance.max(0.05) * 0.5) as usize + 16).clamp(24, 512);
+    let samples = ((poly_len / (tolerance * 2.0).max(0.05)) as usize + 16).clamp(24, 512);
 
     let mut basis = vec![0.0f64; p + 1];
     let mut out = Vec::with_capacity(samples + 1);
@@ -990,6 +990,13 @@ fn select_active_entities<'a, 'b>(
 }
 
 #[allow(clippy::too_many_arguments)]
+const MAX_DXF_STROKES: usize = 200_000;
+
+#[inline]
+fn finite_or_zero(v: f64) -> f64 {
+    if v.is_finite() { v } else { 0.0 }
+}
+
 fn collect_entities_strokes<'a>(
     doc: &ParsedDxf<'a>,
     entities: &[&DxfEntity<'a>],
@@ -1003,8 +1010,13 @@ fn collect_entities_strokes<'a>(
     seen_layer_keys: &mut HashSet<String>,
     warnings: &mut Vec<String>,
     text_counter: &mut usize,
+    visiting: &mut HashSet<String>,
 ) {
     for &ent in entities {
+        if out.len() >= MAX_DXF_STROKES {
+            warnings.push("DXF 实体数量超过安全上限，已停止继续展开".to_string());
+            break;
+        }
         let layer_name = if ent.layer.is_empty() { "0" } else { ent.layer.as_str() };
         let eff_layer = match parent_layer {
             Some(pl) if layer_name == "0" => pl,
@@ -1018,6 +1030,10 @@ fn collect_entities_strokes<'a>(
                 continue;
             }
             let bname = ent.first(2).unwrap_or("");
+            if visiting.contains(bname) {
+                warnings.push(format!("检测到 DXF 块循环引用：{bname}，已跳过"));
+                continue;
+            }
             let Some(blk) = doc.blocks.get(bname) else { continue };
             let mut cols = ent.first_i32(70, 1).max(1) as usize;
             let mut rows = ent.first_i32(71, 1).max(1) as usize;
@@ -1027,8 +1043,13 @@ fn collect_entities_strokes<'a>(
                 warnings.push(format!("块 {bname} 阵列数量过大，已退化为单个实例"));
             }
             let blk_refs: Vec<&DxfEntity<'a>> = blk.entities.iter().collect();
-            for r in 0..rows {
+            visiting.insert(bname.to_string());
+            'array_loop: for r in 0..rows {
                 for c in 0..cols {
+                    if out.len() >= MAX_DXF_STROKES {
+                        warnings.push("DXF 实体数量超过安全上限，已停止继续展开".to_string());
+                        break 'array_loop;
+                    }
                     let sub_mat = mat_compose(mat, insert_matrix(ent, blk, c, r));
                     collect_entities_strokes(
                         doc,
@@ -1043,9 +1064,11 @@ fn collect_entities_strokes<'a>(
                         seen_layer_keys,
                         warnings,
                         text_counter,
+                        visiting,
                     );
                 }
             }
+            visiting.remove(bname);
             continue;
         }
 
@@ -1084,8 +1107,12 @@ fn scan_layers<'a>(
     layers: &mut Vec<String>,
     seen: &mut HashSet<String>,
     drawable_count: &mut usize,
+    visiting: &mut HashSet<String>,
 ) {
     for &ent in entities {
+        if *drawable_count >= MAX_DXF_STROKES {
+            break;
+        }
         let layer_name = if ent.layer.is_empty() { "0" } else { ent.layer.as_str() };
         let eff = match parent_layer {
             Some(pl) if layer_name == "0" => pl,
@@ -1093,9 +1120,15 @@ fn scan_layers<'a>(
         };
         if ent.etype == "INSERT" {
             if depth < MAX_INSERT_DEPTH {
-                if let Some(blk) = ent.first(2).and_then(|n| doc.blocks.get(n)) {
-                    let blk_refs: Vec<&DxfEntity<'a>> = blk.entities.iter().collect();
-                    scan_layers(doc, &blk_refs, Some(eff), depth + 1, layers, seen, drawable_count);
+                if let Some(bname) = ent.first(2) {
+                    if !visiting.contains(bname) {
+                        if let Some(blk) = doc.blocks.get(bname) {
+                            let blk_refs: Vec<&DxfEntity<'a>> = blk.entities.iter().collect();
+                            visiting.insert(bname.to_string());
+                            scan_layers(doc, &blk_refs, Some(eff), depth + 1, layers, seen, drawable_count, visiting);
+                            visiting.remove(bname);
+                        }
+                    }
                 }
             }
             continue;
@@ -1131,13 +1164,14 @@ pub fn inspect_dxf_utf8(utf8_bytes: &[u8]) -> Option<VecStrokeOut> {
     let mut layers = Vec::new();
     let mut seen = HashSet::new();
     let mut drawable_count = 0usize;
-    scan_layers(&doc, &active, None, 0, &mut layers, &mut seen, &mut drawable_count);
+    let mut visiting = HashSet::new();
+    scan_layers(&doc, &active, None, 0, &mut layers, &mut seen, &mut drawable_count, &mut visiting);
 
     let meta = format!(
         "{{\"layers\":{},\"unit_name\":{},\"unit_scale\":{:.15},\"entity_count\":{},\"warnings\":{}}}",
         json_str_array(&layers),
         json_escape(&doc.unit_name),
-        doc.unit_scale,
+        finite_or_zero(doc.unit_scale),
         drawable_count,
         json_str_array(&warnings),
     );
@@ -1196,6 +1230,7 @@ pub fn parse_dxf_utf8(
     let mut text_counter = 0usize;
 
     let tol_dxf = (tolerance / scale_unit.max(1e-6)).max(1e-4);
+    let mut visiting = HashSet::new();
     collect_entities_strokes(
         &doc,
         &active,
@@ -1209,6 +1244,7 @@ pub fn parse_dxf_utf8(
         &mut seen_layer_keys,
         &mut warnings,
         &mut text_counter,
+        &mut visiting,
     );
     if text_counter > 0 {
         warnings.push(format!(
@@ -1250,11 +1286,11 @@ pub fn parse_dxf_utf8(
     let nb = BBox::from_strokes(&scaled);
     let meta = format!(
         "{{\"width\":{:.9},\"height\":{:.9},\"layers\":{},\"unit_name\":{},\"unit_scale\":{:.15},\"warnings\":{}}}",
-        nb.width(),
-        nb.height(),
+        finite_or_zero(nb.width()),
+        finite_or_zero(nb.height()),
         json_str_array(&seen_layers),
         json_escape(&unit_name),
-        scale_unit,
+        finite_or_zero(scale_unit),
         json_str_array(&warnings),
     );
     Some(VecStrokeOut::from_strokes(&scaled, meta))

@@ -350,6 +350,13 @@ struct Subpath {
     is_rect: bool,
 }
 
+const MAX_PDF_STROKES: usize = 200_000;
+
+#[inline]
+fn finite_or_zero(v: f64) -> f64 {
+    if v.is_finite() { v } else { 0.0 }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn interpret_stream<'a>(
     xobjs: &XObjTable<'a>,
@@ -360,6 +367,7 @@ fn interpret_stream<'a>(
     depth: usize,
     out: &mut Vec<NativeStroke>,
     has_text: &mut bool,
+    visiting: &mut Vec<usize>,
 ) {
     let mut stack: Vec<(Mat6, bool)> = Vec::new();
     let mut ctm = init_ctm;
@@ -667,22 +675,27 @@ fn interpret_stream<'a>(
                 cur_is_rect = false;
             }
             b"Do" => {
-                if depth < MAX_XOBJ_DEPTH {
+                if depth < MAX_XOBJ_DEPTH && out.len() < MAX_PDF_STROKES {
                     if let Some(Operand::Name(xname)) = operands.last().copied() {
                         if let Some(&xidx) = res_map.get(xname) {
-                            if let Some(def) = xobjs.defs.get(xidx) {
-                                let sub_ctm = pdf_mat_mul(ctm, def.matrix);
-                                let sub_map = if def.has_own_map { &def.map } else { res_map };
-                                interpret_stream(
-                                    xobjs,
-                                    sub_map,
-                                    def.stream,
-                                    sub_ctm,
-                                    tolerance_pt,
-                                    depth + 1,
-                                    out,
-                                    has_text,
-                                );
+                            if !visiting.contains(&xidx) {
+                                if let Some(def) = xobjs.defs.get(xidx) {
+                                    let sub_ctm = pdf_mat_mul(ctm, def.matrix);
+                                    let sub_map = if def.has_own_map { &def.map } else { res_map };
+                                    visiting.push(xidx);
+                                    interpret_stream(
+                                        xobjs,
+                                        sub_map,
+                                        def.stream,
+                                        sub_ctm,
+                                        tolerance_pt,
+                                        depth + 1,
+                                        out,
+                                        has_text,
+                                        visiting,
+                                    );
+                                    visiting.pop();
+                                }
                             }
                         }
                     }
@@ -721,6 +734,7 @@ pub fn interpret_pdf_stream_native(
     let xobjs = parse_xobj_blob(xobj_blob)?;
     let mut raw_pt: Vec<NativeStroke> = Vec::new();
     let mut has_text = false;
+    let mut visiting: Vec<usize> = Vec::new();
     interpret_stream(
         &xobjs,
         &xobjs.root_map,
@@ -730,6 +744,7 @@ pub fn interpret_pdf_stream_native(
         0,
         &mut raw_pt,
         &mut has_text,
+        &mut visiting,
     );
 
     let rot = rotate_deg.rem_euclid(360);
@@ -784,13 +799,13 @@ pub fn interpret_pdf_stream_native(
         "{{\"has_text\":{},\"raw_stroke_count\":{},\"width\":{:.9},\"height\":{:.9},\"scale\":{:.15},\"box_pt\":[{:.9},{:.9},{:.9},{:.9}]}}",
         if has_text { "true" } else { "false" },
         raw_stroke_count,
-        nb.width(),
-        nb.height(),
-        scale,
-        box_pt.x0,
-        box_pt.y0,
-        box_pt.x1,
-        box_pt.y1,
+        finite_or_zero(nb.width()),
+        finite_or_zero(nb.height()),
+        finite_or_zero(scale),
+        finite_or_zero(box_pt.x0),
+        finite_or_zero(box_pt.y0),
+        finite_or_zero(box_pt.x1),
+        finite_or_zero(box_pt.y1),
     );
     Some(VecStrokeOut::from_strokes(&gfx, meta))
 }

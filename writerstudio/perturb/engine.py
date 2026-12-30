@@ -912,6 +912,8 @@ def perturb_layout(layout, params: PerturbParams,
                                           * params.char_spacing_sigma * f))
                 char_idx += 1
 
+        if not in_lens:
+            return result
         if in_lens:
             in_pts.fromlist(
                 list(itertools.chain.from_iterable(itertools.chain.from_iterable(pts_chunks)))

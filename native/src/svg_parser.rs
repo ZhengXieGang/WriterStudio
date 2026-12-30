@@ -3,7 +3,7 @@
 //! 坐标系与 `svgelements.SVG.parse` 完全对齐（96dpi px、Y 向下），
 //! 遇到 `<style>` CSS 规则块或结构异常时返回 `None`，交由 Python 回退 `svgelements`。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::f64::consts::PI;
 
 use crate::vec_common::{
@@ -12,6 +12,7 @@ use crate::vec_common::{
 };
 
 const MAX_USE_DEPTH: usize = 16;
+const MAX_SVG_STROKES: usize = 200_000;
 
 /// `96dpi px` 与常用 SVG 长度单位换算系数。
 #[inline]
@@ -33,6 +34,10 @@ fn parse_len(raw: &str, pct_ref: f64) -> Option<f64> {
         return None;
     }
     if let Some(prefix) = s.strip_suffix('%') {
+        if pct_ref <= 0.0 {
+            // 无父级参考尺寸时百分比长度未知，返回 None 以便回退 viewBox
+            return None;
+        }
         let v: f64 = prefix.trim().parse().ok()?;
         return if v.is_finite() { Some(v * 0.01 * pct_ref) } else { None };
     }
@@ -887,7 +892,8 @@ fn is_skip_container(tag: &str) -> bool {
 }
 
 #[derive(Clone, Copy)]
-struct StackFrame {
+struct StackFrame<'a> {
+    tag: &'a str,
     mat: Mat6,
     hidden: bool,
     skipped_container: bool,
@@ -1014,8 +1020,10 @@ fn render_svg_fragment<'a>(
     out: &mut Vec<NativeStroke>,
     use_depth: usize,
     use_root_size: Option<(Option<f64>, Option<f64>)>,
+    visiting: &mut HashSet<String>,
 ) -> Option<()> {
-    let mut stack: Vec<StackFrame> = vec![StackFrame {
+    let mut stack: Vec<StackFrame<'a>> = vec![StackFrame {
+        tag: "",
         mat: init_mat,
         hidden: false,
         skipped_container: false,
@@ -1057,8 +1065,9 @@ fn render_svg_fragment<'a>(
         let trimmed = raw_inner.trim();
 
         if let Some(close_name) = trimmed.strip_prefix('/') {
-            let _cname = close_name.trim();
-            if stack.len() > 1 {
+            let cname = close_name.trim();
+            let short = cname.rsplit(':').next().unwrap_or(cname);
+            if stack.len() > 1 && stack.last().unwrap().tag == short {
                 let top = stack.pop().unwrap();
                 if top.skipped_container {
                     skip_depth = skip_depth.saturating_sub(1);
@@ -1134,6 +1143,9 @@ fn render_svg_fragment<'a>(
         let is_hid = is_hidden_attrs(&attrs);
 
         if skip_depth == 0 && hidden_depth == 0 && !is_skip && !is_hid {
+            if out.len() >= MAX_SVG_STROKES {
+                return None;
+            }
             match tag {
                 "path" => {
                     if let Some(d_str) = attrs.get("d") {
@@ -1169,7 +1181,12 @@ fn render_svg_fragment<'a>(
                                 } else {
                                     local_mat
                                 };
-                                render_svg_fragment(
+                                if visiting.contains(target_id) {
+                                    pos = gt + 1;
+                                    continue;
+                                }
+                                visiting.insert(target_id.to_string());
+                                let r = render_svg_fragment(
                                     frag,
                                     use_mat,
                                     vp_w,
@@ -1178,7 +1195,10 @@ fn render_svg_fragment<'a>(
                                     out,
                                     use_depth + 1,
                                     Some((uw, uh)),
-                                )?;
+                                    visiting,
+                                );
+                                visiting.remove(target_id);
+                                r?;
                             }
                         }
                     }
@@ -1195,6 +1215,7 @@ fn render_svg_fragment<'a>(
                 hidden_depth += 1;
             }
             stack.push(StackFrame {
+                tag,
                 mat: local_mat,
                 hidden: is_hid,
                 skipped_container: is_skip,
@@ -1222,6 +1243,7 @@ pub fn parse_svg_bytes(raw_bytes: &[u8], _tolerance: f64) -> Option<VecStrokeOut
         HashMap::new()
     };
     let mut out: Vec<NativeStroke> = Vec::new();
+    let mut visiting: HashSet<String> = HashSet::new();
     render_svg_fragment(
         text,
         IDENTITY_MAT,
@@ -1231,6 +1253,7 @@ pub fn parse_svg_bytes(raw_bytes: &[u8], _tolerance: f64) -> Option<VecStrokeOut
         &mut out,
         0,
         None,
+        &mut visiting,
     )?;
 
     let meta = format!("{{\"warnings\":{}}}", json_str_array(&[]));

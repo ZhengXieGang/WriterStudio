@@ -503,7 +503,8 @@ def _extract_pdftotext_spans(pdf_path: Path, page_index: int) -> Optional[list[P
     try:
         proc = subprocess.run(
             [exe, "-f", str(pnum), "-l", str(pnum), "-bbox-layout", str(pdf_path), "-"],
-            capture_output=True, text=True, timeout=60,
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), timeout=60,
         )
     except Exception:
         return None
@@ -785,12 +786,14 @@ def place_pdf_text_spans(
         # 若用 AffineTransform 也一致；直接平移最轻量
         _ = AffineTransform  # 保持显式导入用途清晰
         for pts, s in xformed_strokes:
+            ws = [w * k for w in s.widths] if s.widths is not None else None
             out.append(
                 Stroke(
                     [(x + tx, y + ty) for x, y in pts],
                     s.closed,
                     s.role,
                     s.group,
+                    ws,
                 )
             )
     return out

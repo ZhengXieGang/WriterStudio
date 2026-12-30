@@ -340,3 +340,55 @@ def test_canvas_zoom_refreshes_variable_width_cache():
     canvas._refresh_item_caches()
     assert it.display_cache_ppm() > ppm_low * 2.0
     canvas.close()
+
+
+def test_document_world_strokes_preserves_widths_for_pressure_gcode():
+    from writerstudio.core.document import Document, DocumentObject, SourceSpec
+    from writerstudio.core.geometry import AffineTransform
+    from writerstudio.machine.gcode_gen import collect_strokes, generate_from_document
+
+    doc = Document()
+    # 带 2 倍缩放与平移的仿射变换，验证 widths 与 group 完整透传并按比例缩放
+    xform = AffineTransform(2.0, 0.0, 0.0, 2.0, 10.0, 15.0)
+    glyph = Stroke(
+        [(0.0, 0.0), (10.0, 0.0), (20.0, 0.0)],
+        role=ROLE_GLYPH,
+        group=7,
+        widths=[0.2, 1.0, 0.2],
+    )
+    plain = Stroke([(0.0, 5.0), (20.0, 5.0)], role=ROLE_GLYPH, group=9)
+    doc.objects.append(
+        DocumentObject(
+            name="笔压透传回归",
+            source=SourceSpec("static", {}),
+            local_strokes=[glyph, plain],
+            transform=xform,
+        )
+    )
+
+    world = doc.objects[0].world_strokes()
+    assert world[0].group == 7
+    assert world[0].widths == pytest.approx([0.4, 2.0, 0.4])
+    assert world[1].group == 9
+    assert world[1].widths is None
+
+    collected = collect_strokes(doc.objects)
+    assert collected[0].widths == pytest.approx([0.4, 2.0, 0.4])
+    assert collected[1].widths is None
+
+    cfg = GCodeConfig(
+        pen_mode=PEN_Z,
+        pen_up_z=0.0,
+        pen_down_z=2.0,
+        page_size=(210.0, 297.0),
+        pressure_enabled=True,
+        pressure_depth_mm=0.6,
+        entry_taper_mm=0.0,
+        stroke_taper_mm=0.0,
+    )
+    res = generate_from_document(doc, cfg, optimize=False)
+    zs = _extract_g1_zs(res.lines)
+    # 带笔宽笔画应产生超过基准 2.0 的动态下压；无笔宽普通线保持基准 2.0
+    assert any(z > 2.3 for z in zs), f"未生成动态笔压 Z 下压: {zs}"
+    assert any(abs(z - 2.0) < 1e-4 for z in zs), f"普通线未保持基准下压: {zs}"
+    assert all(0.0 <= z <= 2.6 + 1e-6 for z in zs)

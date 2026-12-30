@@ -1026,13 +1026,16 @@ def split_project_json(raw_bytes: bytes) -> Optional[tuple[bytes, list[str]]]:
         blob = ctypes.string_at(bl_ptr.value, int(bl_len.value)) if bl_len.value else b""
         offs = (ctypes.c_size_t * (n_items + 1)).from_address(off_ptr.value)
         flgs = (ctypes.c_uint8 * n_items).from_address(flg_ptr.value)
-        pool = [blob[offs[k]:offs[k + 1]].decode("utf-8") for k in range(n_items)]
-        # 对含 `\uXXXX` 或 `\/` 转义的池项做一次标准 compact 归一化，保证与 json.dumps(..., ensure_ascii=False) 一致
-        for k in range(n_items):
-            if flgs[k] & 1:
-                pool[k] = json.dumps(
-                    json.loads(pool[k]), ensure_ascii=False, separators=(",", ":")
-                )
+        try:
+            pool = [blob[offs[k]:offs[k + 1]].decode("utf-8") for k in range(n_items)]
+            # 对含 `\uXXXX` 或 `\/` 转义的池项做一次标准 compact 归一化，保证与 json.dumps(..., ensure_ascii=False) 一致
+            for k in range(n_items):
+                if flgs[k] & 1:
+                    pool[k] = json.dumps(
+                        json.loads(pool[k]), ensure_ascii=False, separators=(",", ":")
+                    )
+        except (UnicodeDecodeError, ValueError):
+            return None
         return trimmed, pool
     finally:
         _LIB.ws_project_split_free(handle)

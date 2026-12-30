@@ -224,10 +224,9 @@ class DocumentObject:
 
     # -- 几何 ---------------------------------------------------------------
     def world_strokes(self) -> list[Stroke]:
-        """应用变换后的页面坐标笔画（新对象，不修改本地数据）。"""
+        """应用变换后的页面坐标笔画（新对象，同步缩放逐点笔宽并保留分组）。"""
         t = self.transform
-        return [Stroke(t.apply_many(s.points), s.closed, s.role)
-                for s in self.local_strokes]
+        return [s.transformed(t) for s in self.local_strokes]
 
     def local_bbox(self) -> BBox:
         return strokes_bbox(self.local_strokes)
